@@ -9,6 +9,7 @@
 //     Uses `node:crypto`, therefore Node-only (>= 18).
 
 export { LumoAgent, type LumoAgentOptions } from './agent';
+export { TokenVault, type VaultConnection, type ConnectionToken, type ConnectionTokenOptions } from './vault';
 
 export {
     AAuthClient,

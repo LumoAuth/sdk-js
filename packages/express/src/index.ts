@@ -28,7 +28,14 @@ import {
     LumoAuthError,
     LumoAuthApiError,
     LumoAuthConfigError,
+    LumoAuthValidationError,
+    authorizedFetch,
+    checkClientAuthentication,
+    type ClientAuthentication,
+    type DpopProofProvider,
+    type JwsAlgorithm,
 } from '@lumoauth/shared';
+import { BackendAuthModule, type ServerSigningKey } from '@lumoauth/backend';
 
 // Re-exported so an Express app needs only this one install: the server
 // client for imperative checks inside handlers, and the shared error
@@ -50,6 +57,10 @@ export {
     LumoAuthApprovalTimeoutError,
     LumoAuthApprovalNotDeliveredError,
     LumoAuthBudgetExceededError,
+    // FAPI 2: the DPoP signer for the `dpop` option (Web Crypto) and the
+    // client authentication type of `clientAuth`.
+    WebCryptoDpopSigner,
+    type ClientAuthentication,
     // Personal Agent Protocol: the namespace behind `lumo.poppy`, for apps
     // that verify a request themselves.
     PoppyModule,
@@ -85,6 +96,7 @@ type Req = {
     __lumoAuth?: LumoAuthSessionState;
   };
   user?: SessionUser | undefined;
+  lumoAuth?: LumoAuthRequestContext;
   // express-style helpers we touch
   [key: string]: unknown;
 };
@@ -123,6 +135,12 @@ declare global {
     interface Request {
       user?: SessionUser;
       /**
+       * The signed-in session's token for resource calls, set by
+       * lumoAuthMiddleware(): `req.lumoAuth.fetch(url, init)` sends the
+       * access token (with a DPoP proof when the token is DPoP-bound).
+       */
+      lumoAuth?: LumoAuthRequestContext;
+      /**
        * Who a request from a personal agent is from. Set by `poppySession()`
        * on a verified request: `req.poppy.clientId`, `req.poppy.userId`,
        * `req.poppy.session.id`, `req.poppy.account`.
@@ -130,6 +148,30 @@ declare global {
       poppy?: PoppyVerified;
     }
   }
+}
+
+/** `req.lumoAuth` of a signed-in request. */
+export interface LumoAuthRequestContext {
+  /** `DPoP` for a DPoP-bound session token, otherwise `Bearer`. */
+  tokenType: string;
+  /**
+   * `fetch` with the session's access token: `Authorization: Bearer`, or for
+   * a DPoP-bound token `Authorization: DPoP` and a new proof (with `ath`) for
+   * every request, retried once on `use_dpop_nonce`.
+   */
+  fetch(input: string | URL, init?: RequestInit): Promise<Response>;
+}
+
+/** The request-object signing of `requestObject`. */
+export interface RequestObjectSigning {
+  /** The application's private key: PEM, a Node `KeyObject`, a private JWK or a Web Crypto key. */
+  key: ServerSigningKey;
+  /** `kid` of the registered public key. */
+  kid?: string;
+  /** Default: the key's natural algorithm (ES256/ES384/ES512 by curve, PS256 for RSA). */
+  alg?: JwsAlgorithm;
+  /** Seconds until `exp`, 1–600. Default 300. */
+  lifetime?: number;
 }
 
 export interface LumoAuthMiddlewareOptions {
@@ -151,9 +193,42 @@ export interface LumoAuthMiddlewareOptions {
   clientId: string;
   /**
    * Confidential clients require a secret on the token exchange. Public
-   * (browser-facing) clients should omit this and rely on PKCE.
+   * (browser-facing) clients should omit this and rely on PKCE. Not with
+   * `clientAuth`.
    */
   clientSecret?: string;
+  /**
+   * How the application authenticates, instead of `clientSecret`, on the
+   * pushed request, the code exchange, the refresh and the revocation:
+   * `{ method: 'private_key_jwt', privateKey, kid }` (the middleware signs a
+   * new assertion for every request), `{ method: 'private_key_jwt',
+   * clientAssertion: () => … }` (a new assertion per call), or
+   * attestation-based authentication with a function for the headers
+   * (`lumo.auth.clientAttestationAuth(…)`). A FAPI 2 application needs a key.
+   * Refused when the middleware is created: next to `clientSecret`, a fixed
+   * assertion string or a fixed attestation pair (each works for one
+   * request only).
+   */
+  clientAuth?: ClientAuthentication;
+  /**
+   * Sign every sign-in into a request object (JAR, RFC 9101). `true` signs
+   * with the `privateKey` of `clientAuth`; or pass `{ key, kid, alg }`. With
+   * `usePar` only the signed object is pushed; without it the authorization
+   * URL carries `client_id` and `request`. A FAPI 2.0 Advanced application
+   * needs it.
+   */
+  requestObject?: boolean | RequestObjectSigning;
+  /**
+   * DPoP proof signer (RFC 9449), for example
+   * `await WebCryptoDpopSigner.create(process.env.DPOP_PRIVATE_KEY)` (from
+   * this package) or `DpopProofSigner` of `@lumoauth/agent`. The pushed
+   * request, the code exchange and the refresh carry a proof (a
+   * `use_dpop_nonce` answer is retried with a new assertion), the session's
+   * tokens come back DPoP-bound, and UserInfo and `req.lumoAuth.fetch()`
+   * send a proof with every request. Keep the key for as long as the
+   * sessions: load it from your secret store, the same on every instance.
+   */
+  dpop?: DpopProofProvider;
   /**
    * Path under which the three auth routes mount. Default: `/auth`.
    * Resulting routes: `/auth/login`, `/auth/callback`, `/auth/logout`.
@@ -208,6 +283,28 @@ export interface LumoAuthMiddlewareOptions {
    */
   authorizationParams?: AuthorizationParams | ((req: any) => AuthorizationParams); // eslint-disable-line @typescript-eslint/no-explicit-any
   /**
+   * Push the authorization request to LumoAuth first (RFC 9126 pushed
+   * authorization requests). `/auth/login` then sends the parameters to
+   * LumoAuth directly, with `clientSecret` when one is set, and redirects
+   * the browser with only `client_id` and the `request_uri` of the answer.
+   * Needed when the application has "Require PAR" or a FAPI profile. A
+   * refused push goes to the app's error handler. Default: `false`.
+   */
+  usePar?: boolean;
+  /**
+   * How LumoAuth returns the authorization response. `'query'` (the
+   * default) sends `code` and `state` in the query string. `'jwt'` or
+   * `'query.jwt'` asks for a signed response (JARM): the callback then gets
+   * one `response` parameter, which the middleware verifies against the
+   * organization's keys (signature, issuer, audience = `clientId`, expiry)
+   * before it uses the code; a plain `code` is then refused. Needed for a
+   * FAPI 2.0 Advanced application. `form_post.jwt` and `fragment.jwt` are
+   * refused: they cannot reach the callback route (a cross-site POST carries
+   * no `SameSite=Lax` session cookie, and a fragment never reaches the
+   * server).
+   */
+  responseMode?: 'query' | 'jwt' | 'query.jwt';
+  /**
    * Optional fetch override (for tests, instrumentation, custom proxies).
    */
   fetch?: typeof globalThis.fetch;
@@ -221,6 +318,9 @@ export type AuthorizationParams = Record<string, string | undefined>;
  * value would replace the PKCE challenge, the CSRF `state` or the callback
  * address, so `authorizationParams` may not name them.
  */
+/** Response modes that deliver the response to the GET callback route. */
+const RESPONSE_MODES = ['query', 'jwt', 'query.jwt'] as const;
+
 const RESERVED_AUTHORIZATION_PARAMS = [
   'response_type',
   'client_id',
@@ -239,7 +339,7 @@ function checkAuthorizationParams(params: AuthorizationParams): Record<string, s
     if ((RESERVED_AUTHORIZATION_PARAMS as readonly string[]).includes(name)) {
       throw new LumoAuthConfigError(
         `authorizationParams may not set "${name}": the middleware sets it` +
-          (name === 'scope' ? '. Use the scope option.' : '.'),
+          (name === 'scope' ? '. Use the scope option.' : name === 'response_mode' ? '. Use the responseMode option.' : '.'),
       );
     }
     if (typeof value !== 'string') {
@@ -265,6 +365,8 @@ interface LumoAuthSessionState {
     state: string;
     redirectUri: string;
     returnTo: string;
+    /** `jwt` or `query.jwt` when the request asked for a signed response. */
+    responseMode?: string;
   };
   tokens?: {
     access_token: string;
@@ -319,7 +421,7 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
     let pending = inflight.get(refreshToken);
     if (!pending) {
       pending = auth
-        .refreshToken(refreshToken, { clientSecret: opts.clientSecret })
+        .refreshToken(refreshToken, credential)
         .finally(() => inflight.delete(refreshToken));
       inflight.set(refreshToken, pending);
     }
@@ -327,14 +429,29 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
   };
 
   // Throws LumoAuthConfigError now for a malformed `customDomain`, and when
-  // neither it nor `baseUrl` is set.
-  const auth = new AuthModule({
+  // neither it nor `baseUrl` is set. The backend's auth module, so that a
+  // pushed request (`usePar`) authenticates with the client secret.
+  const auth = new BackendAuthModule({
     baseUrl: opts.baseUrl,
     customDomain: opts.customDomain,
     orgId: opts.organization,
     clientId: opts.clientId,
+    clientSecret: opts.clientSecret,
     fetch: opts.fetch,
+    dpop: opts.dpop,
   });
+  const usePar = opts.usePar === true;
+  const { clientAuth, requestObjectSigning } = checkClientOptions(opts);
+  // The application's credential for the code exchange, the refresh and the revocation.
+  const credential: { clientAuth: ClientAuthentication } | { clientSecret?: string } = clientAuth
+    ? { clientAuth }
+    : { clientSecret: opts.clientSecret };
+  const responseMode = opts.responseMode ?? 'query';
+  if (!(RESPONSE_MODES as readonly string[]).includes(responseMode)) {
+    throw new LumoAuthConfigError(
+      `responseMode must be one of ${RESPONSE_MODES.join(', ')}. form_post and fragment modes cannot reach the callback route.`,
+    );
+  }
 
   // The host app is expected to mount this middleware once on app.use(),
   // so it runs on EVERY request. We hand-route the three auth paths and
@@ -366,6 +483,14 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
     if (sessionState.user) {
       req.user = sessionState.user;
     }
+    const tokens = sessionState.tokens;
+    if (tokens?.access_token) {
+      req.lumoAuth = {
+        tokenType: tokens.token_type ?? 'Bearer',
+        fetch: (input, init) =>
+          authorizedFetch({ accessToken: tokens.access_token, tokenType: tokens.token_type, dpop: opts.dpop, fetch: opts.fetch })(input, init),
+      };
+    }
 
     if (req.method === 'GET' && path === `${prefix}/login`) {
       let extraParams: Record<string, string>;
@@ -375,11 +500,17 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
         next(err);
         return;
       }
-      await handleLogin(req, res, auth, prefix, scope, sessionState, postLoginRedirect, extraParams);
+      try {
+        await handleLogin(req, res, auth, prefix, scope, sessionState, postLoginRedirect, extraParams, usePar, responseMode, clientAuth, requestObjectSigning);
+      } catch (err) {
+        // A refused pushed request (or LumoAuth out of reach): no flow is
+        // stored, and the app's error handler answers.
+        next(err);
+      }
       return;
     }
     if (req.method === 'GET' && path === `${prefix}/callback`) {
-      await handleCallback(req, res, next, auth, sessionState, opts.clientSecret);
+      await handleCallback(req, res, next, auth, sessionState, credential, opts.clientId);
       return;
     }
     if (
@@ -388,7 +519,7 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
     ) {
       await handleLogout(req, res, auth, sessionState, postLogoutRedirect, {
         endSession: endSessionOnLogout,
-        clientSecret: opts.clientSecret,
+        credential,
       });
       return;
     }
@@ -400,20 +531,30 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
 async function handleLogin(
   req: Req,
   res: Res,
-  auth: AuthModule,
+  auth: BackendAuthModule,
   prefix: string,
   scope: string,
   sessionState: LumoAuthSessionState,
   defaultReturnTo: string,
   extraParams: Record<string, string>,
+  usePar: boolean,
+  responseMode: string,
+  clientAuth: ClientAuthentication | undefined,
+  requestObjectSigning: RequestObjectSigning | undefined,
 ): Promise<void> {
   const redirectUri = absoluteUrl(req, `${prefix}/callback`);
   const returnTo = sanitizeReturnTo(req.query.return_to, defaultReturnTo);
+  const signedResponse = responseMode !== 'query';
 
+  // With `usePar` the parameters are pushed first, with `clientAuth` or the
+  // module's default (the client secret, or client_id only).
   const flow = await auth.buildAuthorizationUrl({
     redirectUri,
     scope,
-    extraParams,
+    extraParams: signedResponse ? { ...extraParams, response_mode: responseMode } : extraParams,
+    usePar,
+    clientAuth,
+    requestObject: requestObjectSigning ? (params) => auth.createRequestObject(params, requestObjectSigning) : undefined,
   });
 
   // Persist what we'll need on callback. SameSite session cookie is the
@@ -423,6 +564,7 @@ async function handleLogin(
     state: flow.state,
     redirectUri,
     returnTo,
+    ...(signedResponse ? { responseMode } : {}),
   };
   saveSession(req, sessionState);
 
@@ -435,16 +577,47 @@ async function handleCallback(
   next: Next,
   auth: AuthModule,
   sessionState: LumoAuthSessionState,
-  clientSecret: string | undefined,
+  credential: { clientAuth: ClientAuthentication } | { clientSecret?: string },
+  clientId: string,
 ): Promise<void> {
-  const code = stringQuery(req.query.code);
-  const state = stringQuery(req.query.state);
-  const oauthError = stringQuery(req.query.error);
+  const flow = sessionState.flow;
+  let code = stringQuery(req.query.code);
+  let state = stringQuery(req.query.state);
+  let oauthError = stringQuery(req.query.error);
+  let errorDescription = stringQuery(req.query.error_description);
+
+  // JARM: the request asked for a signed response, so only a verified
+  // `response` counts. A plain `code` or `error` would be a response whose
+  // signature was stripped on the way.
+  if (flow?.responseMode) {
+    const signed = stringQuery(req.query.response);
+    if (!signed) {
+      res.status(400).json({ error: 'invalid_request', error_description: 'Expected a signed authorization response (response)' });
+      return;
+    }
+    try {
+      const verified = await auth.verifyAuthorizationResponse(signed, { clientId });
+      code = typeof verified.code === 'string' ? verified.code : undefined;
+      state = typeof verified.state === 'string' ? verified.state : undefined;
+      oauthError = typeof verified.error === 'string' ? verified.error : undefined;
+      errorDescription = typeof verified.error_description === 'string' ? verified.error_description : undefined;
+    } catch (err) {
+      if (err instanceof LumoAuthValidationError) {
+        res.status(400).json({ error: 'invalid_response', error_description: err.message });
+      } else if (err instanceof LumoAuthError) {
+        // The organization's keys could not be read: nothing was verified.
+        res.status(502).json({ error: 'temporarily_unavailable', error_description: err.message });
+      } else {
+        next(err);
+      }
+      return;
+    }
+  }
 
   if (oauthError) {
     res.status(400).json({
       error: oauthError,
-      error_description: stringQuery(req.query.error_description) ?? '',
+      error_description: errorDescription ?? '',
     });
     return;
   }
@@ -452,7 +625,6 @@ async function handleCallback(
     res.status(400).json({ error: 'invalid_request', error_description: 'Missing code or state' });
     return;
   }
-  const flow = sessionState.flow;
   if (!flow) {
     res.status(400).json({ error: 'invalid_request', error_description: 'No login in progress' });
     return;
@@ -468,10 +640,10 @@ async function handleCallback(
       code,
       redirectUri: flow.redirectUri,
       codeVerifier: flow.codeVerifier,
-      clientSecret,
+      ...credential,
     });
 
-    const user = await fetchUserInfo(auth, tokens.access_token);
+    const user = await fetchUserInfo(auth, tokens.access_token, tokens.token_type);
 
     signedIn = {
       tokens: {
@@ -513,7 +685,7 @@ async function handleLogout(
   auth: AuthModule,
   sessionState: LumoAuthSessionState,
   postLogoutRedirect: string,
-  options: { endSession: boolean; clientSecret?: string },
+  options: { endSession: boolean; credential: { clientAuth: ClientAuthentication } | { clientSecret?: string } },
 ): Promise<void> {
   const tokens = sessionState.tokens;
 
@@ -537,7 +709,7 @@ async function handleLogout(
   if (revocable) {
     try {
       await auth.revokeToken(revocable, undefined, {
-        clientSecret: options.clientSecret,
+        ...options.credential,
         tokenTypeHint: tokens?.refresh_token ? 'refresh_token' : 'access_token',
       });
     } catch {
@@ -599,6 +771,53 @@ async function refreshIfNeeded(
   saveSession(req, sessionState);
 }
 
+/**
+ * Check `clientAuth`, `requestObject` and `dpop` when the middleware is
+ * created. Refused: a client secret next to another client authentication
+ * (two credentials, and the secret would be the weaker one); a fixed
+ * assertion string or a fixed attestation pair (each works for one request,
+ * and the middleware makes many); `requestObject: true` without a private
+ * key; a `dpop` without `createProof()`.
+ */
+function checkClientOptions(opts: LumoAuthMiddlewareOptions): {
+  clientAuth: ClientAuthentication | undefined;
+  requestObjectSigning: RequestObjectSigning | undefined;
+} {
+  const clientAuth = opts.clientAuth;
+  if (clientAuth) {
+    if (opts.clientSecret) {
+      throw new LumoAuthConfigError('Pass clientSecret or clientAuth, not both: the application authenticates with one credential.');
+    }
+    if (clientAuth.method === 'private_key_jwt' && 'clientAssertion' in clientAuth && typeof clientAuth.clientAssertion === 'string') {
+      throw new LumoAuthConfigError(
+        'clientAuth: a fixed client assertion works for one request only. Pass privateKey (the middleware signs a new assertion for every request) or a function.',
+      );
+    }
+    if (clientAuth.method === 'attest_jwt_client_auth' && typeof clientAuth.attestationHeaders !== 'function') {
+      throw new LumoAuthConfigError(
+        'clientAuth: an attestation proof works for one request only. Pass attestationHeaders as a function, for example lumo.auth.clientAttestationAuth(…).',
+      );
+    }
+    checkClientAuthentication(clientAuth, opts.clientId, 'lumoAuthMiddleware');
+  }
+  let requestObjectSigning: RequestObjectSigning | undefined;
+  if (opts.requestObject === true) {
+    if (!clientAuth || clientAuth.method !== 'private_key_jwt' || !('privateKey' in clientAuth)) {
+      throw new LumoAuthConfigError('requestObject: true signs with the privateKey of clientAuth; pass clientAuth with privateKey, or requestObject: { key, kid }.');
+    }
+    requestObjectSigning = { key: clientAuth.privateKey, kid: clientAuth.kid, alg: clientAuth.alg };
+  } else if (opts.requestObject) {
+    if (!opts.requestObject.key) {
+      throw new LumoAuthConfigError('requestObject needs the key that signs the request object: { key, kid }.');
+    }
+    requestObjectSigning = opts.requestObject;
+  }
+  if (opts.dpop !== undefined && typeof (opts.dpop as { createProof?: unknown })?.createProof !== 'function') {
+    throw new LumoAuthConfigError('dpop must be a DPoP proof signer with createProof(), for example WebCryptoDpopSigner.create(key).');
+  }
+  return { clientAuth, requestObjectSigning };
+}
+
 function isAbsoluteHttpUrl(value: string): boolean {
   return /^https?:\/\//i.test(value);
 }
@@ -641,10 +860,10 @@ export function requireAuth(options: RequireAuthOptions = {}): LumoAuthRequestHa
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
-async function fetchUserInfo(auth: AuthModule, accessToken: string): Promise<SessionUser> {
+async function fetchUserInfo(auth: AuthModule, accessToken: string, tokenType: string | undefined): Promise<SessionUser> {
   // We hit the OIDC `/userinfo` endpoint. AuthModule exposes `getUserInfo`
-  // which is the canonical wrapper.
-  const info: UserInfo = await auth.getUserInfo(accessToken);
+  // which is the canonical wrapper; a DPoP-bound token gets a proof.
+  const info: UserInfo = await auth.getUserInfo(accessToken, { tokenType });
   return { ...info } as SessionUser;
 }
 

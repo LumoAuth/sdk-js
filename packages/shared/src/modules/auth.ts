@@ -1,6 +1,47 @@
 import { generateCodeVerifier, generateCodeChallenge, generateState } from '../utils/pkce';
-import { LumoAuthApiError, LumoAuthNetworkError } from '../errors';
+import { LumoAuthApiError, LumoAuthConfigError, LumoAuthError, LumoAuthNetworkError, LumoAuthValidationError } from '../errors';
 import { LumoAuthAddress, type RouteName } from '../routes';
+import { authorizedFetch, fetchWithDpop, type DpopProofProvider } from '../utils/dpop';
+import {
+    applyClientAuthentication,
+    checkClientAuthentication,
+    oauthErrorFromResponse,
+    pollTokenEndpoint,
+    readJsonBody,
+    scopeParameter,
+    type ClientAttestationHeaders,
+    type ClientAuthentication,
+    type TokenPollingOptions,
+} from '../utils/oauth';
+
+import {
+    decodeJws,
+    defaultJwsAlgorithm,
+    isJwsAlgorithm,
+    randomJwtId,
+    signJws,
+    verifyJwsSignature,
+    type JwsAlgorithm,
+    type JwsPrivateKey,
+} from '../utils/jose';
+
+const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
+/** Do not refetch the issuer's keys for unknown `kid`s more often than this. */
+const JWKS_REFETCH_INTERVAL_MS = 30_000;
+/** JWT claims of a JARM response that are not authorization response parameters. */
+const JARM_JWT_CLAIMS = ['aud', 'exp', 'iat', 'nbf', 'jti'];
+/** RFC 9101 §10.8 media type of a request object. */
+const REQUEST_OBJECT_TYP = 'oauth-authz-req+jwt';
+/** Default and longest lifetime of a request object, in seconds. */
+const REQUEST_OBJECT_LIFETIME = 300;
+const REQUEST_OBJECT_MAX_LIFETIME = 600;
+/** Claims that the SDK sets itself, and members a request object may not carry (RFC 9101 §4). */
+const REQUEST_OBJECT_RESERVED = ['iss', 'aud', 'iat', 'nbf', 'exp', 'jti', 'request', 'request_uri'];
+const ATTESTATION_TYP = 'oauth-client-attestation+jwt';
+const ATTESTATION_POP_TYP = 'oauth-client-attestation-pop+jwt';
+/** Default and longest lifetime of an attestation proof (LumoAuth: `exp` at most 10 minutes ahead). */
+const ATTESTATION_POP_LIFETIME = 60;
+const ATTESTATION_POP_MAX_LIFETIME = 600;
 
 // ─── Types ────────────────────────────────────────────────────────────
 
@@ -19,6 +60,30 @@ export interface AuthModuleConfig {
     clientId: string;
     /** Custom fetch implementation */
     fetch?: typeof globalThis.fetch;
+    /**
+     * DPoP proof signer (RFC 9449), for example `await WebCryptoDpopSigner.create(pem)`.
+     * When set, every request to the token endpoint and to the PAR endpoint
+     * carries a new proof (a `use_dpop_nonce` answer is retried once, with a
+     * new client assertion), so the tokens come back DPoP-bound
+     * (`token_type: DPoP`). `getUserInfo()` then needs `{ tokenType: 'DPoP' }`.
+     */
+    dpop?: DpopProofProvider;
+}
+
+/** Options of {@link AuthModule.createRequestObject}. */
+export interface RequestObjectSigningOptions {
+    /** The application's private key: PKCS#8 PEM, a private JWK or a Web Crypto key. Its public key is registered on the application. */
+    key: JwsPrivateKey;
+    /** RS256–RS512, PS256–PS512 or ES256–ES512. Default: the key's natural algorithm (ES by curve, PS256 for RSA). */
+    alg?: JwsAlgorithm;
+    /** `kid` of the registered public key. */
+    kid?: string;
+    /** Another client ID than the module's. */
+    clientId?: string;
+    /** Seconds until `exp`, 1–600. Default 300. */
+    lifetime?: number;
+    /** The `aud`. Default: the organization's issuer identifier. */
+    audience?: string;
 }
 
 export interface AuthorizationUrlOptions {
@@ -28,6 +93,22 @@ export interface AuthorizationUrlOptions {
     scope?: string;
     /** Additional query parameters */
     extraParams?: Record<string, string>;
+    /**
+     * Push the request first (RFC 9126, `pushAuthorizationRequest()`): the
+     * parameters go to LumoAuth directly, and the URL carries only
+     * `client_id` and the `request_uri` of the answer. Needed for an
+     * application with "Require PAR" or a FAPI profile. Default `false`.
+     */
+    usePar?: boolean;
+    /** Client authentication of the pushed request (with `usePar`). The module's default when left out. */
+    clientAuth?: ClientAuthentication;
+    /**
+     * Sign the parameters into a request object (JAR, RFC 9101), for example
+     * `(params) => lumo.auth.createRequestObject(params, { key, kid })` of
+     * `@lumoauth/backend`. With `usePar` only the request object is pushed;
+     * without it the URL carries `client_id` and `request`.
+     */
+    requestObject?: (params: Record<string, string>) => string | Promise<string>;
 }
 
 export interface AuthorizationUrlResult {
@@ -37,7 +118,67 @@ export interface AuthorizationUrlResult {
     codeVerifier: string;
     /** The state parameter — must be verified on callback */
     state: string;
+    /** With `usePar`: the `request_uri` that the URL carries. */
+    requestUri?: string;
+    /** With `usePar`: seconds until `requestUri` expires. */
+    expiresIn?: number;
 }
+
+/** {@link AuthModule.buildAuthorizationUrl} for a request that was pushed already. */
+export interface RequestUriAuthorizationUrlOptions {
+    /** The `request_uri` of `pushAuthorizationRequest()`. */
+    requestUri: string;
+    /** The client ID that pushed it, when it is not the module's. */
+    clientId?: string;
+}
+
+/** Options of {@link AuthModule.pushAuthorizationRequest}. */
+export interface PushAuthorizationRequestOptions {
+    /**
+     * How the client authenticates. `@lumoauth/client` defaults to a public
+     * client (`client_id` only); `@lumoauth/backend` to its client secret.
+     */
+    clientAuth?: ClientAuthentication;
+    /** Another client ID than the module's. */
+    clientId?: string;
+}
+
+/** The pushed authorization request answer (RFC 9126 §2.2). */
+export interface PushedAuthorizationRequest {
+    /** The reference to send to the authorization endpoint, once. */
+    requestUri: string;
+    /** Seconds until `requestUri` expires. */
+    expiresIn: number;
+}
+
+/** Options of {@link AuthModule.verifyAuthorizationResponse}. */
+export interface VerifyAuthorizationResponseOptions {
+    /** The client ID that the response must name in `aud`. Default: the module's. */
+    clientId?: string;
+    /** The `state` of the request. When given, the response must carry it. */
+    expectedState?: string;
+    /** The issuer that the response must name in `iss`. Default: the organization's issuer identifier. */
+    issuer?: string;
+    /** Seconds of clock skew allowed for `exp` and `nbf`. Default 60. */
+    clockSkew?: number;
+}
+
+/**
+ * The parameters of a verified authorization response: `code` and `state`,
+ * or `error` (with `error_description`), and the RFC 9207 `iss`.
+ */
+export interface AuthorizationResponse {
+    iss: string;
+    code?: string;
+    state?: string;
+    error?: string;
+    error_description?: string;
+    error_uri?: string;
+    [parameter: string]: unknown;
+}
+
+/** Members of a pushed request that a caller may not set as parameters. */
+const PUSH_REFUSED_PARAMETERS = ['request_uri', 'client_secret', 'client_assertion', 'client_assertion_type'];
 
 export interface TokenResponse {
     access_token: string;
@@ -62,6 +203,30 @@ export interface TokenExchangeOptions {
      * this and rely on PKCE alone.
      */
     clientSecret?: string;
+    /**
+     * Another client authentication than `clientSecret`, for example the
+     * attestation pair (`auth.clientAttestationAuth()`) or `private_key_jwt`.
+     * Pass one of the two, not both.
+     */
+    clientAuth?: ClientAuthentication;
+}
+
+/** Options of {@link AuthModule.clientAttestationHeaders}. */
+export interface ClientAttestationOptions {
+    /** The client attestation JWT (`typ: oauth-client-attestation+jwt`) that your attester issued to this instance, as it is. */
+    attestation: string;
+    /** The instance's private key: the key whose public half is the attestation's `cnf.jwk`. A Web Crypto key or a private JWK. */
+    instanceKey: JwsPrivateKey;
+    /** RS/PS/ES 256–512. Default: the key's `alg`, else ES256/ES384/ES512 by curve, PS256 for RSA. */
+    alg?: JwsAlgorithm;
+    /** A challenge that the server gave the client, put in the `challenge` claim. */
+    challenge?: string;
+    /** Another client ID than the module's (the attestation's `sub`). */
+    clientId?: string;
+    /** Seconds until the proof's `exp`, 1–600. Default 60. */
+    lifetime?: number;
+    /** The proof's `aud`. Default: the organization's issuer identifier. */
+    audience?: string;
 }
 
 export interface UserInfo {
@@ -180,6 +345,49 @@ export interface PasswordLoginResult {
     challengeUrl?: string;
 }
 
+/** Options of {@link AuthModule.deviceAuthorization}. */
+export interface DeviceAuthorizationOptions {
+    /** Another client ID than the module's. */
+    clientId?: string;
+    /** Space-separated scope values, or a list. Without it the server grants `openid profile email` (those the client may have). */
+    scope?: string | string[];
+    /** RFC 8707 `resource`: the API that the tokens are for. One value. */
+    resource?: string;
+    /**
+     * How the client authenticates. A public client sends `client_id` only
+     * (the default of `@lumoauth/client`); a confidential client
+     * authenticates as it does at the token endpoint (the default of
+     * `@lumoauth/backend` is its client secret).
+     */
+    clientAuth?: ClientAuthentication;
+}
+
+/** The device authorization answer (RFC 8628 §3.2). */
+export interface DeviceAuthorization {
+    /** The code that the device polls with. Keep it on the device. */
+    deviceCode: string;
+    /** The short code that the person types at `verificationUri`. */
+    userCode: string;
+    /** Where the person goes to enter `userCode`. */
+    verificationUri: string;
+    /** `verificationUri` with the code filled in, for a link or a QR code. */
+    verificationUriComplete?: string;
+    /** Seconds until `deviceCode` and `userCode` expire. */
+    expiresIn: number;
+    /** Seconds to wait between polls (5 when the server names none). */
+    interval: number;
+    /** The server's answer as it came (snake_case members). */
+    raw: Record<string, unknown>;
+}
+
+/** Options of {@link AuthModule.pollDeviceToken}. */
+export interface PollDeviceTokenOptions extends TokenPollingOptions {
+    /** The client ID that started the flow, when it is not the module's. */
+    clientId?: string;
+    /** How the client authenticates on each poll (as for `deviceAuthorization()`). */
+    clientAuth?: ClientAuthentication;
+}
+
 const EMPTY_EMAIL_CHECK: EmailCheckResult = {
     exists: false,
     hasPasskey: false,
@@ -224,11 +432,16 @@ export class AuthModule {
     // Protected so that @lumoauth/backend can add the server-only grants.
     protected readonly clientId: string;
     protected readonly fetchFn: typeof globalThis.fetch;
+    /** The issuer's signing keys for JARM, with the time of the last refetch for an unknown `kid`. */
+    private issuerKeys: { keys: JsonWebKey[]; missRefetchAt: number } | undefined;
+    /** The DPoP signer of token-endpoint and PAR requests, when one is configured. */
+    protected readonly dpop: DpopProofProvider | undefined;
 
     constructor(config: AuthModuleConfig) {
         this.address = new LumoAuthAddress(config).required();
         this.clientId = config.clientId;
         this.fetchFn = config.fetch ?? globalThis.fetch.bind(globalThis);
+        this.dpop = config.dpop;
     }
 
     /** Absolute URL for an org-scoped route from the shared registry. */
@@ -242,10 +455,23 @@ export class AuthModule {
      * Build the authorization URL with PKCE parameters.
      * Returns the URL, code verifier, and state — all of which must
      * be persisted by the caller until the callback is received.
+     *
+     * With `usePar`, the parameters are pushed first and the URL carries
+     * only `client_id` and `request_uri`. With `{ requestUri }` alone (a
+     * request pushed by `pushAuthorizationRequest()`), it returns that URL.
      */
+    async buildAuthorizationUrl(options: RequestUriAuthorizationUrlOptions): Promise<{ url: string }>;
+    async buildAuthorizationUrl(options: AuthorizationUrlOptions): Promise<AuthorizationUrlResult>;
     async buildAuthorizationUrl(
-        options: AuthorizationUrlOptions
-    ): Promise<AuthorizationUrlResult> {
+        options: AuthorizationUrlOptions | RequestUriAuthorizationUrlOptions,
+    ): Promise<AuthorizationUrlResult | { url: string }> {
+        if ('requestUri' in options && typeof options.requestUri === 'string') {
+            if (!options.requestUri) {
+                throw new LumoAuthConfigError('buildAuthorizationUrl() needs the requestUri of pushAuthorizationRequest().');
+            }
+            return { url: this.requestUriUrl(options.requestUri, options.clientId ?? this.clientId) };
+        }
+        const opts = options as AuthorizationUrlOptions;
         const codeVerifier = generateCodeVerifier();
         const codeChallenge = await generateCodeChallenge(codeVerifier);
         const state = generateState();
@@ -253,16 +479,209 @@ export class AuthModule {
         const params = new URLSearchParams({
             response_type: 'code',
             client_id: this.clientId,
-            redirect_uri: options.redirectUri,
-            scope: options.scope ?? 'openid profile email',
+            redirect_uri: opts.redirectUri,
+            scope: opts.scope ?? 'openid profile email',
             code_challenge: codeChallenge,
             code_challenge_method: 'S256',
             state,
-            ...(options.extraParams ?? {}),
+            ...(opts.extraParams ?? {}),
         });
+
+        if (opts.requestObject) {
+            // RFC 9101 §5 / RFC 9126 §3: the signed object carries every
+            // parameter; outside it only client_id (and the client
+            // authentication of a pushed request).
+            const request = await opts.requestObject(Object.fromEntries(params));
+            if (typeof request !== 'string' || request === '') {
+                throw new LumoAuthConfigError('buildAuthorizationUrl(): requestObject() returned no request object.');
+            }
+            if (!opts.usePar) {
+                const query = new URLSearchParams({ client_id: this.clientId, request });
+                return { url: `${this.routeUrl('oauth.authorize')}?${query.toString()}`, codeVerifier, state };
+            }
+            const pushed = await this.pushAuthorizationRequest({ request }, { clientAuth: opts.clientAuth });
+            return { url: this.requestUriUrl(pushed.requestUri, this.clientId), codeVerifier, state, requestUri: pushed.requestUri, expiresIn: pushed.expiresIn };
+        }
+
+        if (opts.usePar) {
+            const pushed = await this.pushAuthorizationRequest(Object.fromEntries(params), { clientAuth: opts.clientAuth });
+            return {
+                url: this.requestUriUrl(pushed.requestUri, this.clientId),
+                codeVerifier,
+                state,
+                requestUri: pushed.requestUri,
+                expiresIn: pushed.expiresIn,
+            };
+        }
 
         const url = `${this.routeUrl('oauth.authorize')}?${params.toString()}`;
         return { url, codeVerifier, state };
+    }
+
+    /**
+     * Push the parameters of an authorization request to LumoAuth (RFC 9126,
+     * `POST …/oauth/par`) and get a `request_uri` for the authorization URL
+     * (`buildAuthorizationUrl({ requestUri })`). The parameters never pass
+     * through the browser, and LumoAuth checks them before the person signs
+     * in. The parameters can be a signed request object instead
+     * (`{ request: jwt }`, see `createRequestObject()` of
+     * `@lumoauth/backend`).
+     *
+     * `client_id` and the client authentication come from `clientAuth`;
+     * parameters with the value `undefined` are left out.
+     *
+     * @throws {LumoAuthConfigError} for `request_uri` or a credential among
+     *   the parameters, a `client_id` of another client, or a missing value
+     *   of `clientAuth`.
+     * @throws {LumoAuthAuthenticationError} when the client authentication is refused.
+     * @throws {LumoAuthApiError} for any other refusal (`invalid_request`,
+     *   `invalid_target`, `invalid_request_object`, …).
+     */
+    async pushAuthorizationRequest(
+        params: Record<string, string | undefined>,
+        options: PushAuthorizationRequestOptions = {},
+    ): Promise<PushedAuthorizationRequest> {
+        const clientId = options.clientId ?? this.clientId;
+        const form = new URLSearchParams();
+        for (const [name, value] of Object.entries(params ?? {})) {
+            if (value === undefined || value === null) continue;
+            if (PUSH_REFUSED_PARAMETERS.includes(name)) {
+                throw new LumoAuthConfigError(
+                    name === 'request_uri'
+                        ? 'pushAuthorizationRequest(): request_uri is not allowed in a pushed request.'
+                        : `pushAuthorizationRequest(): pass the client credential as clientAuth, not as the parameter ${name}.`,
+                );
+            }
+            if (name === 'client_id' && value !== clientId) {
+                throw new LumoAuthConfigError(`pushAuthorizationRequest(): client_id ${value} is not the client of the request (${clientId}).`);
+            }
+            form.set(name, String(value));
+        }
+        const clientAuth = options.clientAuth ?? this.defaultClientAuthentication();
+        checkClientAuthentication(clientAuth, clientId, 'pushAuthorizationRequest');
+        // Built for every attempt: a DPoP nonce retry needs a new client assertion.
+        const data = await this.postForm<Record<string, unknown>>(
+            this.routeUrl('oauth.par'),
+            async () => {
+                const body = new URLSearchParams(form);
+                const headers: Record<string, string> = {};
+                await this.applyClientAuth(clientAuth, clientId, body, headers, 'pushAuthorizationRequest');
+                return { body, headers };
+            },
+            'Pushed authorization request',
+            'PAR_ERROR',
+            {},
+            { dpop: true },
+        );
+        if (typeof data.request_uri !== 'string' || data.request_uri === '' || typeof data.expires_in !== 'number') {
+            throw new LumoAuthValidationError('The pushed authorization request answer lacks request_uri or expires_in.', [data]);
+        }
+        return { requestUri: data.request_uri, expiresIn: data.expires_in };
+    }
+
+    // ── Signed authorization responses (JARM) ────────────────────────
+
+    /**
+     * Verify the signed authorization response of a callback (JWT Secured
+     * Authorization Response Mode, `response_mode=jwt`, `query.jwt`,
+     * `form_post.jwt` or `fragment.jwt`) before its code or state is used.
+     * The callback then carries one parameter, `response`.
+     *
+     * Checks, in order: a compact JWS whose `alg` is RS/PS/ES 256–512 (never
+     * `none` or HMAC) and that names a `kid`; `iss` is the organization's
+     * issuer; `aud` is (or contains) the client ID; `exp` has not passed and
+     * `nbf` has (60 s of clock skew); the signature, with the issuer's key of
+     * that `kid` (read from the discovery document's `jwks_uri`, cached, and
+     * read again once for an unknown `kid`); `state` when `expectedState` is
+     * given.
+     *
+     * Browser-safe (Web Crypto). An error answer of LumoAuth is returned as
+     * the parameters (`error`, `error_description`), not thrown.
+     *
+     * @returns The response parameters: `code` and `state`, or `error`, and `iss`.
+     * @throws {LumoAuthValidationError} when the response is refused; `issues[0]`
+     *   is `{ code: 'invalid_authorization_response', reason }`.
+     * @throws {LumoAuthApiError} / {@link LumoAuthNetworkError} when the issuer's keys cannot be read.
+     *
+     * @example
+     * ```ts
+     * const params = new URLSearchParams(location.search);
+     * const { code, state, error } = await auth.verifyAuthorizationResponse(params.get('response')!, {
+     *   expectedState: saved.state,
+     * });
+     * ```
+     */
+    async verifyAuthorizationResponse(response: string, options: VerifyAuthorizationResponseOptions = {}): Promise<AuthorizationResponse> {
+        const refuse = (reason: string, why: string) =>
+            new LumoAuthValidationError(`The signed authorization response was refused: ${why}.`, [{ code: 'invalid_authorization_response', reason }]);
+        const parts = decodeJws(response);
+        if (!parts) throw refuse('malformed', 'it is not a compact JWS');
+        const alg = parts.header.alg;
+        if (!isJwsAlgorithm(alg)) throw refuse('alg', `the algorithm ${String(alg)} is not accepted`);
+        const kid = parts.header.kid;
+        if (typeof kid !== 'string' || kid === '') throw refuse('kid', 'the header names no kid');
+
+        const claims = parts.payload;
+        const issuer = options.issuer ?? this.address.issuer;
+        if (claims.iss !== issuer) throw refuse('iss', `iss is not ${issuer}`);
+        const clientId = options.clientId ?? this.clientId;
+        const aud = claims.aud;
+        if (!(aud === clientId || (Array.isArray(aud) && aud.includes(clientId)))) throw refuse('aud', `aud does not name ${clientId}`);
+        const now = Math.floor(Date.now() / 1000);
+        const skew = options.clockSkew ?? 60;
+        if (typeof claims.exp !== 'number' || claims.exp < now - skew) throw refuse('exp', 'it has expired or has no exp');
+        if (claims.nbf !== undefined && (typeof claims.nbf !== 'number' || claims.nbf > now + skew)) throw refuse('nbf', 'it is not valid yet');
+
+        const jwk = await this.issuerKey(kid);
+        if (!jwk) throw refuse('kid', `the issuer has no key ${kid}`);
+        if (!(await verifyJwsSignature(parts, jwk, alg))) throw refuse('signature', 'the signature does not verify');
+        if (options.expectedState !== undefined && claims.state !== options.expectedState) throw refuse('state', 'state does not match the request');
+
+        const params: Record<string, unknown> = {};
+        for (const [name, value] of Object.entries(claims)) {
+            if (!JARM_JWT_CLAIMS.includes(name)) params[name] = value;
+        }
+        return params as AuthorizationResponse;
+    }
+
+    /** The issuer's key with this `kid`: cached, read again once for an unknown one (at most every 30 s). */
+    private async issuerKey(kid: string): Promise<JsonWebKey | undefined> {
+        if (!this.issuerKeys) this.issuerKeys = { keys: await this.fetchIssuerKeys(), missRefetchAt: 0 };
+        const find = () => this.issuerKeys?.keys.find((k) => (k as { kid?: unknown }).kid === kid);
+        let jwk = find();
+        if (!jwk && Date.now() - this.issuerKeys.missRefetchAt >= JWKS_REFETCH_INTERVAL_MS) {
+            this.issuerKeys = { keys: await this.fetchIssuerKeys(), missRefetchAt: Date.now() };
+            jwk = find();
+        }
+        return jwk;
+    }
+
+    /** The organization's signing keys: discovery document → `jwks_uri`. */
+    private async fetchIssuerKeys(): Promise<JsonWebKey[]> {
+        const getJson = async (url: string, what: string): Promise<Record<string, unknown>> => {
+            let res: Response;
+            try {
+                res = await this.fetchFn(url, { headers: { Accept: 'application/json' } });
+            } catch (error) {
+                throw new LumoAuthNetworkError(`${what} failed: ${error instanceof Error ? error.message : String(error)}`, error);
+            }
+            const data = await readJsonBody(res);
+            if (!res.ok) throw oauthErrorFromResponse(res.status, data, what, 'DISCOVERY_ERROR', res.headers);
+            return data;
+        };
+        const discovery = await getJson(this.address.wellKnown('openid-configuration'), 'Issuer discovery');
+        const jwksUri = typeof discovery.jwks_uri === 'string' ? discovery.jwks_uri : this.address.wellKnown('jwks.json');
+        const jwks = await getJson(jwksUri, 'Issuer key set request');
+        if (!Array.isArray(jwks.keys)) {
+            throw new LumoAuthValidationError("The issuer's key set has no keys member.", [{ jwks_uri: jwksUri }]);
+        }
+        return jwks.keys as JsonWebKey[];
+    }
+
+    /** The authorization URL of a pushed request: `client_id` and `request_uri` only. */
+    private requestUriUrl(requestUri: string, clientId: string): string {
+        const params = new URLSearchParams({ client_id: clientId, request_uri: requestUri });
+        return `${this.routeUrl('oauth.authorize')}?${params.toString()}`;
     }
 
     // ── Token Exchange ───────────────────────────────────────────────
@@ -280,11 +699,7 @@ export class AuthModule {
             client_id: this.clientId,
             code_verifier: options.codeVerifier,
         });
-        if (options.clientSecret) {
-            body.set('client_secret', options.clientSecret);
-        }
-
-        return this.postTokenRequest(body);
+        return this.authenticatedTokenRequest(body, 'exchangeCodeForTokens', options.clientSecret, options.clientAuth);
     }
 
     /**
@@ -324,18 +739,295 @@ export class AuthModule {
      */
     async refreshToken(
         refreshToken: string,
-        options: { clientSecret?: string } = {},
+        options: { clientSecret?: string; clientAuth?: ClientAuthentication } = {},
     ): Promise<TokenResponse> {
         const body = new URLSearchParams({
             grant_type: 'refresh_token',
             refresh_token: refreshToken,
             client_id: this.clientId,
         });
-        if (options.clientSecret) {
-            body.set('client_secret', options.clientSecret);
-        }
+        return this.authenticatedTokenRequest(body, 'refreshToken', options.clientSecret, options.clientAuth);
+    }
 
-        return this.postTokenRequest(body);
+    /**
+     * A token request with `client_secret` (the older option) or with one
+     * client authentication. Without either, the body names only `client_id`.
+     */
+    private async authenticatedTokenRequest(
+        body: URLSearchParams,
+        caller: string,
+        clientSecret: string | undefined,
+        clientAuth: ClientAuthentication | undefined,
+    ): Promise<TokenResponse> {
+        if (!clientAuth) {
+            if (clientSecret) body.set('client_secret', clientSecret);
+            return this.postTokenRequest(body);
+        }
+        if (clientSecret) {
+            throw new LumoAuthConfigError(`${caller}(): pass clientSecret or clientAuth, not both.`);
+        }
+        checkClientAuthentication(clientAuth, this.clientId, caller);
+        // Built for every attempt: a DPoP nonce retry needs a new client assertion.
+        return this.postForm<TokenResponse>(
+            this.routeUrl('oauth.token'),
+            async () => {
+                const attempt = new URLSearchParams(body);
+                const headers: Record<string, string> = {};
+                await this.applyClientAuth(clientAuth, this.clientId, attempt, headers, caller);
+                return { body: attempt, headers };
+            },
+            'Token request',
+            'TOKEN_ERROR',
+            {},
+            { dpop: true },
+        );
+    }
+
+    // ── Signed request objects (JAR, RFC 9101) ───────────────────────
+
+    /**
+     * Sign authorization request parameters into a request object (RFC
+     * 9101): header `typ: oauth-authz-req+jwt`, `alg`, `kid`; claims = the
+     * parameters plus `iss` and `client_id` = the client ID, `aud` = the
+     * organization's issuer identifier, `iat`, `nbf` (now), `exp` (default 5
+     * minutes, at most 10) and a random `jti`. Parameters with the value
+     * `undefined` are left out. Send it by PAR or as the `request` parameter;
+     * `buildAuthorizationUrl({ requestObject })` does either.
+     *
+     * Server code: the key is the application's private key (Web Crypto, so
+     * it also runs in edge runtimes). `@lumoauth/backend` also takes PEM of
+     * other forms and Node `KeyObject`s.
+     *
+     * @throws {LumoAuthConfigError} without a key or a client ID; for a
+     *   lifetime outside 1–600 seconds; for a parameter that the SDK sets
+     *   (`iss`, `aud`, `iat`, `nbf`, `exp`, `jti`) or that a request object
+     *   may not carry (`request`, `request_uri`), or a `client_id` of another
+     *   client; for a public key or one that does not fit `alg`.
+     */
+    async createRequestObject(params: Record<string, string | undefined>, options: RequestObjectSigningOptions): Promise<string> {
+        const clientId = options?.clientId ?? this.clientId;
+        if (!clientId) {
+            throw new LumoAuthConfigError("createRequestObject() needs the application's clientId.");
+        }
+        if (!options?.key) {
+            throw new LumoAuthConfigError("createRequestObject() needs the application's private key.");
+        }
+        const lifetime = options.lifetime ?? REQUEST_OBJECT_LIFETIME;
+        if (!Number.isInteger(lifetime) || lifetime < 1 || lifetime > REQUEST_OBJECT_MAX_LIFETIME) {
+            throw new LumoAuthConfigError(`createRequestObject(): lifetime must be a whole number of seconds from 1 to ${REQUEST_OBJECT_MAX_LIFETIME}.`);
+        }
+        const claims: Record<string, unknown> = {};
+        for (const [name, value] of Object.entries(params ?? {})) {
+            if (value === undefined || value === null) continue;
+            if (REQUEST_OBJECT_RESERVED.includes(name)) {
+                throw new LumoAuthConfigError(`createRequestObject(): ${name} may not be a parameter of the request object.`);
+            }
+            if (name === 'client_id' && value !== clientId) {
+                throw new LumoAuthConfigError(`createRequestObject(): client_id ${value} is not the client of the request (${clientId}).`);
+            }
+            claims[name] = value;
+        }
+        const alg = options.alg ?? defaultJwsAlgorithm(options.key);
+        if (!alg || !isJwsAlgorithm(alg)) {
+            throw new LumoAuthConfigError(`createRequestObject(): ${alg ? `algorithm ${String(alg)} is not accepted` : 'pass alg; it does not follow from this key'}.`);
+        }
+        const now = Math.floor(Date.now() / 1000);
+        Object.assign(claims, {
+            iss: clientId,
+            client_id: clientId,
+            aud: options.audience ?? this.address.issuer,
+            iat: now,
+            nbf: now,
+            exp: now + lifetime,
+            jti: randomJwtId(),
+        });
+        const header: Record<string, unknown> = { typ: REQUEST_OBJECT_TYP };
+        if (options.kid) header.kid = options.kid;
+        return signJws(header, claims, options.key, alg);
+    }
+
+    // ── Attestation-based client authentication ──────────────────────
+
+    /**
+     * The header pair of attestation-based client authentication
+     * (`attest_jwt_client_auth`): `OAuth-Client-Attestation` (the attestation
+     * as your attester issued it) and `OAuth-Client-Attestation-PoP`, a proof
+     * of possession signed with the instance key: header `typ:
+     * oauth-client-attestation-pop+jwt`; claims `iss` = the client ID, `aud`
+     * = the organization's issuer identifier, `iat`, `exp` (default one
+     * minute; LumoAuth needs it), a random `jti` and `challenge` when given.
+     *
+     * Each proof works once. For a call, pass `clientAttestationAuth()` as
+     * `clientAuth`: it makes a new proof for every request. The application
+     * needs attestation-based client authentication switched on, with the
+     * attester's issuer and key set address.
+     *
+     * Browser-safe (Web Crypto): the instance key can be a non-extractable
+     * `CryptoKey`.
+     *
+     * @throws {LumoAuthConfigError} when the attestation is not a JWT with
+     *   `typ: oauth-client-attestation+jwt`, names another client in `sub`,
+     *   or when the instance key is missing, public, or does not fit `alg`;
+     *   for a lifetime outside 1–600 seconds.
+     */
+    async clientAttestationHeaders(options: ClientAttestationOptions): Promise<ClientAttestationHeaders> {
+        const clientId = options?.clientId ?? this.clientId;
+        if (!clientId) {
+            throw new LumoAuthConfigError("clientAttestationHeaders() needs the application's clientId.");
+        }
+        const attestation = decodeJws(options?.attestation);
+        if (!attestation) {
+            throw new LumoAuthConfigError('clientAttestationHeaders(): the attestation is not a JWT.');
+        }
+        if (attestation.header.typ !== ATTESTATION_TYP) {
+            throw new LumoAuthConfigError(`clientAttestationHeaders(): the attestation must have typ ${ATTESTATION_TYP}.`);
+        }
+        if (typeof attestation.payload.sub === 'string' && attestation.payload.sub !== clientId) {
+            throw new LumoAuthConfigError(`clientAttestationHeaders(): the attestation is for ${attestation.payload.sub}, not for ${clientId}.`);
+        }
+        if (!options.instanceKey) {
+            throw new LumoAuthConfigError("clientAttestationHeaders() needs the instance's private key.");
+        }
+        const lifetime = options.lifetime ?? ATTESTATION_POP_LIFETIME;
+        if (!Number.isInteger(lifetime) || lifetime < 1 || lifetime > ATTESTATION_POP_MAX_LIFETIME) {
+            throw new LumoAuthConfigError(`clientAttestationHeaders(): lifetime must be a whole number of seconds from 1 to ${ATTESTATION_POP_MAX_LIFETIME}.`);
+        }
+        const alg = options.alg ?? defaultJwsAlgorithm(options.instanceKey);
+        if (!alg) {
+            throw new LumoAuthConfigError('clientAttestationHeaders(): pass alg; it does not follow from the instance key.');
+        }
+        const now = Math.floor(Date.now() / 1000);
+        const claims: Record<string, unknown> = {
+            iss: clientId,
+            aud: options.audience ?? this.address.issuer,
+            iat: now,
+            exp: now + lifetime,
+            jti: randomJwtId(),
+        };
+        if (options.challenge) claims.challenge = options.challenge;
+        const pop = await signJws({ typ: ATTESTATION_POP_TYP }, claims, options.instanceKey, alg);
+        return { 'OAuth-Client-Attestation': options.attestation, 'OAuth-Client-Attestation-PoP': pop };
+    }
+
+    /**
+     * Attestation-based client authentication for the `clientAuth` option
+     * of a call (token, PAR, device authorization, introspection): a new
+     * proof from {@link clientAttestationHeaders} for every request.
+     */
+    clientAttestationAuth(options: ClientAttestationOptions): ClientAuthentication {
+        return { method: 'attest_jwt_client_auth', attestationHeaders: () => this.clientAttestationHeaders(options) };
+    }
+
+    // ── Device authorization (RFC 8628) ──────────────────────────────
+
+    /**
+     * Start the device authorization grant, for a device without a browser
+     * or keyboard (a CLI, a TV, an agent on a headless host). Show the
+     * person `userCode` and `verificationUri` (or `verificationUriComplete`
+     * as a link or QR code), then call {@link pollDeviceToken}.
+     *
+     * The application needs the device code grant
+     * (`urn:ietf:params:oauth:grant-type:device_code`).
+     *
+     * @throws {LumoAuthConfigError} without a client ID, or without the value
+     *   that `clientAuth` needs.
+     * @throws {LumoAuthApiError} when the server refuses: `code` is the
+     *   server's `error`, for example `invalid_client`, `unauthorized_client`
+     *   or `invalid_scope`.
+     *
+     * @example
+     * ```ts
+     * const start = await auth.deviceAuthorization({ scope: 'openid profile offline_access' });
+     * console.log(`Open ${start.verificationUri} and enter ${start.userCode}`);
+     * const tokens = await auth.pollDeviceToken(start.deviceCode, start);
+     * ```
+     */
+    async deviceAuthorization(options: DeviceAuthorizationOptions = {}): Promise<DeviceAuthorization> {
+        const body = new URLSearchParams();
+        const headers: Record<string, string> = {};
+        // The endpoint names the client from the body, also with Basic.
+        await this.applyClientAuth(
+            options.clientAuth ?? this.defaultClientAuthentication(),
+            options.clientId ?? this.clientId,
+            body,
+            headers,
+            'deviceAuthorization',
+            true,
+        );
+        const scope = scopeParameter(options.scope);
+        if (scope) body.set('scope', scope);
+        if (options.resource) body.set('resource', options.resource);
+
+        const data = await this.postForm<Record<string, unknown>>(
+            this.routeUrl('oauth.deviceAuthorization'),
+            body,
+            'Device authorization',
+            'DEVICE_AUTHORIZATION_ERROR',
+            headers,
+        );
+        const text = (name: string): string | undefined => (typeof data[name] === 'string' && data[name] !== '' ? (data[name] as string) : undefined);
+        const seconds = (name: string): number | undefined => (typeof data[name] === 'number' && Number.isFinite(data[name]) ? (data[name] as number) : undefined);
+        const deviceCode = text('device_code');
+        const userCode = text('user_code');
+        const verificationUri = text('verification_uri');
+        const expiresIn = seconds('expires_in');
+        if (!deviceCode || !userCode || !verificationUri || expiresIn === undefined) {
+            throw new LumoAuthValidationError('The device authorization answer lacks device_code, user_code, verification_uri or expires_in.', [data]);
+        }
+        return {
+            deviceCode,
+            userCode,
+            verificationUri,
+            verificationUriComplete: text('verification_uri_complete'),
+            expiresIn,
+            interval: seconds('interval') ?? 5,
+            raw: data,
+        };
+    }
+
+    /**
+     * Poll the token endpoint until the person approved the device (RFC 8628
+     * §3.4). Waits `interval` seconds (default 5) before each request, keeps
+     * polling while the answer is `authorization_pending`, adds 5 seconds for
+     * good on `slow_down`, and stops at `expiresIn`. Pass the result of
+     * {@link deviceAuthorization} as the options to use its timings.
+     *
+     * @throws {LumoAuthApprovalDeniedError} when the person denied the device (`access_denied`).
+     * @throws {LumoAuthApprovalTimeoutError} on `expired_token`, or when `expiresIn` passes.
+     * @throws {LumoAuthApiError} for any other error answer, with the server's code.
+     */
+    async pollDeviceToken(deviceCode: string, options: PollDeviceTokenOptions = {}): Promise<TokenResponse> {
+        if (!deviceCode) {
+            throw new LumoAuthConfigError('pollDeviceToken() needs the device code of deviceAuthorization().');
+        }
+        const clientId = options.clientId ?? this.clientId;
+        const clientAuth = options.clientAuth ?? this.defaultClientAuthentication();
+        checkClientAuthentication(clientAuth, clientId, 'pollDeviceToken');
+        return pollTokenEndpoint<TokenResponse>(
+            (signal) =>
+                this.sendForm(
+                    this.routeUrl('oauth.token'),
+                    async () => {
+                        const body = new URLSearchParams({ grant_type: DEVICE_CODE_GRANT, device_code: deviceCode });
+                        const headers: Record<string, string> = {};
+                        await this.applyClientAuth(clientAuth, clientId, body, headers, 'pollDeviceToken');
+                        return { body, headers };
+                    },
+                    'Device token request',
+                    { dpop: true, signal },
+                ),
+            options,
+            'Device token request',
+        );
+    }
+
+    /**
+     * How the client authenticates when a call names no `clientAuth`. In
+     * this module, a public client: `client_id` only. `@lumoauth/backend`
+     * uses its client secret.
+     */
+    protected defaultClientAuthentication(): ClientAuthentication {
+        return { method: 'none' };
     }
 
     // ── Token Revocation ─────────────────────────────────────────────
@@ -351,24 +1043,28 @@ export class AuthModule {
     async revokeToken(
         token: string,
         accessToken?: string,
-        options: { clientSecret?: string; tokenTypeHint?: 'access_token' | 'refresh_token' } = {},
+        options: { clientSecret?: string; clientAuth?: ClientAuthentication; tokenTypeHint?: 'access_token' | 'refresh_token' } = {},
     ): Promise<void> {
-        const headers: Record<string, string> = {
-            'Content-Type': 'application/x-www-form-urlencoded',
-        };
-        if (accessToken) {
-            headers['Authorization'] = `Bearer ${accessToken}`;
-        }
-        const body = new URLSearchParams({ token, client_id: this.clientId });
-        if (options.clientSecret) body.set('client_secret', options.clientSecret);
-        if (options.tokenTypeHint) body.set('token_type_hint', options.tokenTypeHint);
-
         try {
-            await this.fetchFn(this.routeUrl('oauth.revoke'), {
-                method: 'POST',
-                headers,
-                body,
-            });
+            await this.sendForm(
+                this.routeUrl('oauth.revoke'),
+                async () => {
+                    const headers: Record<string, string> = {};
+                    const body = new URLSearchParams({ token });
+                    if (options.tokenTypeHint) body.set('token_type_hint', options.tokenTypeHint);
+                    if (options.clientAuth) {
+                        // The application authenticates itself; no Bearer header next to it.
+                        await this.applyClientAuth(options.clientAuth, this.clientId, body, headers, 'revokeToken');
+                    } else {
+                        if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+                        body.set('client_id', this.clientId);
+                        if (options.clientSecret) body.set('client_secret', options.clientSecret);
+                    }
+                    return { body, headers };
+                },
+                'Token revocation',
+                {},
+            );
         } catch {
             // Best-effort revocation — don't throw
         }
@@ -397,13 +1093,10 @@ export class AuthModule {
     /**
      * Fetch user info from the OIDC userinfo endpoint.
      */
-    async getUserInfo(accessToken: string): Promise<UserInfo> {
-        const res = await this.fetchFn(this.routeUrl('oauth.userinfo'), {
-            headers: {
-                Authorization: `Bearer ${accessToken}`,
-                Accept: 'application/json',
-            },
-        });
+    async getUserInfo(accessToken: string, options: { tokenType?: string | null } = {}): Promise<UserInfo> {
+        // A DPoP-bound token travels with the DPoP scheme and a proof (`ath`).
+        const call = authorizedFetch({ accessToken, tokenType: options.tokenType, dpop: this.dpop, fetch: this.fetchFn });
+        const res = await call(this.routeUrl('oauth.userinfo'), { headers: { Accept: 'application/json' } });
 
         if (!res.ok) {
             throw new LumoAuthApiError(
@@ -603,47 +1296,75 @@ export class AuthModule {
     // ── Internal ─────────────────────────────────────────────────────
 
     protected async postTokenRequest(body: URLSearchParams): Promise<TokenResponse> {
-        return this.postForm<TokenResponse>(this.routeUrl('oauth.token'), body, 'Token request', 'TOKEN_ERROR');
+        return this.postForm<TokenResponse>(this.routeUrl('oauth.token'), body, 'Token request', 'TOKEN_ERROR', {}, { dpop: true });
+    }
+
+    /**
+     * Add a client authentication to a form; an assertion that the SDK signs
+     * (`privateKey`) gets the organization's issuer as `aud`.
+     */
+    protected applyClientAuth(
+        auth: ClientAuthentication,
+        clientId: string,
+        body: URLSearchParams,
+        headers: Record<string, string>,
+        caller: string,
+        clientIdWithBasic = false,
+    ): Promise<void> {
+        return applyClientAuthentication(auth, clientId, body, headers, { caller, clientIdWithBasic, audience: this.address.issuer });
+    }
+
+    /**
+     * POST a form to an OAuth endpoint and return the answer. `build` makes
+     * the body (and headers) for every attempt, so that a retry after a DPoP
+     * `use_dpop_nonce` answer carries a new client assertion. With `dpop`
+     * and a configured signer, each attempt carries a new proof.
+     */
+    protected async sendForm(
+        url: string,
+        build: () => Promise<{ body: URLSearchParams; headers: Record<string, string> }>,
+        what: string,
+        options: { dpop?: boolean; signal?: AbortSignal },
+    ): Promise<Response> {
+        const init = async (): Promise<RequestInit> => {
+            const { body, headers } = await build();
+            return {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers },
+                body,
+                ...(options.signal ? { signal: options.signal } : {}),
+            };
+        };
+        try {
+            return options.dpop && this.dpop ? await fetchWithDpop(this.fetchFn, url, init, this.dpop) : await this.fetchFn(url, await init());
+        } catch (error) {
+            if (options.signal?.aborted) throw options.signal.reason;
+            if (error instanceof LumoAuthError) throw error;
+            throw new LumoAuthNetworkError(`${what} failed: ${error instanceof Error ? error.message : String(error)}`, error);
+        }
     }
 
     /**
      * POST a form to an OAuth endpoint and read the JSON answer. An error
-     * answer throws `LumoAuthApiError` with the server's `error` as `code`
-     * (`defaultCode` without one); a failed request `LumoAuthNetworkError`.
+     * answer throws as `oauthErrorFromResponse()` says: the contract's body
+     * codes and status map, else `LumoAuthApiError` with the server's `error`
+     * as `code` (`defaultCode` without one); a failed request throws
+     * `LumoAuthNetworkError`. `body` is a form, or a function that builds it
+     * (with headers) for every attempt.
      */
     protected async postForm<T>(
         url: string,
-        body: URLSearchParams,
+        body: URLSearchParams | (() => Promise<{ body: URLSearchParams; headers: Record<string, string> }>),
         what: string,
         defaultCode: string,
         headers: Record<string, string> = {},
+        options: { dpop?: boolean } = {},
     ): Promise<T> {
-        let res: Response;
-        try {
-            res = await this.fetchFn(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers },
-                body,
-            });
-        } catch (error) {
-            throw new LumoAuthNetworkError(
-                `${what} failed: ${error instanceof Error ? error.message : String(error)}`,
-                error
-            );
-        }
-
+        const build = typeof body === 'function' ? body : async () => ({ body, headers });
+        const res = await this.sendForm(url, build, what, options);
         if (!res.ok) {
-            const errorData = await res.json().catch(() => ({}));
-            throw new LumoAuthApiError(
-                (errorData as Record<string, string>).error_description ||
-                (errorData as Record<string, string>).error ||
-                `${what} failed: ${res.status}`,
-                (errorData as Record<string, string>).error || defaultCode,
-                res.status,
-                errorData
-            );
+            throw oauthErrorFromResponse(res.status, await readJsonBody(res), what, defaultCode, res.headers);
         }
-
         return (await res.json()) as T;
     }
 }

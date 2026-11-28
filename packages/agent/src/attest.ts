@@ -39,8 +39,14 @@ export interface AttestWorkloadOptions {
     orgId?: string;
     /** The agent id (`agt_…`). */
     agentId: string;
-    /** The workload's OIDC token. */
-    attestationToken: string;
+    /**
+     * The workload's OIDC token, or a function that returns a new one. The
+     * server uses the token up when it checks it. With a function, a retry
+     * after a DPoP `use_dpop_nonce` answer asks it for a fresh token (for
+     * example GitHub Actions issues one per request); a string is sent
+     * again as it is.
+     */
+    attestationToken: string | (() => string | Promise<string>);
     /**
      * Ask for fewer scope values than the agent's capabilities: a
      * space-separated string or a list. Each value must be covered by a
@@ -83,18 +89,24 @@ export async function attestWorkload(options: AttestWorkloadOptions): Promise<At
     }
     const url = address.url('agents.attest', { agentId: options.agentId });
     const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
-    const payload: Record<string, string> = { attestation_token: options.attestationToken };
     const scope = Array.isArray(options.scope) ? options.scope.filter(Boolean).join(' ') : options.scope?.trim();
-    if (scope) payload.scope = scope;
-    const init: RequestInit = {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(payload),
+    // Built for every attempt, so a token function is asked again for the
+    // retry after `use_dpop_nonce`.
+    const init = async (): Promise<RequestInit> => {
+        const token = typeof options.attestationToken === 'function' ? await options.attestationToken() : options.attestationToken;
+        if (!token) throw new LumoAuthConfigError('attestWorkload: the attestationToken function returned no token.');
+        const payload: Record<string, string> = { attestation_token: token };
+        if (scope) payload.scope = scope;
+        return {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify(payload),
+        };
     };
 
     let res: Response;
     try {
-        res = options.dpop ? await fetchWithDpop(fetchFn, url, init, options.dpop) : await fetchFn(url, init);
+        res = options.dpop ? await fetchWithDpop(fetchFn, url, init, options.dpop) : await fetchFn(url, await init());
     } catch (error) {
         throw new LumoAuthNetworkError(
             `Agent attestation failed: ${error instanceof Error ? error.message : String(error)}`,

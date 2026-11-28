@@ -104,7 +104,55 @@ export {
     type EmailCheckResult,
     type PasswordLoginResult,
     type PasswordLoginStatus,
+    type DeviceAuthorizationOptions,
+    type DeviceAuthorization,
+    type PollDeviceTokenOptions,
+    type RequestUriAuthorizationUrlOptions,
+    type PushAuthorizationRequestOptions,
+    type PushedAuthorizationRequest,
+    type VerifyAuthorizationResponseOptions,
+    type AuthorizationResponse,
+    type ClientAttestationOptions,
+    type RequestObjectSigningOptions,
 } from './modules/auth';
+
+// ─── OAuth request building ───────────────────────────────────────────
+// Client authentication, the OAuth error mapping and the polling loop of the
+// device and CIBA grants, shared by @lumoauth/client and @lumoauth/backend.
+export {
+    applyClientAuthentication,
+    checkClientAuthentication,
+    oauthErrorFromResponse,
+    pollTokenEndpoint,
+    postFormRequest,
+    readJsonBody,
+    scopeParameter,
+    DEFAULT_POLL_INTERVAL_SECONDS,
+    SLOW_DOWN_SECONDS,
+    type ClientAuthentication,
+    type ClientAttestationHeaders,
+    type PerRequest,
+    type ApplyClientAuthenticationOptions,
+    type TokenPollingOptions,
+} from './utils/oauth';
+
+// ─── Compact JWS on Web Crypto (JAR, JARM, client attestation) ─────────
+export {
+    signJws,
+    verifyJwsSignature,
+    decodeJws,
+    base64UrlEncode,
+    base64UrlDecode,
+    randomJwtId,
+    isJwsAlgorithm,
+    defaultJwsAlgorithm,
+    publicJwkOf,
+    jwkThumbprint,
+    JWS_ALGORITHMS,
+    type JwsAlgorithm,
+    type JwsPrivateKey,
+    type JwsParts,
+} from './utils/jose';
 
 // ─── PKCE Utilities ───────────────────────────────────────────────────
 export {
@@ -244,7 +292,12 @@ export {
     type DpopProofRequest,
     type DpopHeadersInput,
     type FetchWithDpopOptions,
+    type DpopRequestInit,
+    authorizedFetch,
+    type AuthorizedFetchOptions,
 } from './utils/dpop';
+// The DPoP proof signer on Web Crypto (also for edge runtimes).
+export { WebCryptoDpopSigner, type WebCryptoDpopSignerOptions } from './utils/dpop-signer';
 
 // ─── HTTP ─────────────────────────────────────────────────────────────
 // Exported so @lumoauth/client and @lumoauth/backend can construct the

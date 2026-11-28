@@ -1,9 +1,5 @@
-import {
-    AuthModule,
-    generateCodeVerifier,
-    generateCodeChallenge,
-    generateState,
-} from '@lumoauth/shared';
+import { AuthModule } from '@lumoauth/shared';
+import { clientAuthOf, credentialOf, dpopOf, requestObjectSigningOf } from './client-auth';
 import { addressOf, resolveConfig, type LumoAuthNextConfig } from './config';
 import { appOrigin, callbackUrl } from './origin';
 import { refreshServerSession } from './refresh';
@@ -45,12 +41,13 @@ import {
 // Next 15 expects; Next 14 passes a plain object, which `await` handles too.
 type Ctx = { params: Promise<{ lumoauth?: string[] }> };
 
-function authModule(cfg: LumoAuthNextConfig): AuthModule {
+async function authModule(cfg: LumoAuthNextConfig): Promise<AuthModule> {
     return new AuthModule({
         baseUrl: cfg.domain,
         customDomain: cfg.customDomain,
         orgId: cfg.orgId,
         clientId: cfg.clientId,
+        dpop: await dpopOf(cfg),
     });
 }
 
@@ -80,18 +77,19 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
 
         if (action === 'login') {
             const redirectUri = callbackUrl(origin, cfg);
-            const codeVerifier = generateCodeVerifier();
-            const state = generateState();
-            const codeChallenge = await generateCodeChallenge(codeVerifier);
-
-            const authorize = new URL(addressOf(cfg).url('oauth.authorize'));
-            authorize.searchParams.set('response_type', 'code');
-            authorize.searchParams.set('client_id', cfg.clientId);
-            authorize.searchParams.set('redirect_uri', redirectUri);
-            authorize.searchParams.set('scope', cfg.scope!);
-            authorize.searchParams.set('code_challenge', codeChallenge);
-            authorize.searchParams.set('code_challenge_method', 'S256');
-            authorize.searchParams.set('state', state);
+            // With `usePar` the parameters are pushed first and the URL
+            // carries only client_id and request_uri. A refused push throws.
+            const signedResponse = cfg.responseMode !== undefined && cfg.responseMode !== 'query';
+            const mod = await authModule(cfg);
+            const signing = requestObjectSigningOf(cfg);
+            const { url: authorizeUrl, codeVerifier, state } = await mod.buildAuthorizationUrl({
+                redirectUri,
+                scope: cfg.scope!,
+                usePar: cfg.usePar === true,
+                clientAuth: clientAuthOf(cfg),
+                ...(signedResponse ? { extraParams: { response_mode: cfg.responseMode! } } : {}),
+                ...(signing ? { requestObject: (params: Record<string, string>) => mod.createRequestObject(params, signing) } : {}),
+            });
 
             const pkce: PkceState = {
                 codeVerifier,
@@ -100,9 +98,10 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
                 // The token request must repeat the redirect_uri of the
                 // authorization request exactly, so keep the one that was sent.
                 redirectUri,
+                ...(signedResponse ? { responseMode: cfg.responseMode } : {}),
             };
 
-            const res = Response.redirect(authorize.toString(), 302);
+            const res = Response.redirect(authorizeUrl, 302);
             // Response.redirect() produces an immutable Response, so rebuild it
             // to attach the cookie.
             return withCookie(
@@ -112,9 +111,21 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
         }
 
         if (action === 'callback') {
-            const code = url.searchParams.get('code');
-            const returnedState = url.searchParams.get('state');
             const pkce = await unseal<PkceState>(readCookie(request, PKCE_COOKIE), cfg.secret);
+            let code = url.searchParams.get('code');
+            let returnedState = url.searchParams.get('state');
+            // JARM: the request asked for a signed response, so only a
+            // verified `response` counts; a plain code would be a response
+            // whose signature was stripped. A refused one ends like any
+            // failed sign-in.
+            if (pkce?.responseMode) {
+                const signed = url.searchParams.get('response');
+                const verified = signed
+                    ? await (await authModule(cfg)).verifyAuthorizationResponse(signed).catch(() => null)
+                    : null;
+                code = typeof verified?.code === 'string' ? verified.code : null;
+                returnedState = typeof verified?.state === 'string' ? verified.state : null;
+            }
 
             if (!code || !returnedState || !pkce) {
                 return redirectTo(origin + cfg.afterSignOutUrl!, [clearCookie(PKCE_COOKIE, secure)]);
@@ -125,11 +136,11 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
             }
 
             try {
-                const tokens = await authModule(cfg).exchangeCodeForTokens({
+                const tokens = await (await authModule(cfg)).exchangeCodeForTokens({
                     code,
                     codeVerifier: pkce.codeVerifier,
                     redirectUri: pkce.redirectUri ?? callbackUrl(origin, cfg),
-                    ...(cfg.clientSecret ? { clientSecret: cfg.clientSecret } : {}),
+                    ...credentialOf(cfg),
                 });
                 const session: ServerSession = {
                     accessToken: tokens.access_token,
@@ -140,6 +151,7 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
                     // Session expiry: long. The user stays signed in until this
                     // passes, however many access tokens come and go.
                     sessionExpiresAt: Date.now() + cfg.sessionMaxAge! * 1000,
+                    tokenType: tokens.token_type ?? 'Bearer',
                 };
                 return redirectTo(origin + pkce.returnTo, [
                     `${SESSION_COOKIE}=${await seal(session, cfg.secret)}; ${serialize(cookieOptions(cfg.sessionMaxAge!, secure))}`,
@@ -206,10 +218,16 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
         const session = await unseal<ServerSession>(readCookie(request, SESSION_COOKIE), cfg.secret);
 
         // Best-effort revoke before dropping the cookie. A failure here must not
-        // block sign-out — the local session is going away regardless.
-        if (session?.accessToken) {
-            await authModule(cfg)
-                .revokeToken(session.accessToken, session.accessToken)
+        // block sign-out — the local session is going away regardless. The
+        // refresh token when there is one (it ends the whole grant), with the
+        // application's credential.
+        const revocable = session?.refreshToken ?? session?.accessToken;
+        if (revocable) {
+            await (await authModule(cfg))
+                .revokeToken(revocable, undefined, {
+                    ...credentialOf(cfg),
+                    tokenTypeHint: session?.refreshToken ? 'refresh_token' : 'access_token',
+                })
                 .catch(() => {});
         }
 

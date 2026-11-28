@@ -82,6 +82,8 @@ there is no credential.
 | **Personal Agent Protocol** | `buildPoppyVerifyBody`, `buildPoppyRelay`, `normalizePoppyPublicOrigin`, `POPPY_FORWARDED_HEADERS` | The pure functions behind `PoppyModule` and the framework helpers. See [Verify requests from personal agents](../../README.md#verify-requests-from-personal-agents) |
 | **Constants** | `TOKEN_TYPES`, `MAX_DELEGATION_DEPTH`, `JIT_MAX_TTL` | The RFC 8693 token types, the delegation depth limit (5 actors) and the longest JIT token lifetime (900 s) |
 | **PKCE helpers** | `generateCodeVerifier`, `generateCodeChallenge`, `generateState` | They use Web Crypto, so they work everywhere |
+| **OAuth requests** | `applyClientAuthentication`, `oauthErrorFromResponse`, `pollTokenEndpoint`, `ClientAuthentication` | Client authentication (secret, `private_key_jwt` with a key or a function, attestation), the error mapping and the device/CIBA polling loop |
+| **JWS and DPoP** | `signJws`, `verifyJwsSignature`, `decodeJws`, `publicJwkOf`, `jwkThumbprint`, `WebCryptoDpopSigner`, `fetchWithDpop`, `authorizedFetch` | Web Crypto, so they also run in edge runtimes. Keys are PKCS#8 PEM, a JWK or a Web Crypto key. `authorizedFetch()` sends a session's token, with a DPoP proof when it is bound |
 | **Schemas** | `CheckPermissionRequestSchema`, `ZanzibarCheckRequestSchema`, `AbacCheckRequestSchema`, … | Zod schemas for the requests and responses. The matching TypeScript types are exported too |
 | **Routes** | `ROUTES`, `buildPath`, `routePath` | The registry of every endpoint that the SDK calls. Tests compare it with the server's OpenAPI spec |
 | **Addresses** | `LumoAuthAddress`, `resolveRoutePath`, `normalizeCustomDomain`, `apiBaseOfIssuer` | The one place that turns a route into a URL, on the LumoAuth host or on a custom domain. See [Custom domains](#custom-domains) |
@@ -200,19 +202,21 @@ same in every LumoAuth SDK.
 | Class | When |
 |---|---|
 | `LumoAuthApiError` | Any 4xx or 5xx response that no class below covers. It has `statusCode` and `body` |
-| `LumoAuthAuthenticationError` | HTTP 401. `LumoAuthAuthError` is a deprecated alias, which the next major version removes |
-| `LumoAuthPermissionDeniedError` | HTTP 403. `requiredScopes` lists the scopes that a scope refusal names (`details.required_scopes`), and is `[]` otherwise |
+| `LumoAuthAuthenticationError` | HTTP 401, or the body code `invalid_client` on any status (LumoAuth refused the application's own credentials). `LumoAuthAuthError` is a deprecated alias, which the next major version removes |
+| `LumoAuthPermissionDeniedError` | HTTP 403, or the body code `unauthorized_client` or `access_denied` on any status (OAuth endpoints answer them with 400). `requiredScopes` lists the scopes that a scope refusal names (`details.required_scopes`), and is `[]` otherwise |
 | `LumoAuthNotFoundError` | HTTP 404 |
 | `LumoAuthRateLimitError` | HTTP 429. `retryAfter` holds the wait in seconds, from the `Retry-After` header (a number of seconds or an HTTP date), when the server sent one. The SDK does not retry a 429 by itself |
 | `LumoAuthValidationError` | A response did not match its Zod schema. It has `issues` |
 | `LumoAuthConfigError` | A constructor option is missing or invalid |
 | `LumoAuthNetworkError` | `fetch` failed or timed out |
-| `LumoAuthApprovalDeniedError`, `LumoAuthApprovalTimeoutError` | A person declined an approval, or nobody answered in time |
+| `LumoAuthApprovalDeniedError`, `LumoAuthApprovalTimeoutError` | A person declined an approval, or nobody answered in time. The device and CIBA polls raise them for `access_denied` and `expired_token` |
 | `LumoAuthApprovalNotDeliveredError` | An approval prompt reached no device. `reason` is `email_fallback_sent` (HTTP 202: the user was emailed a notice) or `no_enrolled_device` (HTTP 428) |
-| `LumoAuthBudgetExceededError` | HTTP 429 with the body code `budget_exceeded`: an agent's budget is spent. It extends `LumoAuthRateLimitError`, so `retryAfter` is set and a `catch` for the rate-limit error catches it too |
+| `LumoAuthBudgetExceededError` | The body code `budget_exceeded` (LumoAuth sends it with 429): an agent's budget is spent. It extends `LumoAuthRateLimitError`, so `retryAfter` is set and a `catch` for the rate-limit error catches it too |
 
-On a scope refusal the `code` is `forbidden`, because the SDK takes it from
-the response body. Branch on the class instead of the code.
+A body code of the table decides the class whatever the status, and
+`statusCode` keeps the real status. On a scope refusal the `code` is
+`forbidden`, because the SDK takes it from the response body. Branch on the
+class instead of the code.
 
 No SDK call waits or retries after a `429`. Catch `LumoAuthRateLimitError`,
 wait `retryAfter` seconds, and send the request again if that suits your

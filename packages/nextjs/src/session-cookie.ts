@@ -38,6 +38,8 @@ export interface ServerSession {
     expiresAt: number;
     /** Session expiry, epoch milliseconds. Absent on cookies written before this field existed. */
     sessionExpiresAt?: number;
+    /** `token_type` of the token endpoint: `DPoP` for a DPoP-bound token. Absent (Bearer) on older cookies. */
+    tokenType?: string;
 }
 
 /**
@@ -77,6 +79,8 @@ export interface PkceState {
      * it. Missing in a cookie that an older version of this package wrote.
      */
     redirectUri?: string;
+    /** `jwt` or `query.jwt` when the request asked for a signed response (JARM). */
+    responseMode?: string;
 }
 
 const IV_BYTES = 12;

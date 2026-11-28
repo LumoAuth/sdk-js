@@ -36,6 +36,7 @@ It is part of the [LumoAuth JavaScript SDK](../../README.md).
   - [Use a custom domain](#use-a-custom-domain)
   - [Verify requests from personal agents](#verify-requests-from-personal-agents)
   - [Protect an API route with a bearer token](#protect-an-api-route-with-a-bearer-token)
+  - [Run a FAPI 2 sign-in](#run-a-fapi-2-sign-in)
 - [How the session is protected](#how-the-session-is-protected)
 - [Sessions and access tokens](#sessions-and-access-tokens)
 - [API reference](#api-reference)
@@ -174,7 +175,14 @@ environment.
 | `afterSignOutUrl` | none | no | `'/'` | Where a user goes after sign-out. Also used when sign-in fails. |
 | `scope` | none | no | `'openid profile email'` | OAuth scopes to request. See [Request more scopes](#request-more-scopes). |
 | `sessionMaxAge` | none | no | 30 days | Session lifetime, in seconds |
-| `sessionRoute` | none | no | `true` | `false` turns `/api/auth/session` off (404), so that no token reaches page scripts. Only for apps whose browser code does not call LumoAuth |
+| `sessionRoute` | none | no | `true` (`false` with DPoP) | `false` turns `/api/auth/session` off (404), so that no token reaches page scripts. Only for apps whose browser code does not call LumoAuth. `true` with DPoP is refused |
+| `clientAuth` | none | no | from the key | How the application authenticates instead of `clientSecret`. Set by `LUMOAUTH_CLIENT_PRIVATE_KEY`; or pass one, for example an attestation with a function for the headers. See [Run a FAPI 2 sign-in](#run-a-fapi-2-sign-in) |
+| `clientPrivateKey` | `LUMOAUTH_CLIENT_PRIVATE_KEY` | no | none | The application's private key (PKCS#8 PEM or a JWK as JSON): `private_key_jwt` with a new assertion per request, and the request-object key. Not with a client secret |
+| `clientKeyId` | `LUMOAUTH_CLIENT_KEY_ID` | no | none | `kid` of the registered public key |
+| `requestObject` | none | no | `false` | Sign each sign-in into a request object with the private key |
+| `dpopPrivateKey` | `LUMOAUTH_DPOP_PRIVATE_KEY` | no | none | The DPoP key: the session's tokens are DPoP-bound. Or pass `dpop`, a signer |
+| `responseMode` | none | no | `'query'` | `'jwt'` or `'query.jwt'` asks for a signed authorization response (JARM). The callback then accepts only a `response` parameter that verifies against the organization's keys (signature, issuer, audience, expiry); anything else ends the sign-in at `afterSignOutUrl`. Needed for a FAPI 2.0 Advanced application, with `usePar`. `form_post.jwt` and `fragment.jwt` are refused |
+| `usePar` | none | no | `false` | Push the authorization request to LumoAuth first (RFC 9126 pushed authorization requests), with `clientSecret` when one is set. The browser then goes to a URL with only `client_id` and `request_uri`. Needed for an application with "Require PAR" or a FAPI profile. A refused push throws, so Next.js answers `500` and logs the error |
 
 The public values use the `NEXT_PUBLIC_` prefix, so the client provider and the server read the
 same names. The two secrets do not, because Next.js puts every `NEXT_PUBLIC_` value into the
@@ -207,6 +215,8 @@ const { isSignedIn, userId, getToken, expiresAt, isStale } = await auth();
 | `isSignedIn` | The user has a live **session**. This stays `true` when only the access token has expired. |
 | `userId` | The user's OIDC subject (`sub`), or `null` |
 | `getToken()` | The access token, or `null` when it has expired and nothing refreshed it |
+| `tokenType` | `DPoP` for a DPoP-bound token, `Bearer` otherwise, `null` when signed out |
+| `fetch(url, init?)` | `fetch` with the session's token: `Authorization: Bearer`, or with DPoP `Authorization: DPoP` and a new proof for every request. Rejects with `LumoAuthAuthenticationError` when there is no fresh token |
 | `expiresAt` | When the access token expires, in epoch milliseconds |
 | `isStale` | `true` when the session is live but the access token has expired. This happens only on routes without the middleware. |
 
@@ -269,6 +279,13 @@ export async function DELETE(req: Request) {
 Middleware does not run on API routes unless your `matcher` includes them. If it does not,
 `getToken()` can return `null` on an API route after the token expires. The example `matcher`
 above covers API routes.
+
+To call your own API, `auth().fetch()` adds the token for you, and a DPoP proof when the session
+is DPoP-bound:
+
+```ts
+const answer = await (await auth()).fetch('https://api.example.com/ledger');
+```
 
 ### Use components and hooks in client components
 
@@ -565,6 +582,44 @@ client components and from `@lumoauth/nextjs/server` for route handlers and serv
 Import them from `/server` in server code; there, a class from the client entry is a client
 reference, and `instanceof` does not match.
 
+### Run a FAPI 2 sign-in
+
+An application with the FAPI 2.0 Advanced profile signs its requests and receives signed
+answers. The route handler then needs four things:
+
+- the application's private key, for `private_key_jwt`: the handler signs a new client assertion
+  for every request (the push, the code exchange, the refresh, the revocation);
+- `requestObject: true`: each sign-in is a request object signed with the same key, sent with
+  `usePar`;
+- `responseMode: 'jwt'`: the callback verifies the signed response;
+- a DPoP key: the push, the code exchange and the refresh carry a proof, so the tokens are
+  DPoP-bound, and `auth().fetch()` and `currentUser()` send a proof with every request.
+
+```bash
+# .env.local (server only, never NEXT_PUBLIC_)
+LUMOAUTH_CLIENT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n…\n-----END PRIVATE KEY-----"
+LUMOAUTH_CLIENT_KEY_ID=ledger-web-2026-11
+LUMOAUTH_DPOP_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n…\n-----END PRIVATE KEY-----"
+```
+
+```ts
+// app/api/auth/[...lumoauth]/route.ts
+export const { GET, POST } = createRouteHandler({ usePar: true, requestObject: true, responseMode: 'jwt' });
+```
+
+Register the public half of the client key on the application (its key set), and pass the
+same options to `lumoAuthMiddleware()`. The keys are PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`)
+or a private JWK as JSON. Signing uses Web Crypto, so the middleware refreshes on the edge
+runtime too. Use the same DPoP key on every instance and for as long as the sessions: a token is
+bound to it.
+
+With DPoP, the session route is off (`404`): a DPoP-bound token is of no use to page scripts,
+which do not hold the key. Setting `sessionRoute: true` with DPoP is refused.
+
+These combinations throw when the config is read: a client secret next to a private key (or
+another `clientAuth`), a fixed assertion string or attestation pair in `clientAuth` (each works for
+one request), and `requestObject: true` without a private key.
+
 ## How the session is protected
 
 The cookie is encrypted and authenticated with AES-256-GCM, using a key derived from
@@ -624,7 +679,7 @@ the build)
 
 | Export | Description |
 |---|---|
-| `auth(config?)` | Returns `{ userId, isSignedIn, getToken, expiresAt, isStale }` from the cookie |
+| `auth(config?)` | Returns `{ userId, isSignedIn, getToken, tokenType, fetch, expiresAt, isStale }` from the cookie |
 | `currentUser(config?)` | Returns the UserInfo profile, or `null` |
 | `protectPage({ returnTo? })` | Redirects to sign-in without a session; otherwise returns `auth()` |
 | `createRouteHandler(config?)` | Returns `{ GET, POST }` for `app/api/auth/[...lumoauth]/route.ts` |
@@ -645,8 +700,8 @@ the build)
 
 | Route | Method | What it does |
 |---|---|---|
-| `/api/auth/login` | GET | Starts sign-in and redirects to LumoAuth. Accepts `?return_to=/path`. |
-| `/api/auth/callback` | GET | Checks `state`, exchanges the code, stores the session, and redirects to `return_to` |
+| `/api/auth/login` | GET | Starts sign-in and redirects to LumoAuth. Accepts `?return_to=/path`. With `usePar`, it pushes the request first and redirects with `client_id` and `request_uri` only. |
+| `/api/auth/callback` | GET | Checks `state` (with `responseMode: 'jwt'`, after it verified the signed `response`), exchanges the code, stores the session, and redirects to `return_to` |
 | `/api/auth/session` | GET | Returns `{ accessToken, expiresAt }` for the client provider (`Cache-Control: no-store`). A token that is about to expire is refreshed first, and the new session cookie is set. Returns `null` values without a session or when the refresh is refused (the cookie is then cleared), and `404` with `sessionRoute: false`. |
 | `/api/auth/logout` | GET, POST | Revokes the access token, clears the cookie, and ends the LumoAuth session through its logout endpoint, with the ID token as `id_token_hint`. LumoAuth then redirects to `?return_to=/path` (same-origin paths only) or to `afterSignOutUrl`. Register each address as a post-logout redirect URI. |
 

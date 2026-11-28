@@ -3,6 +3,8 @@ import {
     LumoAuthConfigError,
     LumoAuthNetworkError,
     LumoAuthValidationError,
+    errorFromBodyCode,
+    retryAfterSeconds,
 } from '../errors';
 import { LumoAuthAddress } from '../routes';
 import { fetchWithDpop, type DpopProofProvider } from '../utils/dpop';
@@ -270,13 +272,20 @@ export class McpModule {
 
         const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
         if (!res.ok || typeof body.access_token !== 'string') {
-            throw new LumoAuthApiError(
+            const message =
                 typeof body.error_description === 'string'
                     ? body.error_description
-                    : `MCP token exchange failed for ${serverId} (HTTP ${res.status})`,
-                typeof body.error === 'string' ? body.error : 'MCP_TOKEN_EXCHANGE_ERROR',
-                res.status,
-                body,
+                    : `MCP token exchange failed for ${serverId} (HTTP ${res.status})`;
+            // A refused credential (`invalid_client`) is the authentication
+            // error, a spent agent budget the budget error.
+            throw (
+                (res.ok ? undefined : errorFromBodyCode(res.status, body, message, retryAfterSeconds(res.headers))) ??
+                new LumoAuthApiError(
+                    message,
+                    typeof body.error === 'string' ? body.error : 'MCP_TOKEN_EXCHANGE_ERROR',
+                    res.status,
+                    body,
+                )
             );
         }
 

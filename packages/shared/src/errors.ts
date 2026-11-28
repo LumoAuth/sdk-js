@@ -51,11 +51,17 @@ export class LumoAuthApiError extends LumoAuthError {
  * Thrown when the access token is missing, invalid, or expired (HTTP 401).
  */
 export class LumoAuthAuthenticationError extends LumoAuthApiError {
+    /**
+     * `statusCode` is 401 unless the answer had another status: the body
+     * code `invalid_client` raises this class on any status (the contract's
+     * `body_code_map`).
+     */
     constructor(
         message = 'Authentication failed — check your access token.',
-        body?: unknown
+        body?: unknown,
+        statusCode = 401,
     ) {
-        super(message, 'AUTHENTICATION_ERROR', 401, body);
+        super(message, 'AUTHENTICATION_ERROR', statusCode, body);
         this.name = 'LumoAuthAuthenticationError';
     }
 }
@@ -82,8 +88,14 @@ export class LumoAuthPermissionDeniedError extends LumoAuthApiError {
     /** Scopes named in `details.required_scopes` of a 403 scope refusal; `[]` otherwise. */
     public readonly requiredScopes: string[];
 
-    constructor(message = 'Permission denied.', body?: unknown) {
-        super(message, 'PERMISSION_DENIED', 403, body);
+    /**
+     * `statusCode` is 403 unless the answer had another status: the body
+     * codes `unauthorized_client` and `access_denied` raise this class on any
+     * status (the contract's `body_code_map`; OAuth endpoints answer them
+     * with 400).
+     */
+    constructor(message = 'Permission denied.', body?: unknown, statusCode = 403) {
+        super(message, 'PERMISSION_DENIED', statusCode, body);
         this.name = 'LumoAuthPermissionDeniedError';
         this.requiredScopes = extractRequiredScopes(body);
     }
@@ -264,10 +276,19 @@ export function retryAfterSeconds(headers: { get(name: string): string | null } 
 
 /**
  * The error that the contract's `body_code_map` names for an error answer,
- * or `undefined` when the status mapping applies. Today one entry: a 429
- * whose body code is `budget_exceeded` is a
- * {@link LumoAuthBudgetExceededError}. Every SDK path that reads an error
- * answer asks this first.
+ * or `undefined` when the status mapping applies. The body code decides the
+ * class whatever the status, because OAuth endpoints answer
+ * `invalid_client` with 401 and `unauthorized_client` / `access_denied` with
+ * 400 (RFC 6749 §5.2), and the class must not change with the status:
+ *
+ * - `budget_exceeded` → {@link LumoAuthBudgetExceededError} (an agent's spent budget);
+ * - `invalid_client` → {@link LumoAuthAuthenticationError} (the client authentication failed);
+ * - `unauthorized_client`, `access_denied` → {@link LumoAuthPermissionDeniedError}.
+ *
+ * The error keeps the real status in `statusCode` and the answer in `body`.
+ * Every SDK path that reads an error answer asks this first. The device and
+ * CIBA polling loops handle `access_denied` themselves
+ * (`LumoAuthApprovalDeniedError`).
  */
 export function errorFromBodyCode(
     status: number,
@@ -275,8 +296,15 @@ export function errorFromBodyCode(
     message: string,
     retryAfter?: number,
 ): LumoAuthError | undefined {
-    if (status === 429 && errorBodyCode(body) === 'budget_exceeded') {
-        return new LumoAuthBudgetExceededError(message, undefined, retryAfter, body);
+    switch (errorBodyCode(body)) {
+        case 'budget_exceeded':
+            return new LumoAuthBudgetExceededError(message, undefined, retryAfter, body);
+        case 'invalid_client':
+            return new LumoAuthAuthenticationError(message, body, status);
+        case 'unauthorized_client':
+        case 'access_denied':
+            return new LumoAuthPermissionDeniedError(message, body, status);
+        default:
+            return undefined;
     }
-    return undefined;
 }

@@ -7,9 +7,11 @@
  * `fetch` wrapper that retries once with a server-provided nonce
  * (`use_dpop_nonce`) and remembers the latest `DPoP-Nonce` per origin.
  *
- * The signer itself (`DpopProofSigner`) lives in `@lumoauth/agent`, because
- * it signs with `node:crypto`.
+ * Signers: `WebCryptoDpopSigner` (./dpop-signer, Web Crypto, also for edge
+ * runtimes) and `DpopProofSigner` of `@lumoauth/agent` (`node:crypto`).
  */
+
+import { LumoAuthConfigError } from '../errors';
 
 /** Input for one DPoP proof. */
 export interface DpopProofRequest {
@@ -101,6 +103,12 @@ export interface FetchWithDpopOptions {
 }
 
 /**
+ * The request of {@link fetchWithDpop}: a `RequestInit`, or a function that
+ * builds it for each attempt (for a body with a single-use credential).
+ */
+export type DpopRequestInit = RequestInit | ((attempt: number) => RequestInit | Promise<RequestInit>);
+
+/**
  * `fetch` with a DPoP proof.
  *
  * Adds the `DPoP` header (and `Authorization: DPoP <token>` when
@@ -113,33 +121,39 @@ export interface FetchWithDpopOptions {
  * `WWW-Authenticate` names `use_dpop_nonce` (resource server), the request
  * is sent once more with that nonce in the proof.
  *
- * `init.body` is sent again on the retry, so pass a string, a
- * `URLSearchParams` or another re-usable body, not a stream.
+ * A plain `init.body` is sent again on the retry, so pass a string, a
+ * `URLSearchParams` or another re-usable body, not a stream. When the body
+ * carries a single-use credential (a client assertion, an attestation
+ * proof), pass `init` as a function: it is called for every attempt
+ * (`attempt` 0, then 1), so the retry signs a new one. The server uses up
+ * the credential's `jti` on the first attempt, and the same credential
+ * again would be refused with `invalid_client`.
  */
 export async function fetchWithDpop(
     fetchFn: typeof globalThis.fetch,
     url: string,
-    init: RequestInit,
+    init: DpopRequestInit,
     provider: DpopProofProvider,
     options: FetchWithDpopOptions = {},
 ): Promise<Response> {
-    const method = (init.method ?? 'GET').toUpperCase();
     let nonce: string | undefined;
 
     for (let attempt = 0; ; attempt++) {
+        const current = typeof init === 'function' ? await init(attempt) : init;
+        const method = (current.method ?? 'GET').toUpperCase();
         const proof = await provider.createProof({
             method,
             url,
             accessToken: options.accessToken,
             nonce,
         });
-        const headers = plainHeaders(init.headers, !options.accessToken);
+        const headers = plainHeaders(current.headers, !options.accessToken);
         headers.DPoP = proof;
         if (options.accessToken) {
             headers.Authorization = `${DPOP_SCHEME} ${options.accessToken}`;
         }
 
-        const response = await fetchFn(url, { ...init, method, headers });
+        const response = await fetchFn(url, { ...current, method, headers });
 
         const fresh = response.headers?.get?.(DPOP_NONCE_HEADER) ?? null;
         if (fresh) {
@@ -151,6 +165,42 @@ export async function fetchWithDpop(
         }
         return response;
     }
+}
+
+/** Options of {@link authorizedFetch}. */
+export interface AuthorizedFetchOptions {
+    /** The session's access token. */
+    accessToken: string;
+    /** `token_type` of the token endpoint: `DPoP` sends a proof with every request; anything else is `Bearer`. Default `Bearer`. */
+    tokenType?: string | null;
+    /** The DPoP signer the token is bound to. Required for a `DPoP` token. */
+    dpop?: DpopProofProvider;
+    /** Custom fetch implementation. */
+    fetch?: typeof globalThis.fetch;
+}
+
+/**
+ * A `fetch` for the resource calls of a session: it adds the access token,
+ * with the `Bearer` scheme, or for a DPoP-bound token with the `DPoP`
+ * scheme and a new proof (with `ath`) for every request, retried once on a
+ * `use_dpop_nonce` answer. An `Authorization` or `DPoP` header of `init` is
+ * replaced.
+ *
+ * @throws {LumoAuthConfigError} for a `DPoP` token without `dpop`.
+ */
+export function authorizedFetch(options: AuthorizedFetchOptions): (input: string | URL, init?: RequestInit) => Promise<Response> {
+    const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+    const bound = (options.tokenType ?? '').toLowerCase() === DPOP_SCHEME.toLowerCase();
+    if (bound && !options.dpop) {
+        throw new LumoAuthConfigError('The access token is DPoP-bound: a request needs the DPoP signer of the session.');
+    }
+    return (input, init = {}) => {
+        const url = String(input);
+        if (bound) return fetchWithDpop(fetchFn, url, init, options.dpop!, { accessToken: options.accessToken });
+        const headers = plainHeaders(init.headers, false);
+        headers.Authorization = `Bearer ${options.accessToken}`;
+        return fetchFn(url, { ...init, headers });
+    };
 }
 
 /**

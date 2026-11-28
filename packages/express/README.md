@@ -122,6 +122,11 @@ Credentials and scopes are explained in the [client README](../client/README.md#
 | `endSessionOnLogout` | `boolean` | `true` | On sign-out, revoke the refresh token and end the LumoAuth session. `false` only clears the local session. |
 | `scope` | `string` | `'openid profile email'` | OAuth scopes to request. Add `authz:read` if the app lists the user's permissions, or `abac:read` for ABAC checks. The OAuth client must allow them. |
 | `authorizationParams` | object or `(req) => object` | none | More parameters for the authorization request, such as `organization`, `login_hint` or `prompt`. See [Add parameters to the authorization request](#add-parameters-to-the-authorization-request). |
+| `usePar` | `boolean` | `false` | Push the authorization request to LumoAuth first (RFC 9126). See [Push the authorization request (PAR)](#push-the-authorization-request-par). |
+| `responseMode` | `'query'`, `'jwt'` or `'query.jwt'` | `'query'` | `'jwt'` asks for a signed authorization response (JARM). See [Ask for a signed response (JARM)](#ask-for-a-signed-response-jarm). |
+| `clientAuth` | `ClientAuthentication` | none | How the application authenticates instead of `clientSecret`, for example `{ method: 'private_key_jwt', privateKey, kid }`. See [Run a FAPI 2 sign-in](#run-a-fapi-2-sign-in). |
+| `requestObject` | `true` or `{ key, kid?, alg? }` | none | Sign each sign-in into a request object (JAR). `true` uses the key of `clientAuth`. |
+| `dpop` | DPoP signer | none | Bind the session's tokens to a key (RFC 9449), for example `await WebCryptoDpopSigner.create(pem)`. |
 | `fetch` | `typeof fetch` | global `fetch` | A custom `fetch`, for tests or a proxy |
 
 `req.user` has this type, added to Express's `Request` for you:
@@ -144,7 +149,7 @@ interface SessionUser {
 | Route | Method | What happens |
 |---|---|---|
 | `/auth/login` | GET | Builds an authorization URL with PKCE, saves the verifier and `state` in the session, and redirects to LumoAuth. Accepts `?return_to=/path`; only paths on your own site are accepted. |
-| `/auth/callback` | GET | Checks `state`, exchanges the code for tokens, loads the profile, gives the session a new ID, saves the tokens and profile, and redirects to `return_to` |
+| `/auth/callback` | GET | Checks `state` (and, with `responseMode: 'jwt'`, verifies the signed `response` first), exchanges the code for tokens, loads the profile, gives the session a new ID, saves the tokens and profile, and redirects to `return_to` |
 | `/auth/logout` | GET or POST | Removes the LumoAuth data from the session, revokes the refresh token, and redirects through the LumoAuth end-session endpoint to `postLogoutRedirect` |
 | any other path | any | Refreshes the access token when needed, restores `req.user` from the session, then calls `next()` |
 
@@ -198,9 +203,100 @@ values on your server; do not copy them from the query string of
 
 The middleware sets some parameters itself, and `authorizationParams` cannot name them:
 `response_type`, `client_id`, `redirect_uri`, `scope` (use the `scope` option), `state`,
-`code_challenge`, `code_challenge_method` and `response_mode`. An object that names one throws
+`code_challenge`, `code_challenge_method` and `response_mode` (use the `responseMode` option). An object that names one throws
 `LumoAuthConfigError` when the middleware is created. A function that returns one makes
 `/auth/login` pass a `LumoAuthConfigError` to your Express error handler.
+
+### Push the authorization request (PAR)
+
+With `usePar: true`, `/auth/login` sends the parameters of the authorization request to LumoAuth
+directly (RFC 9126 pushed authorization requests), with `clientSecret` when one is set. The
+browser then goes to an authorization URL that carries only `client_id` and the `request_uri`
+of the answer, so no parameter passes through the browser, and LumoAuth checks the request
+before the person signs in. An application with "Require PAR" or a FAPI profile needs it.
+
+```ts
+app.use(lumoAuthMiddleware({ ...options, clientSecret: process.env.LUMOAUTH_CLIENT_SECRET, usePar: true }));
+```
+
+When LumoAuth refuses the push, for example for a wrong client secret
+(`LumoAuthAuthenticationError`) or a callback address that is not registered
+(`LumoAuthApiError` `invalid_request`), `/auth/login` passes the error to your Express error
+handler and starts no sign-in.
+
+### Ask for a signed response (JARM)
+
+With `responseMode: 'jwt'` (or `'query.jwt'`), LumoAuth signs the authorization response with
+the organization's key. The callback then gets one `response` parameter instead of `code` and
+`state`. The middleware verifies it before it uses the code: the signature against the
+organization's published keys, the issuer, the audience (`clientId`) and the expiry. A FAPI 2.0
+Advanced application needs this, together with `usePar`.
+
+```ts
+app.use(lumoAuthMiddleware({ ...options, usePar: true, responseMode: 'jwt' }));
+```
+
+| Callback | Answer |
+|---|---|
+| A verified `response` with a code | Sign-in continues as usual |
+| A verified `response` with an `error` | `400` with that `error` and `error_description` |
+| A `code` without `response` (the signature was stripped), or no `response` | `400` `invalid_request`, nothing is exchanged |
+| A `response` that does not verify | `400` `invalid_response`, nothing is exchanged |
+| The organization's keys cannot be read | `502` `temporarily_unavailable` |
+
+`'form_post.jwt'` and `'fragment.jwt'` are refused when the middleware is created: a form post
+from LumoAuth carries no `SameSite=Lax` session cookie, and a fragment never reaches the server.
+
+### Run a FAPI 2 sign-in
+
+An application with the FAPI 2.0 Advanced profile signs its requests and receives signed
+answers. The middleware does all of it:
+
+```ts
+import { lumoAuthMiddleware, WebCryptoDpopSigner } from '@lumoauth/express';
+
+const dpop = await WebCryptoDpopSigner.create(process.env.DPOP_PRIVATE_KEY!);
+
+app.use(lumoAuthMiddleware({
+  baseUrl: 'https://app.lumoauth.dev',
+  organization: 'acme-corp',
+  clientId: process.env.LUMOAUTH_CLIENT_ID!,
+  clientAuth: { method: 'private_key_jwt', privateKey: process.env.CLIENT_PRIVATE_KEY!, kid: 'ledger-web-2026-11' },
+  requestObject: true,   // sign each sign-in with the same key
+  usePar: true,
+  responseMode: 'jwt',
+  dpop,
+}));
+```
+
+| Step | What the middleware sends |
+|---|---|
+| `/auth/login` | A pushed request that holds only the signed request object, a new client assertion and a DPoP proof. The browser goes to a URL with `client_id` and `request_uri` only |
+| `/auth/callback` | The signed response is verified; the code exchange carries a new assertion and a proof. The tokens come back DPoP-bound; UserInfo gets a proof |
+| A request with an expiring token | The refresh carries a new assertion and a proof |
+| `/auth/logout` | The refresh token is revoked with a new assertion, then the LumoAuth session ends |
+
+A `use_dpop_nonce` answer is retried once, with a new assertion. Register the public half of the
+client key on the application. The keys may be PKCS#8 PEM, a private JWK or a Web Crypto key;
+`DpopProofSigner` of `@lumoauth/agent` works as `dpop` too. Use the same DPoP key on every
+instance and for as long as the sessions: the tokens are bound to it.
+
+Your handlers call APIs with the session's token through `req.lumoAuth.fetch()`, which adds the
+token and, for a DPoP-bound token, a new proof for every request:
+
+```ts
+app.get('/ledger', requireAuth(), async (req, res) => {
+  const answer = await req.lumoAuth!.fetch('https://api.example.com/ledger');
+  res.json(await answer.json());
+});
+```
+
+These combinations throw `LumoAuthConfigError` when the middleware is created: `clientSecret`
+next to `clientAuth`; a fixed assertion string (`clientAssertion: 'eyJ…'`) or a fixed attestation
+pair, each of which works for one request only; `requestObject: true` without a `privateKey` in
+`clientAuth`; a `dpop` without `createProof()`. For attestation-based authentication pass
+`clientAuth: lumo.auth.clientAttestationAuth({ attestation, instanceKey })`, which makes a new
+proof for every request.
 
 ### Guard routes with requireAuth()
 

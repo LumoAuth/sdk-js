@@ -3,6 +3,8 @@
 import { cookies, headers } from 'next/headers.js';
 import { AuthModule, type UserInfo } from '@lumoauth/shared';
 import { resolveConfig, type LumoAuthNextConfig } from './config';
+import { dpopOf } from './client-auth';
+import { sessionFetch } from './session-fetch';
 import { LOGIN_PATH } from './defaults';
 import {
     SESSION_COOKIE,
@@ -16,6 +18,15 @@ import {
 export interface AuthObject {
     /** OIDC subject of the signed-in user, or null. */
     userId: string | null;
+    /** `DPoP` for a DPoP-bound session token, `Bearer` otherwise; null when signed out. */
+    tokenType: string | null;
+    /**
+     * `fetch` with the session's access token, for calls to LumoAuth or your
+     * own API: `Authorization: Bearer`, or with DPoP `Authorization: DPoP`
+     * and a new proof for every request. Rejects with
+     * `LumoAuthAuthenticationError` when there is no fresh token.
+     */
+    fetch: (input: string | URL, init?: RequestInit) => Promise<Response>;
     /**
      * Whether the user has a live SESSION — not whether the access token is
      * currently fresh. A stale access token with a valid refresh token is still
@@ -43,6 +54,8 @@ export interface AuthObject {
 
 const SIGNED_OUT: AuthObject = {
     userId: null,
+    tokenType: null,
+    fetch: sessionFetch({} as LumoAuthNextConfig, null),
     isSignedIn: false,
     getToken: () => null,
     expiresAt: null,
@@ -102,6 +115,8 @@ export async function auth(overrides: Partial<LumoAuthNextConfig> = {}): Promise
     const stale = isTokenStale(session);
     return {
         userId: decodeSub(session.accessToken),
+        tokenType: session.tokenType ?? 'Bearer',
+        fetch: sessionFetch(cfg, stale ? null : session),
         isSignedIn: true,
         getToken: () => (stale ? null : session.accessToken),
         expiresAt: session.expiresAt,
@@ -118,7 +133,7 @@ export async function auth(overrides: Partial<LumoAuthNextConfig> = {}): Promise
 export async function currentUser(
     overrides: Partial<LumoAuthNextConfig> = {},
 ): Promise<UserInfo | null> {
-    const { getToken, isSignedIn } = await auth(overrides);
+    const { getToken, isSignedIn, tokenType } = await auth(overrides);
     if (!isSignedIn) return null;
 
     const token = getToken();
@@ -132,8 +147,9 @@ export async function currentUser(
             customDomain: cfg.customDomain,
             orgId: cfg.orgId,
             clientId: cfg.clientId,
+            dpop: await dpopOf(cfg),
         });
-        return await mod.getUserInfo(token);
+        return await mod.getUserInfo(token, { tokenType });
     } catch {
         // A failed /userinfo does not invalidate the session — treat it as
         // "profile unavailable" rather than signing the user out mid-render.

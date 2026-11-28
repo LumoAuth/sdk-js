@@ -1,4 +1,4 @@
-import { LumoAuthAddress, normalizeCustomDomain } from '@lumoauth/shared';
+import { LumoAuthAddress, normalizeCustomDomain, type ClientAuthentication, type DpopProofProvider, type JwsPrivateKey } from '@lumoauth/shared';
 import { DEFAULT_DOMAIN } from './defaults';
 
 export interface LumoAuthNextConfig {
@@ -51,6 +51,126 @@ export interface LumoAuthNextConfig {
      * token reaches JavaScript. @default true
      */
     sessionRoute?: boolean;
+    /**
+     * Push the authorization request to LumoAuth first (RFC 9126 pushed
+     * authorization requests): `GET {basePath}/login` sends the parameters
+     * to LumoAuth directly, with `clientSecret` when one is set, and
+     * redirects the browser with only `client_id` and the `request_uri` of
+     * the answer. Needed when the application has "Require PAR" or a FAPI
+     * profile. A refused push throws, so Next.js answers 500 and logs the
+     * error. @default false
+     */
+    usePar?: boolean;
+    /**
+     * How LumoAuth returns the authorization response. `'query'` sends `code`
+     * and `state`. `'jwt'` or `'query.jwt'` asks for a signed response
+     * (JARM): the callback then accepts only a `response` parameter that is
+     * verified against the organization's keys (signature, issuer, audience
+     * = `clientId`, expiry) before the code is used. Needed for a FAPI 2.0
+     * Advanced application. `form_post.jwt` and `fragment.jwt` cannot reach
+     * the callback route and are refused. @default 'query'
+     */
+    responseMode?: 'query' | 'jwt' | 'query.jwt';
+    /**
+     * How the application authenticates, instead of `clientSecret`, on the
+     * pushed request, the code exchange, the refresh and the revocation. The
+     * usual way is the environment: `LUMOAUTH_CLIENT_PRIVATE_KEY` (PKCS#8 PEM,
+     * or a private JWK as JSON) and `LUMOAUTH_CLIENT_KEY_ID` give
+     * `private_key_jwt`, with a new assertion signed for every request. Or
+     * pass `clientAuth` (for example an attestation with a function for the
+     * headers). Refused: next to a client secret, a fixed assertion string,
+     * a fixed attestation pair.
+     */
+    clientAuth?: ClientAuthentication;
+    /** The application's private key for `private_key_jwt` and request objects. Default: `LUMOAUTH_CLIENT_PRIVATE_KEY`. */
+    clientPrivateKey?: JwsPrivateKey;
+    /** `kid` of the registered public key. Default: `LUMOAUTH_CLIENT_KEY_ID`. */
+    clientKeyId?: string;
+    /**
+     * Sign every sign-in into a request object (JAR, RFC 9101) with the
+     * application's private key. With `usePar` only the signed object is
+     * pushed. A FAPI 2.0 Advanced application needs it. @default false
+     */
+    requestObject?: boolean;
+    /**
+     * DPoP proof signer (RFC 9449). The usual way is the environment:
+     * `LUMOAUTH_DPOP_PRIVATE_KEY` (PKCS#8 PEM, or a private JWK as JSON). The
+     * pushed request, the code exchange and the refresh then carry a proof,
+     * the session's tokens are DPoP-bound, and `auth().fetch()` and
+     * `currentUser()` send a proof with every request. Signing uses Web
+     * Crypto, so the middleware can refresh on the edge runtime. Use the same
+     * key on every instance, for as long as the sessions.
+     */
+    dpop?: DpopProofProvider;
+    /** The DPoP key. Default: `LUMOAUTH_DPOP_PRIVATE_KEY`. */
+    dpopPrivateKey?: JwsPrivateKey;
+}
+
+/** Response modes that deliver the response to the GET callback route. */
+const RESPONSE_MODES = ['query', 'jwt', 'query.jwt'];
+
+/** A key from the environment: PKCS#8 PEM, or a JWK as JSON. */
+function keyFromEnv(value: string | undefined, name: string): JwsPrivateKey | undefined {
+    const raw = value?.trim();
+    if (!raw) return undefined;
+    if (raw.startsWith('{')) {
+        let jwk: JsonWebKey;
+        try {
+            jwk = JSON.parse(raw) as JsonWebKey;
+        } catch {
+            throw new Error(`@lumoauth/nextjs: ${name} is not valid JSON. Give a private JWK, or PKCS#8 PEM (-----BEGIN PRIVATE KEY-----).`);
+        }
+        if (typeof jwk.d !== 'string') throw new Error(`@lumoauth/nextjs: ${name} must be a PRIVATE key (the JWK has no "d").`);
+        return jwk;
+    }
+    // Hosting dashboards often store a PEM with literal "\n".
+    const pem = raw.includes('\\n') ? raw.replace(/\\n/g, '\n') : raw;
+    if (!/^-----BEGIN PRIVATE KEY-----[\s\S]+-----END PRIVATE KEY-----$/.test(pem)) {
+        throw new Error(
+            `@lumoauth/nextjs: ${name} must be PKCS#8 PEM (-----BEGIN PRIVATE KEY-----) or a private JWK as JSON. ` +
+                'Convert another PEM form with: openssl pkcs8 -topk8 -nocrypt -in key.pem',
+        );
+    }
+    return pem;
+}
+
+/**
+ * The application's client authentication, request-object signing and DPoP
+ * key, from the overrides and the environment, with the refusals:
+ * a client secret next to a key or another `clientAuth`; a fixed assertion
+ * string or attestation pair (each works for one request); `requestObject`
+ * without a private key.
+ */
+function applyKeyConfig(cfg: LumoAuthNextConfig, overrides: Partial<LumoAuthNextConfig>, env: NodeJS.ProcessEnv): void {
+    cfg.clientPrivateKey = overrides.clientPrivateKey ?? keyFromEnv(env.LUMOAUTH_CLIENT_PRIVATE_KEY, 'LUMOAUTH_CLIENT_PRIVATE_KEY');
+    cfg.clientKeyId = overrides.clientKeyId || env.LUMOAUTH_CLIENT_KEY_ID || undefined;
+    cfg.dpop = overrides.dpop;
+    cfg.dpopPrivateKey = overrides.dpopPrivateKey ?? keyFromEnv(env.LUMOAUTH_DPOP_PRIVATE_KEY, 'LUMOAUTH_DPOP_PRIVATE_KEY');
+    if (cfg.dpop !== undefined && typeof (cfg.dpop as { createProof?: unknown }).createProof !== 'function') {
+        throw new Error('@lumoauth/nextjs: dpop must be a DPoP proof signer with createProof().');
+    }
+
+    const auth = overrides.clientAuth;
+    if (auth) {
+        if (auth.method === 'private_key_jwt' && 'clientAssertion' in auth && typeof auth.clientAssertion === 'string') {
+            throw new Error('@lumoauth/nextjs: clientAuth: a fixed client assertion works for one request only. Give the private key (LUMOAUTH_CLIENT_PRIVATE_KEY) or a function.');
+        }
+        if (auth.method === 'attest_jwt_client_auth' && typeof auth.attestationHeaders !== 'function') {
+            throw new Error('@lumoauth/nextjs: clientAuth: an attestation proof works for one request only. Pass attestationHeaders as a function.');
+        }
+        cfg.clientAuth = auth;
+    } else if (cfg.clientPrivateKey !== undefined) {
+        cfg.clientAuth = { method: 'private_key_jwt', privateKey: cfg.clientPrivateKey, kid: cfg.clientKeyId };
+    }
+    if (cfg.clientAuth && cfg.clientSecret) {
+        throw new Error(
+            '@lumoauth/nextjs: a client secret and a private key (or another clientAuth) are both set. The application authenticates with one credential: ' +
+                'remove LUMOAUTH_CLIENT_SECRET, or the key.',
+        );
+    }
+    if (cfg.requestObject && cfg.clientPrivateKey === undefined && !(cfg.clientAuth?.method === 'private_key_jwt' && 'privateKey' in cfg.clientAuth)) {
+        throw new Error('@lumoauth/nextjs: requestObject needs the application\'s private key (LUMOAUTH_CLIENT_PRIVATE_KEY).');
+    }
 }
 
 /** Environment variable behind each required value, for the error message. */
@@ -90,8 +210,25 @@ export function resolveConfig(overrides: Partial<LumoAuthNextConfig> = {}): Lumo
         afterSignInUrl: overrides.afterSignInUrl ?? '/',
         scope: overrides.scope ?? 'openid profile email',
         sessionMaxAge: overrides.sessionMaxAge ?? 60 * 60 * 24 * 30,
-        sessionRoute: overrides.sessionRoute ?? true,
+        usePar: overrides.usePar === true,
+        responseMode: overrides.responseMode ?? 'query',
+        requestObject: overrides.requestObject === true,
     };
+    applyKeyConfig(cfg, overrides, env);
+    const dpopOn = cfg.dpop !== undefined || cfg.dpopPrivateKey !== undefined;
+    if (overrides.sessionRoute === true && dpopOn) {
+        throw new Error(
+            '@lumoauth/nextjs: sessionRoute cannot be on with DPoP: a DPoP-bound token is of no use to page scripts, which do not hold the key. ' +
+                'Call LumoAuth or your API from server code with auth().fetch().',
+        );
+    }
+    // With DPoP the session route is off unless asked for (it is refused above).
+    cfg.sessionRoute = overrides.sessionRoute ?? !dpopOn;
+    if (!RESPONSE_MODES.includes(cfg.responseMode!)) {
+        throw new Error(
+            `@lumoauth/nextjs: responseMode must be one of ${RESPONSE_MODES.join(', ')}. form_post and fragment modes cannot reach the callback route.`,
+        );
+    }
 
     // On a custom domain no address carries the organization slug.
     const missing = REQUIRED.filter(([key]) => !cfg[key] && !(key === 'orgId' && customDomain));

@@ -24,10 +24,21 @@ export {
     BackendAuthModule,
     type ClientCredentialsOptions,
     type IntrospectTokenOptions,
+    type IntrospectOptions,
     type TokenIntrospection,
     type ApplicationTokenExchangeOptions,
     type TokenExchangeResponse,
+    type BackchannelAuthorizeRequest,
+    type BackchannelAuthorization,
+    type ConfidentialClientOptions,
+    type PollBackchannelTokenOptions,
+    type ClientRegistrationMetadata,
+    type ClientRegistrationResponse,
+    type RegisterClientOptions,
+    type RequestObjectOptions,
+    type ServerClientAttestationOptions,
 } from './auth';
+export { type ServerSigningKey } from './keys';
 
 // The full isomorphic surface: authorization modules, OAuth/PKCE helpers,
 // schemas, errors, and the HTTP client.

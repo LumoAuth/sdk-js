@@ -24,6 +24,7 @@ import {
 } from '@lumoauth/shared';
 import { CLIENT_ASSERTION_TYPE, ClientAssertionSigner } from './client-assertion';
 import { anyCapabilityCovers } from './capabilities';
+import { TokenVault, type ConnectionToken, type ConnectionTokenOptions, type VaultConnection } from './vault';
 
 // ─── Types ────────────────────────────────────────────────────────────
 
@@ -164,6 +165,8 @@ export class LumoAgent {
     private readonly dpop: DpopProofProvider | undefined;
     private token: TokenState | null = null;
     private refreshPromise: Promise<string> | null = null;
+    /** The token vault, on the agent's own token. */
+    private readonly vault: TokenVault;
 
     constructor(options: LumoAgentOptions = {}) {
         // Checks the custom domain now. A custom domain wins over the base URL.
@@ -217,6 +220,7 @@ export class LumoAgent {
         });
 
         this.agents = new AgentsModule(http, this.orgId);
+        this.vault = new TokenVault(http);
         this.jit = new JitModule(http, this.orgId);
         this.approvals = new ApprovalsModule(http, this.orgId);
         this.mcp = new McpModule({
@@ -250,25 +254,28 @@ export class LumoAgent {
      * startup or to request non-default scopes.
      */
     async authenticate(scopes?: string[]): Promise<string> {
-        const form: Record<string, string> = {
-            grant_type: 'client_credentials',
-            client_id: this.clientId,
-        };
-        if (this.assertionSigner) {
-            form.client_assertion_type = CLIENT_ASSERTION_TYPE;
-            form.client_assertion = this.createClientAssertion();
-        } else {
-            form.client_secret = this.clientSecret;
-        }
         const requested = scopes ?? this.scopes;
-        if (requested?.length) form.scope = requested.join(' ');
-
         this.requireOrgId();
         const url = this.address.url('oauth.token');
-        const init: RequestInit = {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams(form),
+        // Built for every attempt: a retry after `use_dpop_nonce` signs a new
+        // client assertion, because the server used up the first one's jti.
+        const init = (): RequestInit => {
+            const form: Record<string, string> = {
+                grant_type: 'client_credentials',
+                client_id: this.clientId,
+            };
+            if (this.assertionSigner) {
+                form.client_assertion_type = CLIENT_ASSERTION_TYPE;
+                form.client_assertion = this.createClientAssertion();
+            } else {
+                form.client_secret = this.clientSecret;
+            }
+            if (requested?.length) form.scope = requested.join(' ');
+            return {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams(form),
+            };
         };
         let res: Response;
         try {
@@ -276,7 +283,7 @@ export class LumoAgent {
             // `use_dpop_nonce` answer is retried once with the server's nonce.
             res = this.dpop
                 ? await fetchWithDpop(this.fetchFn, url, init, this.dpop)
-                : await this.fetchFn(url, init);
+                : await this.fetchFn(url, init());
         } catch (error) {
             throw new LumoAuthNetworkError(
                 `Agent authentication failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -291,7 +298,8 @@ export class LumoAgent {
                     ? body.error_description
                     : `Agent authentication failed (HTTP ${res.status})`;
             // The grant consumes the agent budget: a spent one is a 429
-            // `budget_exceeded`, raised as LumoAuthBudgetExceededError.
+            // `budget_exceeded`, raised as LumoAuthBudgetExceededError. A
+            // refused credential (`invalid_client`) is the authentication error.
             throw (
                 errorFromBodyCode(res.status, body, message, retryAfterSeconds(res.headers)) ??
                 new LumoAuthApiError(
@@ -434,6 +442,35 @@ export class LumoAgent {
      */
     async reportUsage(report: UsageReport): Promise<UsageReportResult> {
         return this.agents.reportUsage(report);
+    }
+
+    // ── Token vault ───────────────────────────────────────────────────
+
+    /**
+     * The outbound connections (token vault) that this agent may use, with
+     * their grant status. No secret is in the answer.
+     */
+    async listConnections(): Promise<VaultConnection[]> {
+        this.requireOrgId();
+        return this.vault.listConnections();
+    }
+
+    /**
+     * A live third-party access token of a vault connection, for one call to
+     * the provider. Pass `userId` (ID or email) for a user-delegated
+     * connection; the user must have allowed this agent on their grant.
+     * Never log the token. The server's reason for a refusal is in
+     * `err.body.error`, for example `grant_not_found` (404) or
+     * `agent_not_allowed` (403).
+     *
+     * ```ts
+     * const { accessToken } = await agent.getConnectionToken('conn_1f3a…', { userId: 'ada@acme.com' });
+     * await fetch('https://www.googleapis.com/drive/v3/files', { headers: { Authorization: `Bearer ${accessToken}` } });
+     * ```
+     */
+    async getConnectionToken(connectionId: string, options: ConnectionTokenOptions = {}): Promise<ConnectionToken> {
+        this.requireOrgId();
+        return this.vault.getConnectionToken(connectionId, options);
     }
 
     // ── Internal ──────────────────────────────────────────────────────

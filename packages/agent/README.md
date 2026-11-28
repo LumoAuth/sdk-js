@@ -348,6 +348,37 @@ When your application already holds the person's access token, call
 consent steps. The token types and the `resource` option are explained in the
 [workspace guide](../../README.md#act-on-a-users-behalf-delegation).
 
+### Call an outside API with the token vault
+
+The token vault keeps third-party tokens (Google, GitHub, Slack, …) for the agent: one machine
+credential per connection, or the accounts that users linked themselves. The agent asks for a
+live token just before it calls the provider. Both calls use the agent's own token, renewed as
+usual (and DPoP-bound with a `dpop` signer). A token narrowed with `scopes` is refused.
+
+```ts
+const connections = await agent.listConnections();
+// [{ connectionId: 'conn_1f3a…', name: 'Google Workspace', provider: 'google', userDelegated: true, … }]
+
+const { accessToken } = await agent.getConnectionToken('conn_1f3a…', { userId: 'ada@acme.com' });
+await fetch('https://www.googleapis.com/drive/v3/files', { headers: { Authorization: `Bearer ${accessToken}` } });
+```
+
+Use the token for the call and drop it: do not store or log it. Refresh tokens never leave
+LumoAuth. Leave `userId` out for a machine connection. A user-delegated token needs the agent's
+"act on behalf of users" switch, and the user must have allowed this agent on their grant.
+
+A refusal keeps the server's reason in `err.body.error`:
+
+| `body.error` | Class | Meaning |
+|---|---|---|
+| `connection_not_found`, `grant_not_found` | `LumoAuthNotFoundError` | No such connection, or the user has not linked it (also for an unknown user) |
+| `agent_not_allowed`, `connection_disabled` | `LumoAuthPermissionDeniedError` | The connection does not allow this agent, or it is off |
+| `delegation_not_permitted`, `delegation_not_allowed` | `LumoAuthPermissionDeniedError` | The agent may not act for users, or this user did not allow it |
+| `insufficient_scope` | `LumoAuthPermissionDeniedError` | The token was narrowed with `scopes` |
+| `grant_revoked`, `grant_expired`, `refresh_failed` | `LumoAuthApiError` (409) | The user must link the account again |
+| `refresh_in_progress`, `provider_unavailable` | `LumoAuthApiError` (503) | Try again shortly |
+| `rate_limited`, `budget_exceeded` | `LumoAuthRateLimitError`, `LumoAuthBudgetExceededError` | Too many token requests, or the agent's budget is spent |
+
 ## `LumoAgent` reference
 
 ### Properties and methods
@@ -366,6 +397,8 @@ consent steps. The token types and the `resource` option are explained in the
 | `hasCapability(name)` | `Promise<boolean>` | Whether a capability covers `name`, matched as the server does. See [Check a capability locally](#check-a-capability-locally) |
 | `budget()` | `Promise<AgentBudget>` | The agent's budget policy, or `{}` when none is set |
 | `reportUsage({ tokens, costUsd })` | `Promise<UsageReportResult>` | Report model tokens and cost; token and cost limits count only reported usage |
+| `listConnections()` | `Promise<VaultConnection[]>` | The token vault connections that the agent may use. See [Call an outside API with the token vault](#call-an-outside-api-with-the-token-vault) |
+| `getConnectionToken(connectionId, { userId? })` | `Promise<{ accessToken, tokenType, expiresAt, scopes }>` | A live third-party token of a connection |
 | `baseUrl`, `orgId`, `clientId` | `string` | The resolved configuration |
 
 ### Namespaces
@@ -413,7 +446,12 @@ bound to the caller's key (RFC 9449). Give the agent a `DpopProofSigner`.
 The client-credentials token, every MCP token exchange, every delegation
 exchange and every API call then carry a DPoP proof, and the tokens come
 back with `token_type: "DPoP"`. The server's `use_dpop_nonce` answer is
-retried once, and the latest `DPoP-Nonce` is remembered per origin.
+retried once, and the latest `DPoP-Nonce` is remembered per origin. The
+retry signs a new client assertion (a private key JWT agent, a delegation
+exchange with `private_key_jwt`), because each assertion works once.
+`attestWorkload()` takes `attestationToken` as a function too, so that the
+retry can send a fresh workload token where the platform issues one per
+request.
 
 ```ts
 import { LumoAgent, DpopProofSigner, buildDpopHeaders } from '@lumoauth/agent';
@@ -455,7 +493,7 @@ to the proof.
 | `signer.setNonce(url, nonce)`, `getNonce(url)`, `clearNonces()` | Nonce memory per origin |
 | `buildDpopHeaders(signer, { method, url, accessToken, tokenType? })` | `{ Authorization: 'DPoP …', DPoP }`, or `{ Authorization: 'Bearer …' }` for an unbound token |
 | `fetchWithDpop(fetch, url, init, signer, { accessToken? })` | `fetch` with the proof and the one-time nonce retry |
-| `attestWorkload({ orgId, agentId, attestationToken, scope?, customDomain?, dpop? })` | Workload attestation (`POST …/agents/{agentId}/attest`) with an optional proof; returns `{ accessToken, tokenType, expiresIn, scope, identity }`. `scope` (a string or a list) asks for fewer scope values than the agent's capabilities; each one must be covered by a capability, or the server answers 400 `invalid_scope` |
+| `attestWorkload({ orgId, agentId, attestationToken, scope?, customDomain?, dpop? })` | Workload attestation (`POST …/agents/{agentId}/attest`) with an optional proof. `attestationToken` is the token or a function that returns one (asked again for a `use_dpop_nonce` retry). Returns `{ accessToken, tokenType, expiresIn, scope, identity }`. `scope` (a string or a list) asks for fewer scope values than the agent's capabilities; each one must be covered by a capability, or the server answers 400 `invalid_scope` |
 
 ## Verify LumoAuth access tokens on an MCP server
 
@@ -545,7 +583,7 @@ in `@lumoauth/mcp` and the Python SDK.
 
 The token cannot show a revocation: the task was completed or suspended, or
 the agent was suspended. For an action with consequences, also call token
-introspection, for example `lumo.auth.introspectToken(token)` of
+introspection, for example `lumo.auth.introspect(token)` of
 `@lumoauth/backend`; it answers `active: false` for a revoked JIT token.
 
 ## AAuth: cryptographic agent identity

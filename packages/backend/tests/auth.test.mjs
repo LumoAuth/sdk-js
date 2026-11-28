@@ -3,7 +3,7 @@
 // application's client id and secret from the backend configuration.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LumoAuthBackend, LumoAuthApiError, LumoAuthConfigError } from '../dist/index.mjs';
+import { LumoAuthBackend, LumoAuthApiError, LumoAuthAuthenticationError, LumoAuthConfigError } from '../dist/index.mjs';
 
 const BASE = 'https://app.lumoauth.dev';
 
@@ -92,7 +92,12 @@ test('introspectToken() of an inactive token returns { active: false }', async (
 
 test('introspectToken() with a wrong secret throws, and needs a secret and a token', async () => {
     const { lumo } = backend({ status: 401, answer: { error: 'invalid_client', error_description: 'Client authentication failed' } });
-    await assert.rejects(lumo.auth.introspectToken('at'), (err) => err instanceof LumoAuthApiError && err.code === 'invalid_client' && err.statusCode === 401);
+    // A failed client authentication is the authentication error (still an
+    // API error); the server's code stays in the body.
+    await assert.rejects(
+        lumo.auth.introspectToken('at'),
+        (err) => err instanceof LumoAuthAuthenticationError && err instanceof LumoAuthApiError && err.statusCode === 401 && err.body.error === 'invalid_client',
+    );
     await assert.rejects(backend({ clientSecret: undefined }).lumo.auth.introspectToken('at'), LumoAuthConfigError);
     await assert.rejects(lumo.auth.introspectToken(''), LumoAuthConfigError);
 });

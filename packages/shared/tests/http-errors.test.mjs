@@ -117,17 +117,43 @@ test('429 budget_exceeded → LumoAuthBudgetExceededError, still a LumoAuthRateL
     }
 });
 
-test('a plain 429, and budget_exceeded with another status, keep the status mapping', async () => {
+test('a plain 429 keeps the status mapping; budget_exceeded is the budget error whatever the status', async () => {
     await assert.rejects(clientReturning(429, { error: 'rate_limited' }).get('/x'), (err) => {
         assert.ok(err instanceof LumoAuthRateLimitError);
         assert.ok(!(err instanceof LumoAuthBudgetExceededError));
         return true;
     });
+    // sdk-contract errors.json body_code_semantics: "whatever the HTTP status".
     await assert.rejects(clientReturning(403, { error: 'budget_exceeded' }).get('/x'), (err) => {
-        assert.ok(err instanceof LumoAuthPermissionDeniedError);
-        assert.ok(!(err instanceof LumoAuthBudgetExceededError));
+        assert.ok(err instanceof LumoAuthBudgetExceededError);
         return true;
     });
+});
+
+test('body codes of OAuth answers decide the class whatever the status', async () => {
+    for (const status of [400, 401]) {
+        await assert.rejects(clientReturning(status, { error: 'invalid_client', error_description: 'Client authentication failed' }).get('/x'), (err) => {
+            assert.ok(err instanceof LumoAuthAuthenticationError, `invalid_client ${status}`);
+            assert.equal(err.code, 'AUTHENTICATION_ERROR');
+            assert.equal(err.statusCode, status, 'the real status is kept');
+            assert.equal(err.body.error, 'invalid_client');
+            return true;
+        });
+    }
+    for (const code of ['unauthorized_client', 'access_denied']) {
+        for (const status of [400, 403]) {
+            await assert.rejects(clientReturning(status, { error: code }).get('/x'), (err) => {
+                assert.ok(err instanceof LumoAuthPermissionDeniedError, `${code} ${status}`);
+                assert.equal(err.code, 'PERMISSION_DENIED');
+                assert.equal(err.statusCode, status);
+                assert.equal(err.body.error, code);
+                return true;
+            });
+        }
+    }
+    // `code` wins over `error` (api_error_body_fields.code).
+    await assert.rejects(clientReturning(400, { code: 'access_denied', error: 'something_else' }).get('/x'), LumoAuthPermissionDeniedError);
+    await assert.rejects(clientReturning(400, { error: 'invalid_grant' }).get('/x'), (err) => err.constructor === LumoAuthApiError);
 });
 
 test('LumoAuthBudgetExceededError keeps its constructor (message, budget)', () => {

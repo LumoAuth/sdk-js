@@ -59,6 +59,20 @@ export const ROUTES = {
     'oauth.logout': { method: 'GET', path: '/orgs/{orgId}/api/v1/oauth/logout' },
     // JSON credential login used by AuthModule.loginWithPassword().
     'oauth.loginJson': { method: 'POST', path: '/orgs/{orgId}/api/v1/oauth/login/json' },
+    // RFC 8628 device authorization (AuthModule.deviceAuthorization()).
+    'oauth.deviceAuthorization': { method: 'POST', path: '/orgs/{orgId}/api/v1/oauth/device_authorization' },
+    // RFC 9126 pushed authorization requests (AuthModule.pushAuthorizationRequest()).
+    'oauth.par': { method: 'POST', path: '/orgs/{orgId}/api/v1/oauth/par' },
+    // OpenID CIBA, poll mode (BackendAuthModule.backchannelAuthorize()).
+    'oauth.backchannelAuthorize': { method: 'POST', path: '/orgs/{orgId}/api/v1/oauth/bc-authorize' },
+    // RFC 7662 token introspection (BackendAuthModule.introspect()).
+    'oauth.introspect': { method: 'POST', path: '/orgs/{orgId}/api/v1/oauth/introspect' },
+    // RFC 7591 registration and RFC 7592 read (BackendAuthModule.registerClient()).
+    'oauth.registerClient': { method: 'POST', path: '/orgs/{orgId}/api/v1/connect/register' },
+    'oauth.getClientConfiguration': {
+        method: 'GET',
+        path: '/orgs/{orgId}/api/v1/connect/register/{clientId}',
+    },
 
     // ── Web (HTML) routes used by identifier-first sign-in ────────────
     // KNOWN_DRIFT: served by the web firewall, not the JSON API, so they are
@@ -78,6 +92,13 @@ export const ROUTES = {
     // Workload attestation (attestWorkload() in @lumoauth/agent). No credential:
     // the workload's OIDC token is the proof.
     'agents.attest': { method: 'POST', path: '/orgs/{orgId}/api/v1/agents/{agentId}/attest' },
+    // Token vault (LumoAgent.listConnections() / getConnectionToken()), with
+    // the agent's own token.
+    'agents.listConnections': { method: 'GET', path: '/orgs/{orgId}/api/v1/agents/me/connections' },
+    'agents.getConnectionToken': {
+        method: 'POST',
+        path: '/orgs/{orgId}/api/v1/agents/me/connections/{connectionId}/token',
+    },
 
     // ── Approvals (push-approval-for-actions) ─────────────────────────
     'approvals.create': { method: 'POST', path: '/orgs/{orgId}/api/v1/agents/me/approvals' },

@@ -3,6 +3,8 @@ import {
     LumoAuthConfigError,
     LumoAuthNetworkError,
     LumoAuthPermissionDeniedError,
+    errorFromBodyCode,
+    retryAfterSeconds,
 } from '../errors';
 import { LumoAuthAddress } from '../routes';
 import { DPOP_SCHEME, fetchWithDpop, type DpopProofProvider } from '../utils/dpop';
@@ -594,23 +596,28 @@ export class DelegationModule {
         // Token exchanges are the requests that mint tokens, so they carry the
         // DPoP proof. The consent-code and refresh requests stay plain: they
         // obtain the user's token, which the agent then presents as subject.
-        const headers: Record<string, string> = {};
-        const body = { ...form };
-        switch (this.clientAuthentication) {
-            case 'client_secret_basic':
-                headers.Authorization = basicAuthorization(this.clientId, this.clientSecret);
-                break;
-            case 'client_secret_post':
-                body.client_id = this.clientId;
-                body.client_secret = this.clientSecret;
-                break;
-            case 'private_key_jwt':
-                body.client_assertion_type = CLIENT_ASSERTION_TYPE;
-                body.client_assertion = await this.clientAssertion!();
-                if (this.clientId) body.client_id = this.clientId;
-                break;
-        }
-        const res = await this.postForm(this.tokenUrl(), body, this.dpop, headers);
+        // Built for every attempt: after a `use_dpop_nonce` answer the retry
+        // needs a new client assertion (the server used up the first jti).
+        const request = async (): Promise<{ body: Record<string, string>; headers: Record<string, string> }> => {
+            const headers: Record<string, string> = {};
+            const body = { ...form };
+            switch (this.clientAuthentication) {
+                case 'client_secret_basic':
+                    headers.Authorization = basicAuthorization(this.clientId, this.clientSecret);
+                    break;
+                case 'client_secret_post':
+                    body.client_id = this.clientId;
+                    body.client_secret = this.clientSecret;
+                    break;
+                case 'private_key_jwt':
+                    body.client_assertion_type = CLIENT_ASSERTION_TYPE;
+                    body.client_assertion = await this.clientAssertion!();
+                    if (this.clientId) body.client_id = this.clientId;
+                    break;
+            }
+            return { body, headers };
+        };
+        const res = await this.postForm(this.tokenUrl(), request, this.dpop);
 
         if (res.ok) {
             const body = (await res.json()) as TokenEndpointResponse;
@@ -637,6 +644,22 @@ export class DelegationModule {
                 errorBody,
             );
         }
+
+        // The contract's body codes decide the class whatever the status: a
+        // refused client or actor credential (`invalid_client`) is the
+        // authentication error, `access_denied` / `unauthorized_client` the
+        // permission error (400 since the server follows RFC 6749 §5.2),
+        // a spent agent budget the budget error.
+        const detail = errorBody.error_description ?? errorBody.error ?? res.statusText;
+        const typed = errorFromBodyCode(
+            res.status,
+            errorBody,
+            errorBody.error === 'access_denied'
+                ? `${label} forbidden — the agent may not be allowed to act on behalf of users: ${detail}`
+                : `${label} failed (HTTP ${res.status}): ${detail}`,
+            retryAfterSeconds(res.headers),
+        );
+        if (typed) throw typed;
 
         if (res.status === 403) {
             if (errorBody.error === 'delegation_depth_exceeded') {
@@ -700,19 +723,21 @@ export class DelegationModule {
 
     private async postForm(
         url: string,
-        form: Record<string, string>,
+        form: Record<string, string> | (() => Promise<{ body: Record<string, string>; headers: Record<string, string> }>),
         dpop?: DpopProofProvider,
-        headers: Record<string, string> = {},
     ): Promise<Response> {
-        const init: RequestInit = {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers },
-            body: new URLSearchParams(form),
+        const init = async (): Promise<RequestInit> => {
+            const { body, headers } = typeof form === 'function' ? await form() : { body: form, headers: {} };
+            return {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers },
+                body: new URLSearchParams(body),
+            };
         };
         try {
             return dpop
                 ? await fetchWithDpop(this.fetchFn, url, init, dpop)
-                : await this.fetchFn(url, init);
+                : await this.fetchFn(url, await init());
         } catch (error) {
             throw new LumoAuthNetworkError(
                 `Request to ${url} failed: ${error instanceof Error ? error.message : String(error)}`,

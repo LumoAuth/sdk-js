@@ -1106,8 +1106,8 @@ names and codes are the same in every LumoAuth SDK.
 ```
 LumoAuthError
 ├── LumoAuthApiError                   any other 4xx or 5xx response (API_ERROR, or the server's code)
-│   ├── LumoAuthAuthenticationError    401: the credential is missing, invalid or expired
-│   ├── LumoAuthPermissionDeniedError  403: the caller is not allowed; see requiredScopes
+│   ├── LumoAuthAuthenticationError    401 or invalid_client: the credential is missing, invalid or expired
+│   ├── LumoAuthPermissionDeniedError  403, unauthorized_client or access_denied: the caller is not allowed; see requiredScopes
 │   ├── LumoAuthNotFoundError          404
 │   └── LumoAuthRateLimitError         429; see retryAfter (the SDK does not retry by itself)
 │       └── LumoAuthBudgetExceededError 429 with the body code budget_exceeded: the agent's budget is spent
@@ -1119,8 +1119,15 @@ LumoAuthError
 └── LumoAuthApprovalNotDeliveredError  the approval prompt reached no device; see reason
 ```
 
-API errors also carry `statusCode` and the parsed response `body`. Handle
-them by class:
+API errors also carry `statusCode` and the parsed response `body`. Four
+body codes decide the class whatever the status (OAuth endpoints answer them
+with 401 or 400): `invalid_client` raises `LumoAuthAuthenticationError`,
+`unauthorized_client` and `access_denied` raise
+`LumoAuthPermissionDeniedError`, and `budget_exceeded` raises
+`LumoAuthBudgetExceededError`. `statusCode` keeps the real status. Any other
+OAuth refusal is a `LumoAuthApiError` with the server's `error` as `code`.
+The device and CIBA polls raise `LumoAuthApprovalDeniedError` for
+`access_denied` instead. Handle them by class:
 
 ```ts
 import {
@@ -1193,11 +1200,24 @@ says which credential the server accepts; see [Credentials](#credentials).
 
 | Method | Returns | Notes |
 |---|---|---|
-| `buildAuthorizationUrl({ redirectUri, scope?, extraParams? })` | `{ url, codeVerifier, state }` | PKCE with S256 |
-| `exchangeCodeForTokens({ code, codeVerifier, redirectUri, clientSecret? })` | `TokenResponse` | |
-| `refreshToken(refreshToken)` | `TokenResponse` | |
-| `revokeToken(token, accessToken?)` | `void` | |
-| `getUserInfo(accessToken)` | `UserInfo` | |
+| `buildAuthorizationUrl({ redirectUri, scope?, extraParams?, usePar?, clientAuth?, requestObject? })` | `{ url, codeVerifier, state, requestUri?, expiresIn? }` | PKCE with S256; `usePar` pushes the request first (RFC 9126); `requestObject` signs it (JAR) |
+| `buildAuthorizationUrl({ requestUri })` | `{ url }` | only `client_id` and `request_uri` |
+| `createRequestObject(params, { key, alg?, kid?, lifetime?, clientId?, audience? })` | the signed request object (JWT) | RFC 9101, Web Crypto (PKCS#8 PEM, JWK, Web Crypto key; `@lumoauth/backend` also any PEM and `KeyObject`); pass it to `buildAuthorizationUrl({ requestObject })` |
+| `pushAuthorizationRequest(params, { clientAuth? })` | `{ requestUri, expiresIn }` | RFC 9126 |
+| `verifyAuthorizationResponse(response, { expectedState?, clientId?, issuer?, clockSkew? })` | `{ iss, code?, state?, error?, error_description? }` | JARM: verifies the signed `response` of a callback (keys from discovery); browser-safe |
+| `introspect(token, { tokenTypeHint?, clientAuth? })` | RFC 7662 answer; `{ active: false }` is a result | `@lumoauth/backend` only; older form `introspectToken(token, { tokenTypeHint?, clientSecret? })` |
+| `registerClient(metadata, { initialAccessToken? })` | the RFC 7591 answer (`client_id`, `client_secret?`, `registration_access_token?`, `registration_client_uri?`, the metadata) | `@lumoauth/backend` only; sends only the initial access token |
+| `getClientConfiguration(clientId, registrationAccessToken)` | the stored metadata | `@lumoauth/backend` only (RFC 7592 read) |
+| `backchannelAuthorize({ loginHint \| idTokenHint \| loginHintToken, scope, bindingMessage?, requestedExpiry?, acrValues? }, { clientAuth? })` | `{ authReqId, expiresIn, interval, raw }` | `@lumoauth/backend` only: OpenID CIBA for a confidential application |
+| `pollBackchannelToken(authReqId, { interval?, expiresIn?, signal?, clientAuth? })` | `TokenResponse` | `@lumoauth/backend` only; the polling rules of the device flow |
+| `exchangeCodeForTokens({ code, codeVerifier, redirectUri, clientSecret?, clientAuth? })` | `TokenResponse` | `clientAuth`: any client authentication |
+| `refreshToken(refreshToken, { clientSecret?, clientAuth? })` | `TokenResponse` | |
+| `clientAttestationHeaders({ attestation, instanceKey, alg?, challenge?, lifetime? })` | `{ 'OAuth-Client-Attestation', 'OAuth-Client-Attestation-PoP' }` | attestation-based client authentication |
+| `clientAttestationAuth({ attestation, instanceKey, … })` | a `clientAuth` value | a new proof for every request |
+| `deviceAuthorization({ scope?, resource?, clientId?, clientAuth? })` | `{ deviceCode, userCode, verificationUri, verificationUriComplete?, expiresIn, interval, raw }` | RFC 8628 device flow |
+| `pollDeviceToken(deviceCode, { interval?, expiresIn?, signal?, clientAuth? })` | `TokenResponse` | waits `interval` s, +5 s on `slow_down`; `LumoAuthApprovalDeniedError` / `LumoAuthApprovalTimeoutError` |
+| `revokeToken(token, accessToken?, { clientSecret?, clientAuth?, tokenTypeHint? })` | `void` | best effort |
+| `getUserInfo(accessToken, { tokenType? })` | `UserInfo` | `tokenType: 'DPoP'` sends a proof (with `dpop` in the configuration) |
 | `passwordGrant(username, password, scope?, redirectUri?)` | `TokenResponse` | only for a client that allows the password grant |
 
 ### `agents` (needs `orgId`)
@@ -1214,7 +1234,11 @@ says which credential the server accepts; see [Credentials](#credentials).
 
 `LumoAgent` also has `ask`, `isAllowed`, `getCurrentAgent`, `capabilities`,
 `budget` and `authorizeMcpTool` at the top level, plus `authenticate(scopes?)`,
-`getAccessToken()` and the `tokenScopes` getter.
+`getAccessToken()` and the `tokenScopes` getter, and the token vault:
+`listConnections()` (the connections the agent may use) and
+`getConnectionToken(connectionId, { userId? })` (a live third-party token;
+the server's reason for a refusal, such as `grant_not_found`, is in
+`err.body.error`).
 
 ### `approvals` (needs `orgId`, agent credentials only)
 

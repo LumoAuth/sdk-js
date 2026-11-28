@@ -30,6 +30,7 @@ It works with any framework, or with none. It is part of the
   - [Check relationships (Zanzibar)](#check-relationships-zanzibar)
   - [Evaluate attribute policies (ABAC)](#evaluate-attribute-policies-abac)
   - [Sign users in (OAuth 2.0 and PKCE)](#sign-users-in-oauth-20-and-pkce)
+  - [Sign in on a device without a browser](#sign-in-on-a-device-without-a-browser)
   - [Passwordless, email-first and embedded sign-in](#passwordless-email-first-and-embedded-sign-in)
   - [Keep the session alive](#keep-the-session-alive)
   - [Choose where tokens are stored](#choose-where-tokens-are-stored)
@@ -368,6 +369,102 @@ new refresh token, and the old one stops working, so always save the new one.
 `buildAuthorizationUrl` also takes `extraParams`. For example, `{ provider: 'google' }` sends the
 user straight to that social provider.
 
+With `usePar: true`, `buildAuthorizationUrl()` first pushes the parameters to LumoAuth (RFC 9126
+pushed authorization requests). The URL then carries only `client_id` and the `request_uri` of
+the answer, so the parameters never pass through the address bar, and LumoAuth checks them before
+the person signs in. An application with "Require PAR" needs it. In the browser the request
+names only the public client (`client_id`); a confidential application pushes from its server
+with [`@lumoauth/backend`](../backend/README.md#push-the-authorization-request-par).
+
+```ts
+const { url, codeVerifier, state, requestUri, expiresIn } = await client.auth.buildAuthorizationUrl({
+  redirectUri,
+  usePar: true,
+});
+```
+
+A signed authorization response (JARM) carries the result as one JWT. Ask for it with
+`extraParams: { response_mode: 'jwt' }`; the callback then gets a `response` parameter. Verify it
+before you use the code: `verifyAuthorizationResponse()` checks the signature against the
+organization's published keys, the issuer, the audience (your client ID), the expiry and, when
+you pass it, the `state`. It uses Web Crypto, so it works in the browser.
+
+```ts
+const response = new URLSearchParams(location.search).get('response')!;
+const { code, error } = await client.auth.verifyAuthorizationResponse(response, { expectedState: saved.state });
+```
+
+A response that does not verify throws `LumoAuthValidationError`, whose `issues[0]` is
+`{ code: 'invalid_authorization_response', reason }`. A signed error answer is returned as
+`error` and `error_description`.
+
+**An app instance with an attestation.** With attestation-based client authentication
+(`attest_jwt_client_auth`), each installed copy of an app proves who it is with two headers
+instead of a client secret: an attestation that your attester issued to the instance, and a proof
+that the instance holds its key. `client.auth.clientAttestationAuth({ attestation, instanceKey })`
+gives the client authentication for a call; it signs a new proof for every request (each proof
+works once). The instance key can be a non-extractable Web Crypto key.
+
+```ts
+const clientAuth = client.auth.clientAttestationAuth({ attestation, instanceKey: keyPair.privateKey });
+const tokens = await client.auth.exchangeCodeForTokens({ code, codeVerifier, redirectUri, clientAuth });
+```
+
+`clientAttestationHeaders()` returns the header pair itself. The proof has the header
+`typ: oauth-client-attestation-pop+jwt` and the claims `iss` (the client ID), `aud` (the
+organization's issuer), `iat`, `exp` (one minute by default, at most 10), `jti`, and `challenge`
+when you pass one. The application needs attestation-based client authentication switched on,
+with the attester's issuer and key set address.
+
+`client.auth.pushAuthorizationRequest(params)` pushes parameters that you built yourself and
+returns `{ requestUri, expiresIn }`. `client.auth.buildAuthorizationUrl({ requestUri })` then
+gives the URL. The parameters may not contain `request_uri` or a client credential.
+
+### Sign in on a device without a browser
+
+A command-line tool, a TV app or an agent on a server has no browser to sign in with. The device
+flow (RFC 8628) lets the person approve the device on another screen: the device shows a short
+code, and the person enters it on LumoAuth's page on their phone or laptop.
+
+The application needs the device code grant (`urn:ietf:params:oauth:grant-type:device_code`).
+
+```ts
+const client = new LumoAuth({ baseUrl, orgId: 'acme-corp', clientId: 'your-cli-client-id' });
+
+const start = await client.auth.deviceAuthorization({ scope: 'openid profile offline_access' });
+console.log(`Open ${start.verificationUri} and enter ${start.userCode}`);
+// start.verificationUriComplete has the code filled in, for a link or a QR code.
+
+try {
+  const tokens = await client.auth.pollDeviceToken(start.deviceCode, start);
+} catch (err) {
+  if (err instanceof LumoAuthApprovalDeniedError) console.log('The sign-in was declined.');
+  else if (err instanceof LumoAuthApprovalTimeoutError) console.log('The code expired. Start again.');
+  else throw err;
+}
+```
+
+`pollDeviceToken()` waits `interval` seconds (5 by default) before each request. It keeps polling
+while the person has not answered, and it adds 5 seconds to the wait when the server answers
+`slow_down`. It stops when `expiresIn` passes. Pass `signal` (an `AbortSignal`) to stop it
+earlier: the promise then rejects with the signal's reason.
+
+| Option | Of | Description |
+|---|---|---|
+| `scope` | `deviceAuthorization` | A space-separated string or a list. Without it the person grants `openid profile email`, as far as the application may have them |
+| `resource` | `deviceAuthorization` | The address of the API that the tokens are for (RFC 8707). One value |
+| `clientId` | both | Another client ID than the client's |
+| `clientAuth` | both | How a confidential application authenticates. In a browser leave it out: a public client sends only `client_id`. On a server use `@lumoauth/backend`, which sends its client secret |
+| `interval`, `expiresIn` | `pollDeviceToken` | The timings of the start answer. Pass the whole answer, as above |
+| `signal` | `pollDeviceToken` | Stops the polling |
+
+| Outcome | Result |
+|---|---|
+| The person approved | `TokenResponse` |
+| The person declined | `LumoAuthApprovalDeniedError` |
+| The code expired, or `expiresIn` passed | `LumoAuthApprovalTimeoutError` |
+| Any other refusal | `LumoAuthApiError`, `code` is the server's `error`. A refused client (`invalid_client`) is `LumoAuthAuthenticationError`; an application without the device grant (`unauthorized_client`) is `LumoAuthPermissionDeniedError` |
+
 ### Passwordless, email-first and embedded sign-in
 
 These calls let you build your own sign-in screen.
@@ -687,8 +784,8 @@ Every error is a `LumoAuthError` with a stable `code`. The classes are exported 
 ```
 LumoAuthError
 ├── LumoAuthApiError                   any other non-2xx response   API_ERROR
-│   ├── LumoAuthAuthenticationError    401                          AUTHENTICATION_ERROR
-│   ├── LumoAuthPermissionDeniedError  403                          PERMISSION_DENIED
+│   ├── LumoAuthAuthenticationError    401, or body code invalid_client  AUTHENTICATION_ERROR
+│   ├── LumoAuthPermissionDeniedError  403, or body code unauthorized_client / access_denied  PERMISSION_DENIED
 │   ├── LumoAuthNotFoundError          404                          NOT_FOUND
 │   └── LumoAuthRateLimitError         429                          RATE_LIMITED
 │       └── LumoAuthBudgetExceededError 429 + body code budget_exceeded BUDGET_EXCEEDED
@@ -704,6 +801,13 @@ LumoAuthError
 `requiredScopes`, and `LumoAuthRateLimitError` has `retryAfter` in seconds, read from a
 `Retry-After` header of seconds or an HTTP date. The SDK does not retry a 429 by itself.
 `LumoAuthBudgetExceededError` (an agent's budget is spent) is a `LumoAuthRateLimitError`.
+Four body codes decide the class, whatever the status. `invalid_client` (LumoAuth refused the
+application's own credentials, for example a wrong client secret) raises
+`LumoAuthAuthenticationError`. `unauthorized_client` and `access_denied` raise
+`LumoAuthPermissionDeniedError`. `budget_exceeded` raises `LumoAuthBudgetExceededError`. OAuth
+endpoints answer the first three with 401 and 400, so `statusCode` keeps the real status, and
+`body.error` keeps the server's code. Any other OAuth refusal is a `LumoAuthApiError` whose
+`code` is the server's `error`, such as `invalid_grant`.
 `LumoAuthAuthError` is an older name for `LumoAuthAuthenticationError`. It will be removed in the next major version.
 
 ```ts
@@ -765,11 +869,18 @@ Every request and response also has a Zod schema, exported with its type, such a
 | | `getAttributeDefinitions(kind?)` | definitions | `orgId`, `abac:read` |
 | | `setUserAttribute(userId, slug, value)` | `void` | `orgId`, `abac:write`, `abac.manage` |
 | | `setResourceAttribute(type, id, slug, value)` | `void` | `orgId`, `abac:write`, `abac.manage` |
-| `auth` | `buildAuthorizationUrl({ redirectUri, scope?, extraParams? })` | `{ url, codeVerifier, state }` | `orgId`, `clientId` |
-| | `exchangeCodeForTokens({ code, codeVerifier, redirectUri, clientSecret? })` | `TokenResponse` | `orgId`, `clientId` |
+| `auth` | `buildAuthorizationUrl({ redirectUri, scope?, extraParams?, usePar?, clientAuth? })` | `{ url, codeVerifier, state, requestUri?, expiresIn? }` | `orgId`, `clientId`; `usePar` pushes the request first |
+| | `exchangeCodeForTokens({ code, codeVerifier, redirectUri, clientSecret?, clientAuth? })` | `TokenResponse` | `orgId`, `clientId` |
 | | `refreshToken(refreshToken)` | `TokenResponse` | `orgId`, `clientId` |
-| | `revokeToken(token, accessToken?)` | `void` | `orgId`, `clientId` |
-| | `getUserInfo(accessToken)` | `UserInfo` | `orgId` |
+| | `buildAuthorizationUrl({ requestUri })` | `{ url }`: only `client_id` and `request_uri` | `orgId`, `clientId` |
+| | `pushAuthorizationRequest(params, { clientAuth? })` | `{ requestUri, expiresIn }` | `orgId`, `clientId` |
+| | `verifyAuthorizationResponse(response, { expectedState?, clientId?, issuer?, clockSkew? })` | `{ iss, code?, state?, error?, error_description? }` | `orgId` (the issuer's keys from discovery) |
+| | `clientAttestationHeaders({ attestation, instanceKey, alg?, challenge?, lifetime? })` | `{ 'OAuth-Client-Attestation', 'OAuth-Client-Attestation-PoP' }` | `orgId`, `clientId` |
+| | `clientAttestationAuth({ attestation, instanceKey, … })` | a `clientAuth` value: a new proof per request | as above |
+| | `deviceAuthorization({ scope?, resource?, clientId?, clientAuth? })` | `{ deviceCode, userCode, verificationUri, verificationUriComplete?, expiresIn, interval, raw }` | `orgId`, `clientId`, the device code grant |
+| | `pollDeviceToken(deviceCode, { interval?, expiresIn?, signal?, clientAuth? })` | `TokenResponse` | as above |
+| | `revokeToken(token, accessToken?, { clientSecret?, clientAuth?, tokenTypeHint? })` | `void` | `orgId`, `clientId` |
+| | `getUserInfo(accessToken, { tokenType? })` | `UserInfo` | `orgId`; `tokenType: 'DPoP'` sends a proof (needs `dpop` in the configuration) |
 | | `checkEmailExists(email)` | `EmailCheckResult` | `orgId`, `clientId` |
 | | `requestMagicLink({ email, returnTo?, captchaToken? })` | `{ sent: true }` | `orgId`, `clientId` |
 | | `loginWithPassword({ email, password })` | `{ status, challengeUrl? }` | `orgId` |

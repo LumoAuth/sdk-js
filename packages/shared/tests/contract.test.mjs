@@ -73,27 +73,38 @@ test('error taxonomy matches the contract', { skip: !CONTRACT && 'sdk-contract n
     }
 });
 
-test('body_code_map: a 429 with the body code raises the named class', { skip: !CONTRACT && 'sdk-contract not found' }, async () => {
+test('body_code_map: the body code raises the named class, whatever the status', { skip: !CONTRACT && 'sdk-contract not found' }, async () => {
     const { body_code_map: map, errors } = load('errors.json');
     assert.ok(map && Object.keys(map).length > 0, 'errors.json has a body_code_map');
     for (const [bodyCode, name] of Object.entries(map)) {
         const spec = errors.find((e) => e.name === name);
         assert.ok(spec, `${name} is in the taxonomy`);
-        // api_error_body_fields.code: `code`, then `error`.
-        for (const body of [{ error: bodyCode }, { code: bodyCode }]) {
-            const http = new sdk.HttpClient({
-                baseUrl: 'https://app.lumoauth.dev',
-                token: 'tok',
-                fetch: async () => new Response(JSON.stringify(body), { status: spec.status, headers: { 'Content-Type': 'application/json' } }),
-            });
-            await assert.rejects(http.get('/x'), (e) => {
-                assert.ok(e instanceof sdk[name], `${JSON.stringify(body)} raises ${name}`);
-                assert.ok(e instanceof sdk[spec.parent], `${name} is still a ${spec.parent}`);
-                assert.equal(e.code, spec.code);
-                assert.equal(e.statusCode, spec.status);
-                return true;
-            });
+        // The class's own status, and the 400 of an OAuth endpoint
+        // (body_code_semantics: the class must not change with the status).
+        for (const status of new Set([spec.status, 400])) {
+            // api_error_body_fields.code: `code`, then `error`.
+            for (const body of [{ error: bodyCode }, { code: bodyCode }]) {
+                const http = new sdk.HttpClient({
+                    baseUrl: 'https://app.lumoauth.dev',
+                    token: 'tok',
+                    fetch: async () => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }),
+                });
+                await assert.rejects(http.get('/x'), (e) => {
+                    assert.ok(e instanceof sdk[name], `${status} ${JSON.stringify(body)} raises ${name}`);
+                    assert.ok(e instanceof sdk[spec.parent], `${name} is still a ${spec.parent}`);
+                    assert.equal(e.code, spec.code);
+                    return true;
+                });
+            }
         }
+        // The OAuth form endpoints (AuthModule) follow the same map.
+        const auth = new sdk.AuthModule({
+            baseUrl: 'https://app.lumoauth.dev',
+            orgId: 'acme',
+            clientId: 'c',
+            fetch: async () => new Response(JSON.stringify({ error: bodyCode }), { status: 400, headers: { 'Content-Type': 'application/json' } }),
+        });
+        await assert.rejects(auth.refreshToken('rt'), (e) => e instanceof sdk[name]);
     }
 });
 

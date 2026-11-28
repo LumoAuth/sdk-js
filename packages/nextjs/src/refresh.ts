@@ -1,12 +1,13 @@
 import { AuthModule } from '@lumoauth/shared';
+import { credentialOf, dpopOf } from './client-auth';
 import type { LumoAuthNextConfig } from './config';
 import type { ServerSession } from './session-cookie';
 
 /**
  * Refresh the access token of a server session with its refresh token: the
- * one place where the middleware and the session route do it. A
- * confidential client sends its secret (`client_secret`), as the code
- * exchange does. Returns the new session, or `null` when the refresh token
+ * one place where the middleware and the session route do it. The
+ * application authenticates as on the code exchange (its secret, or a new
+ * `private_key_jwt` assertion), with a DPoP proof when DPoP is on. Returns the new session, or `null` when the refresh token
  * was refused (revoked, rotated away, the session ended at LumoAuth).
  */
 export async function refreshServerSession(
@@ -21,9 +22,12 @@ export async function refreshServerSession(
         orgId: cfg.orgId,
         clientId: cfg.clientId,
         fetch,
+        dpop: await dpopOf(cfg),
     });
     try {
-        const tokens = await mod.refreshToken(session.refreshToken, { clientSecret: cfg.clientSecret });
+        // The application's credential (a new assertion for private_key_jwt)
+        // and, with DPoP, a proof, so the new token stays bound to the key.
+        const tokens = await mod.refreshToken(session.refreshToken, credentialOf(cfg));
         return {
             accessToken: tokens.access_token,
             // Keep the existing token when the server does not rotate; losing
@@ -32,6 +36,7 @@ export async function refreshServerSession(
             idToken: tokens.id_token ?? session.idToken,
             expiresAt: Date.now() + tokens.expires_in * 1000,
             sessionExpiresAt: session.sessionExpiresAt,
+            tokenType: tokens.token_type ?? session.tokenType,
         };
     } catch {
         return null;

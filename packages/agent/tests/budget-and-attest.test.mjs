@@ -7,6 +7,7 @@ import {
     LumoAgent,
     attestWorkload,
     LumoAuthApiError,
+    LumoAuthAuthenticationError,
     LumoAuthRateLimitError,
     LumoAuthBudgetExceededError,
 } from '../dist/index.mjs';
@@ -98,4 +99,19 @@ test('attestWorkload sends scope as one space-separated string, and none without
         { attestation_token: 'oidc.jwt' },
         { attestation_token: 'oidc.jwt' },
     ]);
+});
+
+test('a refused agent credential (401 invalid_client) is the authentication error', async () => {
+    const body = { error: 'invalid_client', error_description: 'Client authentication failed' };
+    const agent = new LumoAgent({
+        baseUrl: BASE, orgId: ORG, clientId: 'agt_1', clientSecret: 'wrong',
+        fetch: async () => json(body, 401, { 'WWW-Authenticate': 'Basic realm="OAuth"' }),
+    });
+    await assert.rejects(agent.authenticate(), (err) => {
+        assert.ok(err instanceof LumoAuthAuthenticationError, `got ${err?.name}`);
+        assert.ok(err instanceof LumoAuthApiError);
+        assert.equal(err.message, 'Client authentication failed');
+        assert.deepEqual(err.body, body);
+        return true;
+    });
 });
