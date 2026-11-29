@@ -1,6 +1,6 @@
 {
   "name": "@lumoauth/nextjs",
-  "version": "1.7.0",
+  "version": "1.8.1",
   "description": "LumoAuth for Next.js — server-side auth() for App Router, route protection middleware, and a backend-for-frontend that keeps tokens out of the browser.",
   "license": "MIT",
   "repository": {
@@ -50,10 +50,10 @@
     "middleware"
   ],
   "dependencies": {
-    "@lumoauth/agent": "^1.7.0",
-        "@lumoauth/client": "^1.7.0",
-    "@lumoauth/react": "^1.7.0",
-    "@lumoauth/shared": "^1.7.0",
+    "@lumoauth/agent": "^1.8.1",
+    "@lumoauth/client": "^1.8.1",
+    "@lumoauth/react": "^1.8.1",
+    "@lumoauth/shared": "^1.8.1",
     "server-only": "^0.0.1"
   },
   "peerDependencies": {
