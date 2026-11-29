@@ -1,4 +1,4 @@
-import { AuthModule } from '@lumoauth/shared';
+import { AuthModule, checkAuthorizationDetails, signOutConfirmationPage, signOutDecision } from '@lumoauth/shared';
 import { clientAuthOf, credentialOf, dpopOf, requestObjectSigningOf } from './client-auth';
 import { addressOf, resolveConfig, type LumoAuthNextConfig } from './config';
 import { appOrigin, callbackUrl } from './origin';
@@ -82,9 +82,14 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
             const signedResponse = cfg.responseMode !== undefined && cfg.responseMode !== 'query';
             const mod = await authModule(cfg);
             const signing = requestObjectSigningOf(cfg);
+            const authorizationDetails =
+                typeof cfg.authorizationDetails === 'function'
+                    ? checkAuthorizationDetails(await cfg.authorizationDetails(request), '@lumoauth/nextjs: authorizationDetails')
+                    : cfg.authorizationDetails;
             const { url: authorizeUrl, codeVerifier, state } = await mod.buildAuthorizationUrl({
                 redirectUri,
                 scope: cfg.scope!,
+                authorizationDetails,
                 usePar: cfg.usePar === true,
                 clientAuth: clientAuthOf(cfg),
                 ...(signedResponse ? { extraParams: { response_mode: cfg.responseMode! } } : {}),
@@ -152,6 +157,7 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
                     // passes, however many access tokens come and go.
                     sessionExpiresAt: Date.now() + cfg.sessionMaxAge! * 1000,
                     tokenType: tokens.token_type ?? 'Bearer',
+                    ...(tokens.authorization_details ? { authorizationDetails: tokens.authorization_details } : {}),
                 };
                 return redirectTo(origin + pkce.returnTo, [
                     `${SESSION_COOKIE}=${await seal(session, cfg.secret)}; ${serialize(cookieOptions(cfg.sessionMaxAge!, secure))}`,
@@ -204,7 +210,10 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
         const cfg = getCfg();
         const action = (await segments(context))[0];
         const origin = appOrigin(request, cfg);
-        if (action === 'logout') return doLogout(cfg, origin, request, origin.startsWith('https:'));
+        // The confirmation page's button posts to its own address, return_to included.
+        if (action === 'logout') {
+            return doLogout(cfg, origin, request, origin.startsWith('https:'), new URL(request.url).searchParams.get('return_to'));
+        }
         return new Response('Not found', { status: 404 });
     }
 
@@ -215,6 +224,29 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
         secure: boolean,
         returnTo: string | null = null,
     ): Promise<Response> {
+        // Another site must not sign the person out (see signOutAllowedOrigins).
+        const decision = signOutDecision({
+            method: request.method,
+            fetchSite: request.headers.get('sec-fetch-site'),
+            origin: request.headers.get('origin'),
+            // The configured origin (a pinned redirectUri) when there is one,
+            // else the public address from Host / X-Forwarded-Host /
+            // X-Forwarded-Proto (appOrigin()), never request.url, which holds
+            // the address that Next.js listens on. Another site's page cannot
+            // set those headers.
+            appOrigin: origin,
+            allowedOrigins: cfg.signOutAllowedOrigins,
+        });
+        if (decision === 'confirm') {
+            const page = signOutConfirmationPage();
+            return new Response(page.body, { status: page.status, headers: page.headers });
+        }
+        if (decision === 'refuse') {
+            return Response.json(
+                { error: 'forbidden', error_description: 'Sign-out must come from a page of this app.' },
+                { status: 403, headers: { 'Cache-Control': 'no-store' } },
+            );
+        }
         const session = await unseal<ServerSession>(readCookie(request, SESSION_COOKIE), cfg.secret);
 
         // Best-effort revoke before dropping the cookie. A failure here must not

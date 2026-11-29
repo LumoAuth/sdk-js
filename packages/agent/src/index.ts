@@ -152,4 +152,5 @@ export {
     type McpSubjectType,
     type McpToolDecision,
     type McpToolResource,
+    type AuthorizationDetail,
 } from '@lumoauth/shared';

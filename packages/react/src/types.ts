@@ -1,4 +1,4 @@
-import type { TokenStorage, EmailCheckResult } from '@lumoauth/client';
+import type { TokenStorage, EmailCheckResult, AuthorizationDetail } from '@lumoauth/client';
 // ─── User Types ───────────────────────────────────────────────────────
 
 export interface LumoAuthUser {
@@ -390,6 +390,14 @@ export interface SignInWithRedirectOptions {
      * token is for. It becomes the token's `aud`.
      */
     resource?: string;
+    /**
+     * RFC 9396 authorization details for this sign-in: what the person
+     * authorizes beyond the scope, for example `[{ type: 'payment_initiation',
+     * actions: ['initiate'], identifier: 'order-4711' }]`. Each
+     * object needs a `type` that the application may request; LumoAuth checks
+     * the rest. The granted details come back in the token response.
+     */
+    authorizationDetails?: AuthorizationDetail[];
 }
 
 export interface LumoAuthContextValue extends AuthState {

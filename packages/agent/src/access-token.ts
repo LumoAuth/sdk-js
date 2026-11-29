@@ -1,5 +1,5 @@
 import { constants, createHash, createPublicKey, verify as cryptoVerify, type KeyObject } from 'node:crypto';
-import { DPOP_SCHEME, LumoAuthConfigError, LumoAuthError, apiBaseOfIssuer, dpopHtu, normalizeCustomDomain } from '@lumoauth/shared';
+import { DPOP_SCHEME, LumoAuthConfigError, LumoAuthError, apiBaseOfIssuer, dpopHtu, normalizeCustomDomain, type AuthorizationDetail } from '@lumoauth/shared';
 import { jwkThumbprint, type AAuthJwk } from './keys';
 
 /**
@@ -53,6 +53,8 @@ export interface AccessTokenClaims {
     token_use?: string;
     client_id?: string;
     name?: string;
+    /** RFC 9396: the authorization details that the token was issued for, as the server wrote them. */
+    authorization_details?: AuthorizationDetail[];
     [claim: string]: unknown;
 }
 

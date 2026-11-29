@@ -683,6 +683,7 @@ const { signInWithRedirect } = useSignIn();
 | `acrValues` | `acr_values` | The authentication level, for example `'urn:lumoauth:acr:mfa'` for a second factor |
 | `maxAge` | `max_age` | The most seconds since the user last signed in; `0` asks again now |
 | `resource` | `resource` | The absolute URL of the API that the access token is for (RFC 8707). It becomes the token's `aud` |
+| `authorizationDetails` | `authorization_details` | RFC 9396 authorization details: a list of objects, each with a `type` that the application may request, for example `[{ type: 'payment_initiation', actions: ['initiate'], identifier: 'order-4711' }]`. Sent as a JSON string. LumoAuth checks the types and reads the common members (`actions`, `locations`, `datatypes`, `identifier`, `privileges`) |
 
 The options apply to that one redirect. For a step-up, pass what the API named in its `401`
 `insufficient_user_authentication` challenge:

@@ -1,7 +1,7 @@
 // `.js`: Next.js has no `exports` map, so an ESM import outside its bundler
 // (Node, test runners) needs the file name. Its bundler resolves both forms.
 import { cookies, headers } from 'next/headers.js';
-import { AuthModule, type UserInfo } from '@lumoauth/shared';
+import { AuthModule, type AuthorizationDetail, type UserInfo } from '@lumoauth/shared';
 import { resolveConfig, type LumoAuthNextConfig } from './config';
 import { dpopOf } from './client-auth';
 import { sessionFetch } from './session-fetch';
@@ -18,6 +18,12 @@ import {
 export interface AuthObject {
     /** OIDC subject of the signed-in user, or null. */
     userId: string | null;
+    /**
+     * RFC 9396: the authorization details that LumoAuth granted at sign-in
+     * (see the `authorizationDetails` option), as it sent them; null when
+     * signed out or when the sign-in asked for none.
+     */
+    authorizationDetails: AuthorizationDetail[] | null;
     /** `DPoP` for a DPoP-bound session token, `Bearer` otherwise; null when signed out. */
     tokenType: string | null;
     /**
@@ -54,6 +60,7 @@ export interface AuthObject {
 
 const SIGNED_OUT: AuthObject = {
     userId: null,
+    authorizationDetails: null,
     tokenType: null,
     fetch: sessionFetch({} as LumoAuthNextConfig, null),
     isSignedIn: false,
@@ -115,6 +122,7 @@ export async function auth(overrides: Partial<LumoAuthNextConfig> = {}): Promise
     const stale = isTokenStale(session);
     return {
         userId: decodeSub(session.accessToken),
+        authorizationDetails: session.authorizationDetails ?? null,
         tokenType: session.tokenType ?? 'Bearer',
         fetch: sessionFetch(cfg, stale ? null : session),
         isSignedIn: true,

@@ -32,6 +32,8 @@ It is part of the [LumoAuth JavaScript SDK](../../README.md).
   - [Call LumoAuth or your API with the user's token](#call-lumoauth-or-your-api-with-the-users-token)
   - [Use components and hooks in client components](#use-components-and-hooks-in-client-components)
   - [Request more scopes](#request-more-scopes)
+  - [Ask for authorization details](#ask-for-authorization-details)
+  - [How sign-out is protected](#how-sign-out-is-protected)
   - [The callback URL](#the-callback-url)
   - [Use a custom domain](#use-a-custom-domain)
   - [Verify requests from personal agents](#verify-requests-from-personal-agents)
@@ -173,7 +175,9 @@ environment.
 | `clientSecret` | `LUMOAUTH_CLIENT_SECRET` | confidential clients only | none | Never give it a `NEXT_PUBLIC_` prefix. |
 | `afterSignInUrl` | none | no | `'/'` | Where a user goes after sign-in when there is no `return_to` |
 | `afterSignOutUrl` | none | no | `'/'` | Where a user goes after sign-out. Also used when sign-in fails. |
+| `signOutAllowedOrigins` | none | no | none | Other origins whose pages may sign people out with a POST, for example `['https://portal.example.com']`. See [How sign-out is protected](#how-sign-out-is-protected). |
 | `scope` | none | no | `'openid profile email'` | OAuth scopes to request. See [Request more scopes](#request-more-scopes). |
+| `authorizationDetails` | none | no | none | RFC 9396 authorization details for each sign-in: a list, or a function of the login request. See [Ask for authorization details](#ask-for-authorization-details). |
 | `sessionMaxAge` | none | no | 30 days | Session lifetime, in seconds |
 | `sessionRoute` | none | no | `true` (`false` with DPoP) | `false` turns `/api/auth/session` off (404), so that no token reaches page scripts. Only for apps whose browser code does not call LumoAuth. `true` with DPoP is refused |
 | `clientAuth` | none | no | from the key | How the application authenticates instead of `clientSecret`. Set by `LUMOAUTH_CLIENT_PRIVATE_KEY`; or pass one, for example an attestation with a function for the headers. See [Run a FAPI 2 sign-in](#run-a-fapi-2-sign-in) |
@@ -219,6 +223,7 @@ const { isSignedIn, userId, getToken, expiresAt, isStale } = await auth();
 | `fetch(url, init?)` | `fetch` with the session's token: `Authorization: Bearer`, or with DPoP `Authorization: DPoP` and a new proof for every request. Rejects with `LumoAuthAuthenticationError` when there is no fresh token |
 | `expiresAt` | When the access token expires, in epoch milliseconds |
 | `isStale` | `true` when the session is live but the access token has expired. This happens only on routes without the middleware. |
+| `authorizationDetails` | The RFC 9396 authorization details that LumoAuth granted at sign-in, or `null`. See [Ask for authorization details](#ask-for-authorization-details). |
 
 `currentUser()` returns the user's profile from the OIDC UserInfo endpoint, or `null`. It makes a
 network call each time, so use `auth()` when the subject is enough. A failed UserInfo call
@@ -365,6 +370,56 @@ export const { GET, POST } = createRouteHandler({
 
 The new scopes apply after the user signs in again. The full table is in the
 [client README](../client/README.md#scopes).
+
+### Ask for authorization details
+
+A scope names a kind of access. Authorization details (RFC 9396) describe one action exactly,
+for example the payment of one order. Give them as `authorizationDetails`: a list of
+objects, each with a `type` that the application may request. A function of the login request
+picks them for each sign-in; `undefined` asks for none.
+
+```ts
+export const { GET, POST } = createRouteHandler({
+  authorizationDetails: async () => {
+    const order = await currentOrder();          // your own server code
+    return order ? [{ type: 'payment_initiation', actions: ['initiate'], identifier: order.id }] : undefined;
+  },
+});
+
+// Later, in server code:
+const { authorizationDetails } = await auth();   // what the person approved, or null
+```
+
+The route handler sends the list as the `authorization_details` parameter, in the pushed request
+with `usePar`, or as an array claim of the request object with `requestObject`. It checks only
+that each object has a non-empty `type`. LumoAuth checks the rest: it reads the common members of
+RFC 9396 (`actions`, `locations`, `datatypes`, `identifier`, `privileges`). A list is checked with the
+config, the result of a function on each sign-in (a wrong one throws, so Next.js answers `500`).
+The granted details are sealed into the session cookie, and a refresh that returns none keeps
+them. They count toward the cookie's size of about 4 KB, together with the tokens. Build the
+details on your server, not from the query string of `/api/auth/login`, which any site can link to.
+
+### How sign-out is protected
+
+The route handler holds the ID token, so `/api/auth/logout` ends the LumoAuth session without
+asking. To keep another site from signing people out with a link or a hidden form, the route
+looks at what the browser reports:
+
+| Request | Answer |
+|---|---|
+| GET with `Sec-Fetch-Site: same-origin` (a link on your own pages) or `none` (an address typed in, a bookmark) | Signs out at once |
+| Any other GET: `cross-site`, `same-site`, or no `Sec-Fetch-Site` header | A small page, "Do you want to sign out?", with a button that POSTs to the same address (`return_to` included). Nothing changes until the person clicks |
+| POST whose `Origin` is your app's origin, or with no `Origin` (or `Origin: null`) and `Sec-Fetch-Site: same-origin` | Signs out |
+| Any other POST | `403` `forbidden` |
+
+The page is never cached and cannot be framed. A sign-out link on your own pages, and the
+provider's `signOut()`, work as before. Your app's origin is the origin of a pinned `redirectUri`
+when one is set. Otherwise it is the public address of the request, from `Host`,
+`X-Forwarded-Host` and `X-Forwarded-Proto` (see [The callback URL](#the-callback-url)), not the
+address that Next.js listens on. A page of another site cannot set these headers. If pages
+on another origin of yours must sign people out, list it in `signOutAllowedOrigins`: a POST from
+there signs out. A link from there still shows the page, because a browser sends no `Origin`
+with a link.
 
 ### The callback URL
 
@@ -703,7 +758,7 @@ the build)
 | `/api/auth/login` | GET | Starts sign-in and redirects to LumoAuth. Accepts `?return_to=/path`. With `usePar`, it pushes the request first and redirects with `client_id` and `request_uri` only. |
 | `/api/auth/callback` | GET | Checks `state` (with `responseMode: 'jwt'`, after it verified the signed `response`), exchanges the code, stores the session, and redirects to `return_to` |
 | `/api/auth/session` | GET | Returns `{ accessToken, expiresAt }` for the client provider (`Cache-Control: no-store`). A token that is about to expire is refreshed first, and the new session cookie is set. Returns `null` values without a session or when the refresh is refused (the cookie is then cleared), and `404` with `sessionRoute: false`. |
-| `/api/auth/logout` | GET, POST | Revokes the access token, clears the cookie, and ends the LumoAuth session through its logout endpoint, with the ID token as `id_token_hint`. LumoAuth then redirects to `?return_to=/path` (same-origin paths only) or to `afterSignOutUrl`. Register each address as a post-logout redirect URI. |
+| `/api/auth/logout` | GET, POST | Revokes the refresh token (or, without one, the access token), clears the cookie, and ends the LumoAuth session through its logout endpoint, with the ID token as `id_token_hint`. LumoAuth then redirects to `?return_to=/path` (same-origin paths only) or to `afterSignOutUrl`. Register each address as a post-logout redirect URI. A request from another site gets a confirmation page or `403` instead (see [How sign-out is protected](#how-sign-out-is-protected)). |
 
 **`@lumoauth/nextjs`** (client)
 
@@ -722,6 +777,8 @@ the build)
 | `getToken()` returns `null` while `isSignedIn` is `true` | The access token expired and no middleware ran on this route. | Install `lumoAuthMiddleware()` and make sure its `matcher` covers the route. |
 | After sign-in the user lands on `afterSignOutUrl` | The callback failed. The `state` did not match, the PKCE cookie expired after 10 minutes, or the code exchange failed. | Start sign-in again. Check that the redirect URI and the client secret are correct. |
 | After sign-out the user is still signed in at LumoAuth | `<origin><afterSignOutUrl>` is not a registered post-logout redirect URI. | Register it on the OAuth client. |
+| `/api/auth/logout` shows "Do you want to sign out?" | The request came from another site, or the browser sent no `Sec-Fetch-Site` header. | Link to `/api/auth/logout` from your own pages, or let the person click the button. |
+| A sign-out POST answers `403 forbidden` | Its `Origin` is not the app's origin. | For another origin of yours, add it to `signOutAllowedOrigins`. |
 | LumoAuth shows **Invalid Redirect URL** | The callback URL of this address is not registered. | Add the URL that the page names under **Configuration → Redirect URIs**. See [The callback URL](#the-callback-url). |
 | After sign-in the browser goes to `http://localhost:3000` instead of the public address | A proxy in front of the app sends neither `X-Forwarded-Host` nor the public `Host`. | Set `NEXT_PUBLIC_REDIRECT_URI` to the public callback URL. |
 | The login page does not load inside a preview frame | LumoAuth's login page cannot be shown in a frame, and the session cookie is not sent in a frame of another site. | Open the app in its own browser tab. |

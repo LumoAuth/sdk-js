@@ -123,6 +123,7 @@ from `@lumoauth/agent`.
 | `fetch` | `typeof fetch` | no | A custom `fetch` |
 | `headers` | `Record<string, string>` | no | Extra headers on every request |
 | `cache` | `boolean \| { ttl?: number; maxSize?: number }` | no | The cache for permission checks. Default: on, 5 minutes, 1 000 entries. `false` turns it off |
+| `dpop` | `DpopProofProvider` | no | A DPoP signer, for example `await WebCryptoDpopSigner.create(pem)`. The `auth` calls to the token and PAR endpoints then carry a proof, and the tokens come back DPoP-bound |
 
 The constructor throws `LumoAuthConfigError` when `secretKey` is missing,
 when both `baseUrl` and `customDomain` are missing, or when `customDomain` is
@@ -247,7 +248,8 @@ not use the grant is `LumoAuthPermissionDeniedError` (`unauthorized_client`,
 `lumo.auth.tokenExchange()` exchanges a token as the application (RFC 8693),
 for example a user's token for a narrower one for another API. It
 authenticates the application with `client_secret_post` (the default),
-`client_secret_basic`, or `private_key_jwt` with a `clientAssertion`. The
+`client_secret_basic`, or `private_key_jwt` with a `clientAssertion`. Or pass
+`clientAuth`, as for the [OAuth flows](#oauth-flows-of-a-confidential-application). The
 application needs token exchange switched on.
 
 ```ts
@@ -264,6 +266,25 @@ is this application. With `actorToken` (a user or agent token) it also carries
 an `act` claim. An application's own client credentials token is refused as
 actor (`invalid_grant`). An agent that acts for a user uses
 `lumo.delegation.exchange()` instead.
+
+For a DPoP-bound token, pass `dpop` (or set `dpop` in the configuration).
+Every attempt carries a new proof. When LumoAuth asks for a nonce
+(`use_dpop_nonce`), the call tries once more with the nonce and a new client
+assertion, so the client authentication must be able to sign again:
+`clientAuth: { method: 'private_key_jwt', privateKey, kid }`, or
+`clientAssertion` as a function. A fixed assertion string works for one
+request only, so `tokenExchange()` refuses it with DPoP
+(`LumoAuthConfigError`).
+
+```ts
+const exchanged = await lumo.auth.tokenExchange({
+  subjectToken: userAccessToken,
+  resource: 'https://inventory.example.com',
+  clientAuth: { method: 'private_key_jwt', privateKey: process.env.APP_PRIVATE_KEY!, kid: 'app-2026-11' },
+  dpop: await WebCryptoDpopSigner.create(process.env.DPOP_PRIVATE_KEY!),
+});
+// exchanged.token_type is 'DPoP'
+```
 
 ## OAuth flows of a confidential application
 
@@ -283,10 +304,12 @@ These calls of `lumo.auth` authenticate the application with its
 `clientCredentials()`, `exchangeCodeForTokens()`, `refreshToken()` and
 `revokeToken()` take `clientAuth` too.
 
-With `dpop` in the module's configuration (`new BackendAuthModule({ …, dpop:
-await WebCryptoDpopSigner.create(pem) })`), every request to the token and
-PAR endpoints carries a new DPoP proof, retried once on `use_dpop_nonce` with
-a new assertion, and the tokens come back DPoP-bound. `getUserInfo(token, {
+With `dpop` in the configuration (`new LumoAuthBackend({ …, dpop: await
+WebCryptoDpopSigner.create(pem) })`, or the same option of
+`BackendAuthModule`), every request to the token and PAR endpoints carries a
+new DPoP proof, retried once on `use_dpop_nonce` with a new assertion, and the
+tokens come back DPoP-bound. This covers the code exchange, the refresh,
+`clientCredentials()`, `tokenExchange()` and the polls. `getUserInfo(token, {
 tokenType: 'DPoP' })` then sends a proof too.
 
 The body code decides the error class, whatever the status:
@@ -354,6 +377,39 @@ A FAPI 2.0 Advanced application also asks for a signed response: add
 `lumo.auth.verifyAuthorizationResponse(response, { expectedState })` checks it (signature against
 the organization's keys, issuer, audience, expiry, `state`) and returns `code` and `state`, or
 `error`.
+
+### Ask for authorization details (RFC 9396)
+
+A scope names a kind of access. Authorization details describe one action
+exactly, for example the payment of one order. Pass them as
+`authorizationDetails`, a list of objects with a `type` that the application
+may request:
+
+```ts
+const { url, codeVerifier, state } = await lumo.auth.buildAuthorizationUrl({
+  redirectUri: 'https://app.example.com/auth/callback',
+  authorizationDetails: [
+    { type: 'payment_initiation', actions: ['initiate'], locations: ['https://payments.example.com'], identifier: 'order-4711' },
+  ],
+});
+```
+
+`buildAuthorizationUrl()`, `pushAuthorizationRequest()` and
+`deviceAuthorization()` take the option. The SDK sends the list as the JSON
+string `authorization_details`. In a request object
+(`createRequestObject()`, or `requestObject` of `buildAuthorizationUrl()`) it
+is a JSON array claim. The SDK checks only that each object has a non-empty
+`type`. LumoAuth checks the rest: it reads the common members of RFC 9396
+(`actions`, `locations`, `datatypes`, `identifier`, `privileges`), and it
+answers `invalid_authorization_details` (`LumoAuthApiError` with that `code`)
+for a type that the application may not use.
+
+The granted details come back as `authorization_details` in the token
+response, in the access token's claims, and in the answer of `introspect()`.
+Unknown members are kept as LumoAuth sent them. A refresh keeps the whole
+grant. `refreshToken(token, { authorizationDetails })` (and the same option of
+`exchangeCodeForTokens()`) asks for a subset for the new access token; an
+empty list asks for none.
 
 ### Ask a person to approve a sign-in (CIBA)
 

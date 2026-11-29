@@ -47,7 +47,7 @@ test('behind a trusted proxy, the callback and the post-logout address use the f
         const login = await location(`${app.origin}/auth/login`, proxyHeaders);
         assert.equal(login.url.searchParams.get('redirect_uri'), 'https://app.example.com/auth/callback');
 
-        const logout = await location(`${app.origin}/auth/logout`, proxyHeaders);
+        const logout = await location(`${app.origin}/auth/logout`, { ...proxyHeaders, 'sec-fetch-site': 'same-origin' });
         assert.equal(`${logout.url.origin}${logout.url.pathname}`, `${BASE}/orgs/acme/api/v1/oauth/logout`);
         assert.equal(logout.url.searchParams.get('post_logout_redirect_uri'), 'https://app.example.com/bye');
     } finally {
@@ -61,7 +61,7 @@ test('without trust proxy, the forwarded headers are ignored', async () => {
         const login = await location(`${app.origin}/auth/login`, proxyHeaders);
         assert.equal(login.url.searchParams.get('redirect_uri'), `${app.origin}/auth/callback`);
 
-        const logout = await location(`${app.origin}/auth/logout`, proxyHeaders);
+        const logout = await location(`${app.origin}/auth/logout`, { ...proxyHeaders, 'sec-fetch-site': 'same-origin' });
         assert.equal(logout.url.searchParams.get('post_logout_redirect_uri'), `${app.origin}/bye`);
     } finally {
         await app.close();
@@ -71,7 +71,7 @@ test('without trust proxy, the forwarded headers are ignored', async () => {
 test('an absolute postLogoutRedirect is sent as it is', async () => {
     const app = await startApp({ trustProxy: true, postLogoutRedirect: 'https://www.example.com/' });
     try {
-        const logout = await location(`${app.origin}/auth/logout`, proxyHeaders);
+        const logout = await location(`${app.origin}/auth/logout`, { ...proxyHeaders, 'sec-fetch-site': 'same-origin' });
         assert.equal(logout.url.searchParams.get('post_logout_redirect_uri'), 'https://www.example.com/');
     } finally {
         await app.close();

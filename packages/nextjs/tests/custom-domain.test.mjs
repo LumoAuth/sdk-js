@@ -107,7 +107,7 @@ test('login, the code exchange and logout use the custom domain without the /org
         const session = setCookieValue(callback, 'lumo_session');
         assert.ok(session);
 
-        const logout = await GET(req('http://localhost:3000/api/auth/logout', { ...APP, cookie: `lumo_session=${session}` }), ctx('logout'));
+        const logout = await GET(req('http://localhost:3000/api/auth/logout', { ...APP, cookie: `lumo_session=${session}`, 'sec-fetch-site': 'same-origin' }), ctx('logout'));
         const end = new URL(logout.headers.get('location'));
         assert.equal(end.origin + end.pathname, `${DOMAIN}/api/v1/oauth/logout`);
         assert.equal(end.searchParams.get('post_logout_redirect_uri'), 'https://app.example.com/');
@@ -123,7 +123,7 @@ test('without a custom domain the route handler uses the platform addresses, as 
     const { GET } = createRouteHandler();
     const login = new URL((await GET(req('http://localhost:3000/api/auth/login', APP), ctx('login'))).headers.get('location'));
     assert.equal(login.origin + login.pathname, 'https://app.lumoauth.dev/orgs/acme-corp/api/v1/oauth/authorize');
-    const logout = new URL((await GET(req('http://localhost:3000/api/auth/logout', APP), ctx('logout'))).headers.get('location'));
+    const logout = new URL((await GET(req('http://localhost:3000/api/auth/logout', { ...APP, 'sec-fetch-site': 'same-origin' }), ctx('logout'))).headers.get('location'));
     assert.equal(logout.origin + logout.pathname, 'https://app.lumoauth.dev/orgs/acme-corp/api/v1/oauth/logout');
 });
 

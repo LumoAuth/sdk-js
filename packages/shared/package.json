@@ -3,6 +3,11 @@
     "version": "1.7.0",
     "description": "Isomorphic core for the LumoAuth SDKs — types, errors, PKCE, HTTP, and the authorization modules. Runs identically in browsers, Node, and edge runtimes.",
     "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/LumoAuth/sdk-js.git",
+        "directory": "packages/shared"
+    },
     "author": "LumoAuth",
     "publishConfig": {
         "access": "public",

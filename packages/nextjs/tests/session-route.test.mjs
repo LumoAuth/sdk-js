@@ -47,12 +47,12 @@ test('the logout route sends the ID token as the hint and honours a same-origin 
     const realFetch = globalThis.fetch;
     globalThis.fetch = async () => new Response('{}', { status: 200 }); // the revocation
     try {
-        const res = await GET(new Request('http://localhost:3000/api/auth/logout?return_to=/goodbye', { headers: { cookie: await sessionCookie() } }), ctx('logout'));
+        const res = await GET(new Request('http://localhost:3000/api/auth/logout?return_to=/goodbye', { headers: { cookie: await sessionCookie(), 'sec-fetch-site': 'same-origin' } }), ctx('logout'));
         const location = new URL(res.headers.get('location'));
         assert.equal(location.searchParams.get('id_token_hint'), 'idt-secret');
         assert.equal(location.searchParams.get('post_logout_redirect_uri'), 'http://localhost:3000/goodbye');
         for (const bad of ['https://evil.example/', '//evil.example/']) {
-            const r = await GET(new Request(`http://localhost:3000/api/auth/logout?return_to=${encodeURIComponent(bad)}`, { headers: { cookie: await sessionCookie() } }), ctx('logout'));
+            const r = await GET(new Request(`http://localhost:3000/api/auth/logout?return_to=${encodeURIComponent(bad)}`, { headers: { cookie: await sessionCookie(), 'sec-fetch-site': 'same-origin' } }), ctx('logout'));
             assert.equal(new URL(r.headers.get('location')).searchParams.get('post_logout_redirect_uri'), 'http://localhost:3000/', bad);
         }
     } finally {

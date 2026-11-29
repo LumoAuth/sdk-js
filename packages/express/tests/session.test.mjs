@@ -42,11 +42,12 @@ function setup({ tokens, fetchImpl, ...opts } = {}) {
     return { mw, calls, session };
 }
 
-async function run(mw, session, { path = '/app', method = 'GET', origin } = {}) {
-    const req = { url: path, path, method, query: {}, session };
+// A browser's same-origin request: the sign-out rule lets it sign out at once.
+async function run(mw, session, { path = '/app', method = 'GET', origin, headers = { 'sec-fetch-site': 'same-origin' } } = {}) {
+    const req = { url: path, path, method, query: {}, session, headers };
     if (origin) {
         req.protocol = origin.protocol;
-        req.get = (name) => (name.toLowerCase() === 'host' ? origin.host : undefined);
+        req.get = (name) => (name.toLowerCase() === 'host' ? origin.host : headers[name.toLowerCase()]);
     }
     const out = { redirect: null, nextCalled: false, status: 200, body: null };
     const res = {

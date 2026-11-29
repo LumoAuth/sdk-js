@@ -28,7 +28,8 @@ function setup(options) {
 }
 
 async function run(mw, { path, session = {} }) {
-    const req = { url: path, path, method: 'GET', query: {}, session, protocol: 'https', get: () => 'app.example.com' };
+    const headers = { host: 'app.example.com', 'sec-fetch-site': 'same-origin' };
+    const req = { url: path, path, method: 'GET', query: {}, session, protocol: 'https', get: (name) => headers[name.toLowerCase()] };
     const out = { redirect: null, nextCalled: false };
     const res = {
         redirect(url) { out.redirect = url; },

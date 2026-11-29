@@ -11,7 +11,7 @@ export { lumoAuthMiddleware, type MiddlewareOptions } from './middleware';
 export { resolveConfig, type LumoAuthNextConfig } from './config';
 // FAPI 2: a DPoP signer for the `dpop` option (Web Crypto, also on the edge runtime),
 // and the session fetch behind auth().fetch().
-export { WebCryptoDpopSigner, type ClientAuthentication } from '@lumoauth/shared';
+export { WebCryptoDpopSigner, type AuthorizationDetail, type ClientAuthentication } from '@lumoauth/shared';
 export { sessionFetch } from './session-fetch';
 // Bearer tokens in API route handlers (verified locally, audience included).
 export {

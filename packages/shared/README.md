@@ -83,6 +83,8 @@ there is no credential.
 | **Constants** | `TOKEN_TYPES`, `MAX_DELEGATION_DEPTH`, `JIT_MAX_TTL` | The RFC 8693 token types, the delegation depth limit (5 actors) and the longest JIT token lifetime (900 s) |
 | **PKCE helpers** | `generateCodeVerifier`, `generateCodeChallenge`, `generateState` | They use Web Crypto, so they work everywhere |
 | **OAuth requests** | `applyClientAuthentication`, `oauthErrorFromResponse`, `pollTokenEndpoint`, `ClientAuthentication` | Client authentication (secret, `private_key_jwt` with a key or a function, attestation), the error mapping and the device/CIBA polling loop |
+| **Authorization details** | `checkAuthorizationDetails`, `AuthorizationDetail` | RFC 9396: the shape check (a list of objects, each with a non-empty `type`) behind the `authorizationDetails` option of the sign-in calls |
+| **Sign-out rule** | `signOutDecision`, `signOutConfirmationPage`, `signOutAllowedOrigins` | What an app's own sign-out route does with a request (sign out, show the confirmation page, or refuse), as `@lumoauth/express` and `@lumoauth/nextjs` use it |
 | **JWS and DPoP** | `signJws`, `verifyJwsSignature`, `decodeJws`, `publicJwkOf`, `jwkThumbprint`, `WebCryptoDpopSigner`, `fetchWithDpop`, `authorizedFetch` | Web Crypto, so they also run in edge runtimes. Keys are PKCS#8 PEM, a JWK or a Web Crypto key. `authorizedFetch()` sends a session's token, with a DPoP proof when it is bound |
 | **Schemas** | `CheckPermissionRequestSchema`, `ZanzibarCheckRequestSchema`, `AbacCheckRequestSchema`, … | Zod schemas for the requests and responses. The matching TypeScript types are exported too |
 | **Routes** | `ROUTES`, `buildPath`, `routePath` | The registry of every endpoint that the SDK calls. Tests compare it with the server's OpenAPI spec |

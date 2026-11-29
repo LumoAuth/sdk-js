@@ -120,8 +120,10 @@ Credentials and scopes are explained in the [client README](../client/README.md#
 | `postLogoutRedirect` | `string` | `'/'` | Where to go after sign-out. A path is resolved against the request's origin. Register the resulting absolute URL as a post-logout redirect URI on the OAuth client. See [Sign-out](#sign-out). |
 | `autoRefresh` | `boolean` | `true` | Refresh the access token when it expires in less than 60 seconds |
 | `endSessionOnLogout` | `boolean` | `true` | On sign-out, revoke the refresh token and end the LumoAuth session. `false` only clears the local session. |
+| `logoutAllowedOrigins` | `string[]` | none | Other origins whose pages may sign people out with a POST, for example `['https://portal.example.com']`. See [Sign-out](#sign-out). |
 | `scope` | `string` | `'openid profile email'` | OAuth scopes to request. Add `authz:read` if the app lists the user's permissions, or `abac:read` for ABAC checks. The OAuth client must allow them. |
 | `authorizationParams` | object or `(req) => object` | none | More parameters for the authorization request, such as `organization`, `login_hint` or `prompt`. See [Add parameters to the authorization request](#add-parameters-to-the-authorization-request). |
+| `authorizationDetails` | list or `(req) => list` | none | RFC 9396 authorization details for each sign-in. See [Ask for authorization details](#ask-for-authorization-details). |
 | `usePar` | `boolean` | `false` | Push the authorization request to LumoAuth first (RFC 9126). See [Push the authorization request (PAR)](#push-the-authorization-request-par). |
 | `responseMode` | `'query'`, `'jwt'` or `'query.jwt'` | `'query'` | `'jwt'` asks for a signed authorization response (JARM). See [Ask for a signed response (JARM)](#ask-for-a-signed-response-jarm). |
 | `clientAuth` | `ClientAuthentication` | none | How the application authenticates instead of `clientSecret`, for example `{ method: 'private_key_jwt', privateKey, kid }`. See [Run a FAPI 2 sign-in](#run-a-fapi-2-sign-in). |
@@ -150,7 +152,7 @@ interface SessionUser {
 |---|---|---|
 | `/auth/login` | GET | Builds an authorization URL with PKCE, saves the verifier and `state` in the session, and redirects to LumoAuth. Accepts `?return_to=/path`; only paths on your own site are accepted. |
 | `/auth/callback` | GET | Checks `state` (and, with `responseMode: 'jwt'`, verifies the signed `response` first), exchanges the code for tokens, loads the profile, gives the session a new ID, saves the tokens and profile, and redirects to `return_to` |
-| `/auth/logout` | GET or POST | Removes the LumoAuth data from the session, revokes the refresh token, and redirects through the LumoAuth end-session endpoint to `postLogoutRedirect` |
+| `/auth/logout` | GET or POST | Removes the LumoAuth data from the session, revokes the refresh token, and redirects through the LumoAuth end-session endpoint to `postLogoutRedirect`. A request from another site gets a confirmation page or `403` instead (see [Sign-out](#sign-out)) |
 | any other path | any | Refreshes the access token when needed, restores `req.user` from the session, then calls `next()` |
 
 The new session ID after sign-in prevents session fixation. The middleware waits for the session
@@ -206,6 +208,38 @@ The middleware sets some parameters itself, and `authorizationParams` cannot nam
 `code_challenge`, `code_challenge_method` and `response_mode` (use the `responseMode` option). An object that names one throws
 `LumoAuthConfigError` when the middleware is created. A function that returns one makes
 `/auth/login` pass a `LumoAuthConfigError` to your Express error handler.
+
+### Ask for authorization details
+
+A scope names a kind of access. Authorization details (RFC 9396) describe one action exactly,
+for example the payment of one order. Give them as `authorizationDetails`: a list of
+objects, each with a `type` that the application may request. A function of the request picks
+them for each sign-in; `undefined` asks for none.
+
+```ts
+app.use(lumoAuthMiddleware({
+  ...options,
+  authorizationDetails: (req) =>
+    req.session.orderId
+      ? [{ type: 'payment_initiation', actions: ['initiate'], identifier: req.session.orderId }]
+      : undefined,
+}));
+
+app.get('/checkout/done', requireAuth(), (req, res) => {
+  res.json({ approved: req.lumoAuth?.authorizationDetails ?? [] });
+});
+```
+
+The middleware sends the list as the `authorization_details` parameter, in the pushed request
+with `usePar`, or as an array claim of the request object with `requestObject`. It checks only
+that each object has a non-empty `type`: a list is checked when the middleware is created, the
+result of a function on each sign-in (the error goes to your error handler). LumoAuth checks the
+rest: it reads the common members of RFC 9396 (`actions`, `locations`, `datatypes`,
+`identifier`, `privileges`). A refused list ends at the callback with `400`
+`invalid_authorization_details`. The details that LumoAuth granted are kept with the session's tokens and shown as
+`req.lumoAuth.authorizationDetails`. A refresh that returns none keeps them. As with
+`authorizationParams`, build the details on your server, not from the query string of
+`/auth/login`.
 
 ### Push the authorization request (PAR)
 
@@ -587,7 +621,7 @@ app.use((err, req, res, next) => {
 | `LumoAuthBackend` | The server client from `@lumoauth/backend` |
 | `PoppyModule`, `buildPoppyVerifyBody()`, `buildPoppyRelay()` | The `poppy` namespace and its two pure functions, from `@lumoauth/backend` |
 | Error classes | The SDK error classes, listed in [Errors](#errors) |
-| Types | `LumoAuthMiddlewareOptions`, `AuthorizationParams`, `RequireAuthOptions`, `SessionUser`, `LumoAuthRequestHandler`, `LumoAuthBackendConfig`, `PoppySessionOptions`, `PoppyVerifier`, `PoppyVerification`, `PoppyVerified`, `PoppyRefused`, `PoppySession`, `PoppyAccount`, `PoppySessionStatus`, `PoppyEndSessionResult`, `PoppyVerifyOptions`, `PoppyModuleConfig` |
+| Types | `LumoAuthMiddlewareOptions`, `AuthorizationParams`, `AuthorizationDetail`, `RequireAuthOptions`, `SessionUser`, `LumoAuthRequestHandler`, `LumoAuthBackendConfig`, `PoppySessionOptions`, `PoppyVerifier`, `PoppyVerification`, `PoppyVerified`, `PoppyRefused`, `PoppySession`, `PoppyAccount`, `PoppySessionStatus`, `PoppyEndSessionResult`, `PoppyVerifyOptions`, `PoppyModuleConfig` |
 
 ## Troubleshooting
 
@@ -596,6 +630,8 @@ app.use((err, req, res, next) => {
 | `500 session_middleware_missing` | `express-session` is mounted after LumoAuth, or not at all. | Mount it first. |
 | The callback answers `400 invalid_state` | The session was lost between sign-in and callback. This happens with a new memory store after a restart, a cookie that the browser did not send back, or several servers without a shared store. | Use a shared session store. Check the session cookie's `secure` and `sameSite` settings. |
 | LumoAuth rejects the redirect URI | The callback URL that was built does not match a registered one. This is common behind a proxy. | Set `app.set('trust proxy', true)` and register the exact URL. |
+| `/auth/logout` shows "Do you want to sign out?" | The request came from another site, or the browser sent no `Sec-Fetch-Site` header. | Link to `/auth/logout` from your own pages, or let the person click the button. |
+| A sign-out POST answers `403 forbidden` | Its `Origin` is not your app's origin. Behind a proxy, the app may see another origin than the browser. | Set `trust proxy`. For another origin of yours, add it to `logoutAllowedOrigins`. |
 | After sign-out, the user stays on LumoAuth's "signed out" page | The post-logout address is not registered on the OAuth client. | Register the absolute address, for example `https://app.example.com/` for `postLogoutRedirect: '/'`. |
 | `403 insufficient_scope` from `requireAuth({ scopes })` | The token was not granted that scope. | Add the scope to the middleware's `scope` option, allow it on the client, and sign in again. |
 | `LumoAuthBackend` calls fail with `401` while using an `lmk_…` key | Organization API keys only work on the admin API, client registration and the authorization checks. ABAC, agent and JIT routes reject them. | Use the key for permission and Zanzibar checks only. |
@@ -635,6 +671,23 @@ set `app.set('trust proxy', …)` so that the origin comes from `X-Forwarded-Pro
 
 Set `endSessionOnLogout: false` to only clear the local session. A path then stays a local
 redirect.
+
+The app holds the ID token, so `/auth/logout` ends the LumoAuth session without asking. To keep
+another site from signing people out with a link or a hidden form, the route looks at what the
+browser reports:
+
+| Request | Answer |
+|---|---|
+| GET with `Sec-Fetch-Site: same-origin` (a link on your own pages) or `none` (an address typed in, a bookmark) | Signs out at once |
+| Any other GET: `cross-site`, `same-site`, or no `Sec-Fetch-Site` header | A small page, "Do you want to sign out?", with a button that POSTs to `/auth/logout`. Nothing changes until the person clicks |
+| POST whose `Origin` is your app's origin, or with no `Origin` (or `Origin: null`) and `Sec-Fetch-Site: same-origin` | Signs out |
+| Any other POST | `403` `forbidden` |
+
+The page is never cached and cannot be framed. A sign-out link or form on your own pages works as
+before. Your app's origin is the one that the callback address uses, so behind a proxy set
+`trust proxy` (see [Run behind a proxy](#run-behind-a-proxy)). If pages on another origin of yours
+must sign people out, list it in `logoutAllowedOrigins`: a POST from there signs out. A link from
+there still shows the page, because a browser sends no `Origin` with a link.
 
 ## Limitations
 

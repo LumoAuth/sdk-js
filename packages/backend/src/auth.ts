@@ -4,7 +4,6 @@ import {
     LumoAuthNetworkError,
     LumoAuthValidationError,
     TOKEN_TYPES,
-    basicAuthorization,
     checkClientAuthentication,
     oauthErrorFromResponse,
     pollTokenEndpoint,
@@ -15,6 +14,9 @@ import {
     type ClientAttestationHeaders,
     type ClientAttestationOptions,
     type ClientAuthentication,
+    type DpopProofProvider,
+    type AuthorizationDetail,
+    type RequestObjectParameters,
     type TokenPollingOptions,
     type TokenResponse,
     type TokenType,
@@ -23,7 +25,6 @@ import { signingAlgorithm, toJwsPrivateKey, type ServerSigningKey } from './keys
 
 const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
 const CIBA_GRANT = 'urn:openid:params:grant-type:ciba';
-const CLIENT_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
 
 /** Options of {@link BackendAuthModule.tokenExchange}. */
 export interface ApplicationTokenExchangeOptions {
@@ -47,6 +48,7 @@ export interface ApplicationTokenExchangeOptions {
     /**
      * How the application authenticates: `'client_secret_post'` (default),
      * `'client_secret_basic'` or `'private_key_jwt'` (with `clientAssertion`).
+     * Or pass `clientAuth` instead.
      */
     clientAuthentication?: 'client_secret_post' | 'client_secret_basic' | 'private_key_jwt';
     /** The client secret. Defaults to the backend's `clientSecret`. */
@@ -54,8 +56,25 @@ export interface ApplicationTokenExchangeOptions {
     /**
      * An RFC 7523 client assertion for `private_key_jwt`, for example from
      * `ClientAssertionSigner.create(clientId, issuer)` of `@lumoauth/agent`.
+     * A function is asked for a new one for every attempt. A fixed string
+     * works for one request only, so it is refused with DPoP (a
+     * `use_dpop_nonce` retry needs a new assertion).
      */
-    clientAssertion?: string;
+    clientAssertion?: string | (() => string | Promise<string>);
+    /**
+     * Any client authentication instead of `clientAuthentication`,
+     * `clientSecret` and `clientAssertion`, for example `{ method:
+     * 'private_key_jwt', privateKey, kid }` (a new assertion for every
+     * attempt) or attestation (`clientAttestationAuth()`).
+     */
+    clientAuth?: ClientAuthentication;
+    /**
+     * A DPoP signer for this exchange (else the backend's `dpop`). Every
+     * attempt carries a new proof, a `use_dpop_nonce` answer is retried once
+     * with a new client assertion, and the new token is DPoP-bound
+     * (`token_type: DPoP`).
+     */
+    dpop?: DpopProofProvider;
 }
 
 /** The token exchange answer (RFC 8693 §2.2.1). */
@@ -125,6 +144,8 @@ export interface TokenIntrospection {
     jti?: string;
     /** RFC 8693 actor of a delegated token, with earlier actors nested under `act`. */
     act?: Record<string, unknown>;
+    /** RFC 9396: the authorization details that the token carries, when it was issued for some. */
+    authorization_details?: AuthorizationDetail[];
     [member: string]: unknown;
 }
 
@@ -401,43 +422,73 @@ export class BackendAuthModule extends AuthModule {
         if (!this.clientId) {
             throw new LumoAuthConfigError("tokenExchange() needs the application's clientId in the LumoAuthBackend configuration.");
         }
+        const clientAuth = this.exchangeClientAuthentication(options);
+        const dpop = options.dpop ?? this.dpop;
+        // A fixed credential works for one request; a DPoP nonce retry is a second one.
+        if (
+            dpop &&
+            ((clientAuth.method === 'private_key_jwt' && 'clientAssertion' in clientAuth && typeof clientAuth.clientAssertion === 'string') ||
+                (clientAuth.method === 'attest_jwt_client_auth' && typeof clientAuth.attestationHeaders !== 'function'))
+        ) {
+            throw new LumoAuthConfigError(
+                'tokenExchange(): a fixed client assertion (or attestation pair) works for one request only, and with DPoP a use_dpop_nonce retry needs a new one. ' +
+                    "Pass clientAuth: { method: 'private_key_jwt', privateKey } or clientAssertion as a function.",
+            );
+        }
+        checkClientAuthentication(clientAuth, this.clientId, 'tokenExchange');
+
+        const form = new URLSearchParams();
+        form.set('grant_type', TOKEN_EXCHANGE_GRANT);
+        form.set('subject_token', options.subjectToken);
+        form.set('subject_token_type', options.subjectTokenType ?? TOKEN_TYPES.ACCESS_TOKEN);
+        if (options.actorToken) {
+            form.set('actor_token', options.actorToken);
+            form.set('actor_token_type', options.actorTokenType ?? TOKEN_TYPES.ACCESS_TOKEN);
+        }
+        const scope = scopeParameter(options.scope);
+        if (scope) form.set('scope', scope);
+        if (options.resource) form.set('resource', options.resource);
+        // Built for every attempt: the retry after use_dpop_nonce signs a new assertion.
+        return this.postForm<TokenExchangeResponse>(
+            this.routeUrl('oauth.token'),
+            async () => {
+                const body = new URLSearchParams(form);
+                const headers: Record<string, string> = {};
+                await this.applyClientAuth(clientAuth, this.clientId, body, headers, 'tokenExchange');
+                return { body, headers };
+            },
+            'Token exchange',
+            'TOKEN_ERROR',
+            {},
+            { dpop: dpop ?? false },
+        );
+    }
+
+    /** The client authentication of a token exchange, from `clientAuth` or the older options. */
+    private exchangeClientAuthentication(options: ApplicationTokenExchangeOptions): ClientAuthentication {
+        if (options.clientAuth) {
+            if (options.clientAuthentication || options.clientSecret || options.clientAssertion) {
+                throw new LumoAuthConfigError('tokenExchange(): pass clientAuth, or clientAuthentication with clientSecret / clientAssertion, not both.');
+            }
+            return options.clientAuth;
+        }
         const method = options.clientAuthentication ?? 'client_secret_post';
-        const body = new URLSearchParams();
-        const headers: Record<string, string> = {};
         if (method === 'private_key_jwt') {
             if (!options.clientAssertion) {
                 throw new LumoAuthConfigError("tokenExchange() with 'private_key_jwt' needs clientAssertion.");
             }
-            body.set('client_id', this.clientId);
-            body.set('client_assertion_type', CLIENT_ASSERTION_TYPE);
-            body.set('client_assertion', options.clientAssertion);
-        } else if (method === 'client_secret_basic' || method === 'client_secret_post') {
+            return { method: 'private_key_jwt', clientAssertion: options.clientAssertion };
+        }
+        if (method === 'client_secret_basic' || method === 'client_secret_post') {
             const secret = options.clientSecret ?? this.defaultClientSecret;
             if (!secret) {
                 throw new LumoAuthConfigError(
                     "tokenExchange() needs the application's client secret: set clientSecret in the LumoAuthBackend configuration, or pass it.",
                 );
             }
-            if (method === 'client_secret_basic') {
-                headers.Authorization = basicAuthorization(this.clientId, secret);
-            } else {
-                body.set('client_id', this.clientId);
-                body.set('client_secret', secret);
-            }
-        } else {
-            throw new LumoAuthConfigError(`tokenExchange(): unknown clientAuthentication '${String(method)}'.`);
+            return { method, clientSecret: secret };
         }
-        body.set('grant_type', TOKEN_EXCHANGE_GRANT);
-        body.set('subject_token', options.subjectToken);
-        body.set('subject_token_type', options.subjectTokenType ?? TOKEN_TYPES.ACCESS_TOKEN);
-        if (options.actorToken) {
-            body.set('actor_token', options.actorToken);
-            body.set('actor_token_type', options.actorTokenType ?? TOKEN_TYPES.ACCESS_TOKEN);
-        }
-        const scope = Array.isArray(options.scope) ? options.scope.filter(Boolean).join(' ') : options.scope?.trim();
-        if (scope) body.set('scope', scope);
-        if (options.resource) body.set('resource', options.resource);
-        return this.postForm<TokenExchangeResponse>(this.routeUrl('oauth.token'), body, 'Token exchange', 'TOKEN_ERROR', headers);
+        throw new LumoAuthConfigError(`tokenExchange(): unknown clientAuthentication '${String(method)}'.`);
     }
 
     // ── Signed request objects (JAR, RFC 9101) ───────────────────────
@@ -470,7 +521,7 @@ export class BackendAuthModule extends AuthModule {
      * });
      * ```
      */
-    override async createRequestObject(params: Record<string, string | undefined>, options: RequestObjectOptions): Promise<string> {
+    override async createRequestObject(params: RequestObjectParameters, options: RequestObjectOptions): Promise<string> {
         if (!options?.key) {
             throw new LumoAuthConfigError("createRequestObject() needs the application's private key.");
         }

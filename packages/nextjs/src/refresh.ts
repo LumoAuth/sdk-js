@@ -37,6 +37,10 @@ export async function refreshServerSession(
             expiresAt: Date.now() + tokens.expires_in * 1000,
             sessionExpiresAt: session.sessionExpiresAt,
             tokenType: tokens.token_type ?? session.tokenType,
+            // RFC 9396 §7: a refresh answer without them keeps the granted ones.
+            ...((tokens.authorization_details ?? session.authorizationDetails)
+                ? { authorizationDetails: tokens.authorization_details ?? session.authorizationDetails }
+                : {}),
         };
     } catch {
         return null;

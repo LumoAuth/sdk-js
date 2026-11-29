@@ -64,6 +64,14 @@ test('a step-up for one sign-in: acrValues, maxAge and resource', async () => {
     assert.equal((await navigateWith(ctx, { maxAge: -1 })).searchParams.has('max_age'), false);
 });
 
+test('signInWithRedirect({ authorizationDetails }) sends RFC 9396 authorization_details as a JSON string', async () => {
+    const details = [{ type: 'payment_initiation', instructedAmount: { currency: 'EUR', amount: '42.00' }, 'x-extra': true }];
+    const ctx = renderContext();
+    const url = await navigateWith(ctx, { authorizationDetails: details });
+    assert.deepEqual(JSON.parse(url.searchParams.get('authorization_details')), details);
+    assert.equal((await navigateWith(ctx)).searchParams.has('authorization_details'), false, 'only for that sign-in');
+});
+
 test('signInWithRedirect() without options, or as a click handler, sends neither', async () => {
     for (const args of [[], [{}], [{ type: 'click', target: {} }]]) {
         const url = await navigateWith(renderContext(), ...args);

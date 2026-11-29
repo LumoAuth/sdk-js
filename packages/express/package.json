@@ -3,6 +3,11 @@
     "version": "1.7.0",
     "description": "Express middleware for LumoAuth — login, callback, and logout routes plus requireAuth().",
     "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/LumoAuth/sdk-js.git",
+        "directory": "packages/express"
+    },
     "author": "LumoAuth",
     "publishConfig": {
         "access": "public",

@@ -3,6 +3,11 @@
     "version": "1.7.0",
     "description": "Official LumoAuth browser SDK — OAuth 2.0 PKCE, permissions, Zanzibar (ReBAC), and ABAC for any JavaScript/TypeScript application.",
     "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/LumoAuth/sdk-js.git",
+        "directory": "packages/client"
+    },
     "author": "LumoAuth",
     "publishConfig": {
         "access": "public",

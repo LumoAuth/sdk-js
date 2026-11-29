@@ -14,6 +14,7 @@ import {
     PoppyModule,
     LumoAuthAddress,
     LumoAuthConfigError,
+    type DpopProofProvider,
 } from '@lumoauth/shared';
 import { createRequire } from 'node:module';
 import { assertServerOnly } from './guard';
@@ -82,6 +83,14 @@ export interface LumoAuthBackendConfig {
 
     /** Permission cache configuration; `false` disables caching. */
     cache?: boolean | PermissionsModuleOptions['cache'];
+
+    /**
+     * DPoP proof signer (RFC 9449) for the `auth` calls, for example
+     * `await WebCryptoDpopSigner.create(pem)`: the token-endpoint and PAR
+     * requests (code exchange, refresh, client credentials, token exchange,
+     * the polls) carry a new proof, and the tokens come back DPoP-bound.
+     */
+    dpop?: DpopProofProvider;
 }
 
 function envVar(name: string): string | undefined {
@@ -260,6 +269,7 @@ export class LumoAuthBackend {
             clientId: config.clientId ?? '',
             fetch: config.fetch,
             clientSecret: config.clientSecret,
+            dpop: config.dpop,
         };
         this.auth = new BackendAuthModule(authConfig);
     }

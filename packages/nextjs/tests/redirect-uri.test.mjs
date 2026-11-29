@@ -182,7 +182,7 @@ test('the callback exchanges the code with the same redirect_uri and returns to 
 
 test('logout sends the post-logout URL on the public origin', async () => {
     const { GET } = createRouteHandler();
-    const res = await GET(req('http://localhost:3000/api/auth/logout', PROXY_HEADERS), ctx('logout'));
+    const res = await GET(req('http://localhost:3000/api/auth/logout', { ...PROXY_HEADERS, 'sec-fetch-site': 'same-origin' }), ctx('logout'));
     const location = new URL(res.headers.get('location'));
     assert.equal(location.searchParams.get('post_logout_redirect_uri'), 'https://preview-123.example.net/');
 });

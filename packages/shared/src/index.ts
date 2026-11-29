@@ -114,6 +114,8 @@ export {
     type AuthorizationResponse,
     type ClientAttestationOptions,
     type RequestObjectSigningOptions,
+    type RequestObjectParameters,
+    type RefreshTokenOptions,
 } from './modules/auth';
 
 // ─── OAuth request building ───────────────────────────────────────────
@@ -298,6 +300,15 @@ export {
 } from './utils/dpop';
 // The DPoP proof signer on Web Crypto (also for edge runtimes).
 export { WebCryptoDpopSigner, type WebCryptoDpopSignerOptions } from './utils/dpop-signer';
+export { checkAuthorizationDetails, type AuthorizationDetail } from './utils/authorization-details';
+export {
+    signOutDecision,
+    signOutAllowedOrigins,
+    signOutConfirmationPage,
+    type SignOutDecision,
+    type SignOutRequest,
+    type SignOutConfirmationPage,
+} from './utils/sign-out';
 
 // ─── HTTP ─────────────────────────────────────────────────────────────
 // Exported so @lumoauth/client and @lumoauth/backend can construct the

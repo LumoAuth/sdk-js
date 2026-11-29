@@ -16,6 +16,8 @@
  * them. The cost is that seal/unseal are async.
  */
 
+import type { AuthorizationDetail } from '@lumoauth/shared';
+
 export const SESSION_COOKIE = 'lumo_session';
 export const PKCE_COOKIE = 'lumo_pkce';
 
@@ -40,6 +42,8 @@ export interface ServerSession {
     sessionExpiresAt?: number;
     /** `token_type` of the token endpoint: `DPoP` for a DPoP-bound token. Absent (Bearer) on older cookies. */
     tokenType?: string;
+    /** RFC 9396: the granted authorization details, when the sign-in asked for some. */
+    authorizationDetails?: AuthorizationDetail[];
 }
 
 /**

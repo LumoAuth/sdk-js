@@ -278,6 +278,8 @@ export function LumoAuthProvider({
             redirectUri: resolvedRedirectUri,
             scope,
             extraParams: redirectParams(options),
+            // Only a list counts: as a click handler, options is an event.
+            ...(Array.isArray(options?.authorizationDetails) ? { authorizationDetails: options.authorizationDetails } : {}),
         }).then(({ url, codeVerifier, state: stateParam }) => {
             savePkceParams(codeVerifier, stateParam);
             if (typeof window !== 'undefined') {

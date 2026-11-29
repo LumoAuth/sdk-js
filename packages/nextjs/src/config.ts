@@ -1,4 +1,4 @@
-import { LumoAuthAddress, normalizeCustomDomain, type ClientAuthentication, type DpopProofProvider, type JwsPrivateKey } from '@lumoauth/shared';
+import { LumoAuthAddress, checkAuthorizationDetails, normalizeCustomDomain, signOutAllowedOrigins, type AuthorizationDetail, type ClientAuthentication, type DpopProofProvider, type JwsPrivateKey } from '@lumoauth/shared';
 import { DEFAULT_DOMAIN } from './defaults';
 
 export interface LumoAuthNextConfig {
@@ -36,10 +36,38 @@ export interface LumoAuthNextConfig {
     redirectUri?: string;
     /** Where to send a signed-out user. @default '/' */
     afterSignOutUrl?: string;
+    /**
+     * Other origins whose pages may sign the person out with a POST to
+     * `{basePath}/logout`, for example `['https://portal.example.com']`.
+     * @default [] (none)
+     *
+     * The logout route is protected against other sites: a GET signs out at
+     * once only when the browser reports a same-origin request
+     * (`Sec-Fetch-Site: same-origin`) or an address typed in (`none`). Any
+     * other GET gets a small confirmation page whose button POSTs to the same
+     * address. A POST signs out only when its `Origin` is the app's own
+     * origin (or one listed here), or, without `Origin` (or with `Origin: null`), when
+     * `Sec-Fetch-Site` is `same-origin`; anything else gets 403. The
+     * provider's `signOut()` is a same-origin request, so it signs out at once.
+     */
+    signOutAllowedOrigins?: string[];
     /** Where to send a freshly signed-in user. @default '/' */
     afterSignInUrl?: string;
     /** OAuth scopes. @default 'openid profile email' */
     scope?: string;
+    /**
+     * RFC 9396 authorization details for each sign-in: what the person
+     * authorizes beyond the scope, for example `[{ type:
+     * 'payment_initiation', actions: ['initiate'], identifier: 'order-4711'
+     * }]`. A list, or a function of the login request (called on
+     * each `GET {basePath}/login`; `undefined` asks for none). Each object
+     * needs a `type` that the application may request; LumoAuth checks the
+     * rest. Sent as the `authorization_details` parameter, in the pushed
+     * request with `usePar`, or as an array claim of the request object. The
+     * granted details are sealed into the session: `auth().authorizationDetails`.
+     * They count toward the session cookie's size (about 4 KB with the tokens).
+     */
+    authorizationDetails?: AuthorizationDetail[] | ((request: Request) => AuthorizationDetail[] | undefined | Promise<AuthorizationDetail[] | undefined>);
     /** Session cookie lifetime in seconds. @default 30 days */
     sessionMaxAge?: number;
     /**
@@ -207,8 +235,14 @@ export function resolveConfig(overrides: Partial<LumoAuthNextConfig> = {}): Lumo
         secret: overrides.secret || env.LUMOAUTH_SECRET || '',
         redirectUri: overrides.redirectUri || env.NEXT_PUBLIC_REDIRECT_URI || undefined,
         afterSignOutUrl: overrides.afterSignOutUrl ?? '/',
+        signOutAllowedOrigins: signOutAllowedOrigins(overrides.signOutAllowedOrigins, '@lumoauth/nextjs: signOutAllowedOrigins'),
         afterSignInUrl: overrides.afterSignInUrl ?? '/',
         scope: overrides.scope ?? 'openid profile email',
+        // A list is checked here; a function's result on each sign-in.
+        authorizationDetails:
+            typeof overrides.authorizationDetails === 'function'
+                ? overrides.authorizationDetails
+                : checkAuthorizationDetails(overrides.authorizationDetails, '@lumoauth/nextjs: authorizationDetails'),
         sessionMaxAge: overrides.sessionMaxAge ?? 60 * 60 * 24 * 30,
         usePar: overrides.usePar === true,
         responseMode: overrides.responseMode ?? 'query',

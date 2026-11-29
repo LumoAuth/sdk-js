@@ -87,6 +87,12 @@ test('accepts application/at+jwt, an aud array, an ES256 key and an actor chain'
     assert.deepEqual(claims.act, act);
 });
 
+test("a user's token keeps its RFC 9396 authorization_details claim as the server wrote it", async () => {
+    const details = [{ type: 'payment_initiation', instructedAmount: { currency: 'EUR', amount: '12.00' }, 'x-extra': [1] }];
+    const claims = await verifyAccessToken(mint({ sub: 'user-uuid', is_agent: undefined, capabilities: undefined, authorization_details: details }), base);
+    assert.deepEqual(claims.authorization_details, details);
+});
+
 test('allows clock skew on exp and nbf', async () => {
     await verifyAccessToken(mint({ exp: now() - 30 }), base);
     await verifyAccessToken(mint({ nbf: now() + 30 }), base);

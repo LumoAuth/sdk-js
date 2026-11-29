@@ -30,7 +30,12 @@ import {
     LumoAuthConfigError,
     LumoAuthValidationError,
     authorizedFetch,
+    checkAuthorizationDetails,
     checkClientAuthentication,
+    signOutAllowedOrigins,
+    signOutConfirmationPage,
+    signOutDecision,
+    type AuthorizationDetail,
     type ClientAuthentication,
     type DpopProofProvider,
     type JwsAlgorithm,
@@ -61,6 +66,8 @@ export {
     // client authentication type of `clientAuth`.
     WebCryptoDpopSigner,
     type ClientAuthentication,
+    // RFC 9396: the type of `authorizationDetails`.
+    type AuthorizationDetail,
     // Personal Agent Protocol: the namespace behind `lumo.poppy`, for apps
     // that verify a request themselves.
     PoppyModule,
@@ -160,6 +167,12 @@ export interface LumoAuthRequestContext {
    * every request, retried once on `use_dpop_nonce`.
    */
   fetch(input: string | URL, init?: RequestInit): Promise<Response>;
+  /**
+   * RFC 9396: the authorization details that LumoAuth granted with the
+   * session's tokens (see the `authorizationDetails` option), as it sent
+   * them. `undefined` when the sign-in asked for none.
+   */
+  authorizationDetails?: AuthorizationDetail[];
 }
 
 /** The request-object signing of `requestObject`. */
@@ -264,6 +277,21 @@ export interface LumoAuthMiddlewareOptions {
    */
   endSessionOnLogout?: boolean;
   /**
+   * Other origins whose pages may sign the person out with a POST to
+   * `/auth/logout`, for example `['https://portal.example.com']`. Default:
+   * none.
+   *
+   * Sign-out is protected against other sites: a GET signs out at once only
+   * when the browser reports a same-origin request (`Sec-Fetch-Site:
+   * same-origin`) or an address typed in (`none`). Any other GET gets a
+   * small confirmation page whose button POSTs to the same route. A POST
+   * signs out only when its `Origin` is the app's own origin (or one listed
+   * here), or, without `Origin` (or with `Origin: null`), when `Sec-Fetch-Site` is `same-origin`;
+   * anything else gets 403. A link from a listed origin still shows the
+   * page, because a browser sends no `Origin` with a link.
+   */
+  logoutAllowedOrigins?: string[];
+  /**
    * OAuth scopes to request. Default: `'openid profile email'`.
    */
   scope?: string;
@@ -282,6 +310,20 @@ export interface LumoAuthMiddlewareOptions {
    * error handler.
    */
   authorizationParams?: AuthorizationParams | ((req: any) => AuthorizationParams); // eslint-disable-line @typescript-eslint/no-explicit-any
+  /**
+   * RFC 9396 authorization details for each sign-in: what the person
+   * authorizes beyond the scope, for example `[{ type: 'payment_initiation',
+   * actions: ['initiate'], identifier: 'order-4711' }]`. A list, or a
+   * function of the request (called on each `/auth/login`; `undefined` asks
+   * for none). Each object needs a `type` that the application may request;
+   * LumoAuth checks the rest. Sent as the `authorization_details` parameter,
+   * in the pushed request with `usePar`, or as an array claim of the request
+   * object. The granted details are kept with the session's tokens:
+   * `req.lumoAuth.authorizationDetails`. A list is checked when the
+   * middleware is created; the result of a function on each sign-in, where
+   * the error goes to the app's error handler.
+   */
+  authorizationDetails?: AuthorizationDetail[] | ((req: any) => AuthorizationDetail[] | undefined); // eslint-disable-line @typescript-eslint/no-explicit-any
   /**
    * Push the authorization request to LumoAuth first (RFC 9126 pushed
    * authorization requests). `/auth/login` then sends the parameters to
@@ -375,6 +417,8 @@ interface LumoAuthSessionState {
     token_type: string;
     expires_at: number; // epoch seconds
     scope?: string;
+    /** RFC 9396: the granted authorization details, when the sign-in asked for some. */
+    authorization_details?: AuthorizationDetail[];
   };
   user?: SessionUser;
 }
@@ -408,6 +452,12 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
   const scope = opts.scope ?? 'openid profile email';
   const autoRefresh = opts.autoRefresh ?? true;
   const endSessionOnLogout = opts.endSessionOnLogout ?? true;
+  const logoutAllowedOrigins = signOutAllowedOrigins(opts.logoutAllowedOrigins, 'logoutAllowedOrigins');
+  // A list is checked now; a function's result on each sign-in.
+  const authorizationDetails: (req: Req) => AuthorizationDetail[] | undefined =
+    typeof opts.authorizationDetails === 'function'
+      ? (req) => checkAuthorizationDetails((opts.authorizationDetails as (r: Req) => unknown)(req), 'authorizationDetails')
+      : ((fixed) => () => fixed)(checkAuthorizationDetails(opts.authorizationDetails, 'lumoAuthMiddleware: authorizationDetails'));
   // An object is checked now, so a wrong option fails at start-up.
   const authorizationParams: (req: Req) => Record<string, string> =
     typeof opts.authorizationParams === 'function'
@@ -489,19 +539,22 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
         tokenType: tokens.token_type ?? 'Bearer',
         fetch: (input, init) =>
           authorizedFetch({ accessToken: tokens.access_token, tokenType: tokens.token_type, dpop: opts.dpop, fetch: opts.fetch })(input, init),
+        ...(tokens.authorization_details ? { authorizationDetails: tokens.authorization_details } : {}),
       };
     }
 
     if (req.method === 'GET' && path === `${prefix}/login`) {
       let extraParams: Record<string, string>;
+      let details: AuthorizationDetail[] | undefined;
       try {
         extraParams = authorizationParams(req);
+        details = authorizationDetails(req);
       } catch (err) {
         next(err);
         return;
       }
       try {
-        await handleLogin(req, res, auth, prefix, scope, sessionState, postLoginRedirect, extraParams, usePar, responseMode, clientAuth, requestObjectSigning);
+        await handleLogin(req, res, auth, prefix, scope, sessionState, postLoginRedirect, extraParams, usePar, responseMode, clientAuth, requestObjectSigning, details);
       } catch (err) {
         // A refused pushed request (or LumoAuth out of reach): no flow is
         // stored, and the app's error handler answers.
@@ -517,6 +570,25 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
       (req.method === 'GET' || req.method === 'POST') &&
       path === `${prefix}/logout`
     ) {
+      // Another site must not sign the person out (see logoutAllowedOrigins).
+      const decision = signOutDecision({
+        method: req.method,
+        fetchSite: requestHeader(req, 'sec-fetch-site'),
+        origin: requestHeader(req, 'origin'),
+        appOrigin: requestOrigin(req),
+        allowedOrigins: logoutAllowedOrigins,
+      });
+      if (decision === 'confirm') {
+        const page = signOutConfirmationPage();
+        for (const [name, value] of Object.entries(page.headers)) res.setHeader(name, value);
+        res.status(page.status).send(page.body);
+        return;
+      }
+      if (decision === 'refuse') {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(403).json({ error: 'forbidden', error_description: 'Sign-out must come from a page of this app.' });
+        return;
+      }
       await handleLogout(req, res, auth, sessionState, postLogoutRedirect, {
         endSession: endSessionOnLogout,
         credential,
@@ -541,6 +613,7 @@ async function handleLogin(
   responseMode: string,
   clientAuth: ClientAuthentication | undefined,
   requestObjectSigning: RequestObjectSigning | undefined,
+  authorizationDetails: AuthorizationDetail[] | undefined,
 ): Promise<void> {
   const redirectUri = absoluteUrl(req, `${prefix}/callback`);
   const returnTo = sanitizeReturnTo(req.query.return_to, defaultReturnTo);
@@ -554,6 +627,7 @@ async function handleLogin(
     extraParams: signedResponse ? { ...extraParams, response_mode: responseMode } : extraParams,
     usePar,
     clientAuth,
+    authorizationDetails,
     requestObject: requestObjectSigning ? (params) => auth.createRequestObject(params, requestObjectSigning) : undefined,
   });
 
@@ -653,6 +727,7 @@ async function handleCallback(
         token_type: tokens.token_type ?? 'Bearer',
         expires_at: nowSeconds() + (tokens.expires_in ?? 3600),
         scope: tokens.scope,
+        ...(tokens.authorization_details ? { authorization_details: tokens.authorization_details } : {}),
       },
       user,
     };
@@ -761,6 +836,10 @@ async function refreshIfNeeded(
       token_type: fresh.token_type ?? tokens.token_type ?? 'Bearer',
       expires_at: nowSeconds() + (fresh.expires_in ?? 3600),
       scope: fresh.scope ?? tokens.scope,
+      // RFC 9396 §7: a refresh answer without them keeps the granted ones.
+      ...(fresh.authorization_details ?? tokens.authorization_details
+        ? { authorization_details: fresh.authorization_details ?? tokens.authorization_details }
+        : {}),
     };
   } catch {
     // The refresh token is no longer good: treat the request as signed out.
@@ -878,6 +957,14 @@ type ExpressLikeRequest = Req & {
   socket?: { remoteAddress?: string };
   connection?: { remoteAddress?: string };
 };
+
+/** A request header: Express's `req.get()`, else the raw `req.headers`. */
+function requestHeader(req: Req, name: string): string | undefined {
+  const r = req as ExpressLikeRequest;
+  if (typeof r.get === 'function') return r.get(name);
+  const value = (req.headers as Record<string, string | string[] | undefined> | undefined)?.[name];
+  return Array.isArray(value) ? value[0] : value;
+}
 
 function requestProtocol(req: Req): string {
   // Express's `req.protocol` already honours `X-Forwarded-Proto` when

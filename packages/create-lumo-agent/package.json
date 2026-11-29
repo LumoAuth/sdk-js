@@ -4,6 +4,11 @@
   "description": "Scaffold a working LumoAuth agent app in 60 seconds.",
   "type": "module",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LumoAuth/sdk-js.git",
+    "directory": "packages/create-lumo-agent"
+  },
   "publishConfig": {
     "access": "public",
     "provenance": true

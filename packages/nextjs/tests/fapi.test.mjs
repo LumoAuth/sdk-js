@@ -128,7 +128,7 @@ test('the whole FAPI 2 sign-in, a refresh, a resource call and sign-out', async 
     assert.equal(fresh.idToken, 'idt-1', 'the ID token stays for the sign-out');
 
     // Sign-out: the refresh token is revoked with an assertion; id_token_hint is sent.
-    const out = await handler.GET(new Request('https://app.example.com/api/auth/logout', { headers: { cookie: `${SESSION_COOKIE}=${cookieValue(cb, SESSION_COOKIE)}` } }), ctx('logout'));
+    const out = await handler.GET(new Request('https://app.example.com/api/auth/logout', { headers: { cookie: `${SESSION_COOKIE}=${cookieValue(cb, SESSION_COOKIE)}`, 'sec-fetch-site': 'same-origin' } }), ctx('logout'));
     const revoke = of('/oauth/revoke')[0];
     assert.equal(revoke.body.get('token'), 'rt-1');
     assert.equal(revoke.body.get('token_type_hint'), 'refresh_token');

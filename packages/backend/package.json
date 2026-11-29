@@ -3,6 +3,11 @@
     "version": "1.7.0",
     "description": "Official LumoAuth server SDK — token verification and server-side auth. Never import this from browser code.",
     "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/LumoAuth/sdk-js.git",
+        "directory": "packages/backend"
+    },
     "author": "LumoAuth",
     "publishConfig": {
         "access": "public",

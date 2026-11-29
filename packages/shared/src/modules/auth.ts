@@ -3,6 +3,12 @@ import { LumoAuthApiError, LumoAuthConfigError, LumoAuthError, LumoAuthNetworkEr
 import { LumoAuthAddress, type RouteName } from '../routes';
 import { authorizedFetch, fetchWithDpop, type DpopProofProvider } from '../utils/dpop';
 import {
+    authorizationDetailsClaim,
+    authorizationDetailsParameter,
+    authorizationDetailsTokenParameter,
+    type AuthorizationDetail,
+} from '../utils/authorization-details';
+import {
     applyClientAuthentication,
     checkClientAuthentication,
     oauthErrorFromResponse,
@@ -70,6 +76,12 @@ export interface AuthModuleConfig {
     dpop?: DpopProofProvider;
 }
 
+/**
+ * The parameters of a request object: strings, and `authorization_details`
+ * as a list (or its JSON string). `undefined` values are left out.
+ */
+export type RequestObjectParameters = Record<string, string | AuthorizationDetail[] | undefined>;
+
 /** Options of {@link AuthModule.createRequestObject}. */
 export interface RequestObjectSigningOptions {
     /** The application's private key: PKCS#8 PEM, a private JWK or a Web Crypto key. Its public key is registered on the application. */
@@ -93,6 +105,16 @@ export interface AuthorizationUrlOptions {
     scope?: string;
     /** Additional query parameters */
     extraParams?: Record<string, string>;
+    /**
+     * RFC 9396 authorization details: what the person authorizes beyond the
+     * scope, for example `[{ type: 'payment_initiation', actions: ['initiate'], identifier: 'order-4711' }]`.
+     * Each object needs a `type` that the application may request; LumoAuth
+     * checks the rest. Sent as a JSON string (in the URL, or in the pushed
+     * request with `usePar`); inside a request object it is a JSON array
+     * claim. The granted details come back in the token response
+     * (`authorization_details`). An empty list is left out.
+     */
+    authorizationDetails?: AuthorizationDetail[];
     /**
      * Push the request first (RFC 9126, `pushAuthorizationRequest()`): the
      * parameters go to LumoAuth directly, and the URL carries only
@@ -141,6 +163,12 @@ export interface PushAuthorizationRequestOptions {
     clientAuth?: ClientAuthentication;
     /** Another client ID than the module's. */
     clientId?: string;
+    /**
+     * RFC 9396 authorization details for the request, sent as the JSON
+     * string `authorization_details`. Not with a request object (`request`
+     * among the parameters): put them inside it.
+     */
+    authorizationDetails?: AuthorizationDetail[];
 }
 
 /** The pushed authorization request answer (RFC 9126 §2.2). */
@@ -187,6 +215,8 @@ export interface TokenResponse {
     refresh_token?: string;
     id_token?: string;
     scope?: string;
+    /** RFC 9396: the authorization details that were granted, when the request asked for some. */
+    authorization_details?: AuthorizationDetail[];
 }
 
 export interface TokenExchangeOptions {
@@ -209,6 +239,26 @@ export interface TokenExchangeOptions {
      * Pass one of the two, not both.
      */
     clientAuth?: ClientAuthentication;
+    /**
+     * RFC 9396: ask for a subset of the authorization details that the person
+     * granted. Left out, the tokens carry the whole grant; an empty list asks
+     * for none. A wider list is refused (`invalid_authorization_details`).
+     */
+    authorizationDetails?: AuthorizationDetail[];
+}
+
+/** Options of {@link AuthModule.refreshToken}. */
+export interface RefreshTokenOptions {
+    /** The client secret of a confidential client. */
+    clientSecret?: string;
+    /** Another client authentication than `clientSecret`. Pass one of the two, not both. */
+    clientAuth?: ClientAuthentication;
+    /**
+     * RFC 9396: ask for a subset of the granted authorization details for the
+     * new access token. Left out, it carries the whole grant; an empty list
+     * asks for none. A wider list is refused (`invalid_authorization_details`).
+     */
+    authorizationDetails?: AuthorizationDetail[];
 }
 
 /** Options of {@link AuthModule.clientAttestationHeaders}. */
@@ -353,6 +403,8 @@ export interface DeviceAuthorizationOptions {
     scope?: string | string[];
     /** RFC 8707 `resource`: the API that the tokens are for. One value. */
     resource?: string;
+    /** RFC 9396 authorization details for the person to approve, sent as the JSON string `authorization_details`. */
+    authorizationDetails?: AuthorizationDetail[];
     /**
      * How the client authenticates. A public client sends `client_id` only
      * (the default of `@lumoauth/client`); a confidential client
@@ -486,6 +538,14 @@ export class AuthModule {
             state,
             ...(opts.extraParams ?? {}),
         });
+        const details = authorizationDetailsParameter(opts.authorizationDetails, 'buildAuthorizationUrl()');
+        if (details) {
+            if (opts.extraParams && 'authorization_details' in opts.extraParams) {
+                throw new LumoAuthConfigError('buildAuthorizationUrl(): pass authorizationDetails, or authorization_details in extraParams, not both.');
+            }
+            // A request object turns it back into an array claim (createRequestObject()).
+            params.set('authorization_details', details);
+        }
 
         if (opts.requestObject) {
             // RFC 9101 §5 / RFC 9126 §3: the signed object carries every
@@ -556,6 +616,16 @@ export class AuthModule {
                 throw new LumoAuthConfigError(`pushAuthorizationRequest(): client_id ${value} is not the client of the request (${clientId}).`);
             }
             form.set(name, String(value));
+        }
+        const details = authorizationDetailsParameter(options.authorizationDetails, 'pushAuthorizationRequest()');
+        if (details) {
+            if (form.has('request')) {
+                throw new LumoAuthConfigError('pushAuthorizationRequest(): with a request object, put authorization_details inside it (createRequestObject()).');
+            }
+            if (form.has('authorization_details')) {
+                throw new LumoAuthConfigError('pushAuthorizationRequest(): pass authorizationDetails, or the parameter authorization_details, not both.');
+            }
+            form.set('authorization_details', details);
         }
         const clientAuth = options.clientAuth ?? this.defaultClientAuthentication();
         checkClientAuthentication(clientAuth, clientId, 'pushAuthorizationRequest');
@@ -699,6 +769,8 @@ export class AuthModule {
             client_id: this.clientId,
             code_verifier: options.codeVerifier,
         });
+        const details = authorizationDetailsTokenParameter(options.authorizationDetails, 'exchangeCodeForTokens()');
+        if (details !== undefined) body.set('authorization_details', details);
         return this.authenticatedTokenRequest(body, 'exchangeCodeForTokens', options.clientSecret, options.clientAuth);
     }
 
@@ -735,17 +807,17 @@ export class AuthModule {
     /**
      * Refresh an access token using a refresh token
      * (`grant_type=refresh_token`). A confidential client passes its
-     * `clientSecret`.
+     * `clientSecret` or `clientAuth`. `authorizationDetails` asks for a
+     * subset of the granted RFC 9396 details.
      */
-    async refreshToken(
-        refreshToken: string,
-        options: { clientSecret?: string; clientAuth?: ClientAuthentication } = {},
-    ): Promise<TokenResponse> {
+    async refreshToken(refreshToken: string, options: RefreshTokenOptions = {}): Promise<TokenResponse> {
         const body = new URLSearchParams({
             grant_type: 'refresh_token',
             refresh_token: refreshToken,
             client_id: this.clientId,
         });
+        const details = authorizationDetailsTokenParameter(options.authorizationDetails, 'refreshToken()');
+        if (details !== undefined) body.set('authorization_details', details);
         return this.authenticatedTokenRequest(body, 'refreshToken', options.clientSecret, options.clientAuth);
     }
 
@@ -791,8 +863,10 @@ export class AuthModule {
      * parameters plus `iss` and `client_id` = the client ID, `aud` = the
      * organization's issuer identifier, `iat`, `nbf` (now), `exp` (default 5
      * minutes, at most 10) and a random `jti`. Parameters with the value
-     * `undefined` are left out. Send it by PAR or as the `request` parameter;
-     * `buildAuthorizationUrl({ requestObject })` does either.
+     * `undefined` are left out. `authorization_details` (RFC 9396) is a list
+     * of objects, or its JSON string, and becomes a JSON array claim. Send it
+     * by PAR or as the `request` parameter; `buildAuthorizationUrl({
+     * requestObject })` does either.
      *
      * Server code: the key is the application's private key (Web Crypto, so
      * it also runs in edge runtimes). `@lumoauth/backend` also takes PEM of
@@ -804,7 +878,7 @@ export class AuthModule {
      *   may not carry (`request`, `request_uri`), or a `client_id` of another
      *   client; for a public key or one that does not fit `alg`.
      */
-    async createRequestObject(params: Record<string, string | undefined>, options: RequestObjectSigningOptions): Promise<string> {
+    async createRequestObject(params: RequestObjectParameters, options: RequestObjectSigningOptions): Promise<string> {
         const clientId = options?.clientId ?? this.clientId;
         if (!clientId) {
             throw new LumoAuthConfigError("createRequestObject() needs the application's clientId.");
@@ -824,6 +898,11 @@ export class AuthModule {
             }
             if (name === 'client_id' && value !== clientId) {
                 throw new LumoAuthConfigError(`createRequestObject(): client_id ${value} is not the client of the request (${clientId}).`);
+            }
+            if (name === 'authorization_details') {
+                const details = authorizationDetailsClaim(value, 'createRequestObject()');
+                if (details) claims[name] = details;
+                continue;
             }
             claims[name] = value;
         }
@@ -957,6 +1036,8 @@ export class AuthModule {
         const scope = scopeParameter(options.scope);
         if (scope) body.set('scope', scope);
         if (options.resource) body.set('resource', options.resource);
+        const details = authorizationDetailsParameter(options.authorizationDetails, 'deviceAuthorization()');
+        if (details) body.set('authorization_details', details);
 
         const data = await this.postForm<Record<string, unknown>>(
             this.routeUrl('oauth.deviceAuthorization'),
@@ -1318,13 +1399,14 @@ export class AuthModule {
      * POST a form to an OAuth endpoint and return the answer. `build` makes
      * the body (and headers) for every attempt, so that a retry after a DPoP
      * `use_dpop_nonce` answer carries a new client assertion. With `dpop`
-     * and a configured signer, each attempt carries a new proof.
+     * (`true` for the configured signer, or a signer for this call), each
+     * attempt carries a new proof.
      */
     protected async sendForm(
         url: string,
         build: () => Promise<{ body: URLSearchParams; headers: Record<string, string> }>,
         what: string,
-        options: { dpop?: boolean; signal?: AbortSignal },
+        options: { dpop?: boolean | DpopProofProvider; signal?: AbortSignal },
     ): Promise<Response> {
         const init = async (): Promise<RequestInit> => {
             const { body, headers } = await build();
@@ -1335,8 +1417,9 @@ export class AuthModule {
                 ...(options.signal ? { signal: options.signal } : {}),
             };
         };
+        const signer = typeof options.dpop === 'object' ? options.dpop : options.dpop ? this.dpop : undefined;
         try {
-            return options.dpop && this.dpop ? await fetchWithDpop(this.fetchFn, url, init, this.dpop) : await this.fetchFn(url, await init());
+            return signer ? await fetchWithDpop(this.fetchFn, url, init, signer) : await this.fetchFn(url, await init());
         } catch (error) {
             if (options.signal?.aborted) throw options.signal.reason;
             if (error instanceof LumoAuthError) throw error;
@@ -1358,7 +1441,7 @@ export class AuthModule {
         what: string,
         defaultCode: string,
         headers: Record<string, string> = {},
-        options: { dpop?: boolean } = {},
+        options: { dpop?: boolean | DpopProofProvider } = {},
     ): Promise<T> {
         const build = typeof body === 'function' ? body : async () => ({ body, headers });
         const res = await this.sendForm(url, build, what, options);

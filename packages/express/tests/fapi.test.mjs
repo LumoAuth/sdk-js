@@ -133,7 +133,7 @@ test('the whole FAPI 2 sign-in, a refresh, a resource call and sign-out', async 
         assert.equal(decodeJws(resource.headers.DPoP).payload.htu, 'https://api.example.com/reports');
 
         // Sign-out: revocation with an assertion, end session with the first ID token.
-        const out = await fetch(`${app.origin}/auth/logout`, { redirect: 'manual', headers: { cookie } });
+        const out = await fetch(`${app.origin}/auth/logout`, { redirect: 'manual', headers: { cookie, 'sec-fetch-site': 'same-origin' } });
         const revoke = of(app.calls, '/oauth/revoke')[0];
         assert.equal(revoke.body.get('token'), 'rt-2');
         assert.ok(revoke.body.get('client_assertion'));

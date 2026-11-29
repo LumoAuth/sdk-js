@@ -363,11 +363,28 @@ await client.auth.revokeToken(fresh.refresh_token ?? tokens.refresh_token!);
 ```
 
 `TokenResponse` has `access_token`, `token_type`, `expires_in`, and, when they are issued,
-`refresh_token`, `id_token` and `scope`. LumoAuth rotates refresh tokens. Each refresh returns a
+`refresh_token`, `id_token`, `scope` and `authorization_details`. LumoAuth rotates refresh tokens. Each refresh returns a
 new refresh token, and the old one stops working, so always save the new one.
 
 `buildAuthorizationUrl` also takes `extraParams`. For example, `{ provider: 'google' }` sends the
 user straight to that social provider.
+
+`authorizationDetails` asks the person to approve one action exactly (RFC 9396), for example the
+payment of one order, beyond what a scope says. It is a list of objects, each with a `type` that
+the application may request:
+
+```ts
+const { url, codeVerifier, state } = await client.auth.buildAuthorizationUrl({
+  redirectUri: `${window.location.origin}/callback`,
+  authorizationDetails: [{ type: 'payment_initiation', actions: ['initiate'], identifier: 'order-4711' }],
+});
+```
+
+The SDK sends the list as the JSON string `authorization_details` (in the URL, or in the pushed
+request with `usePar`). It checks only that each object has a non-empty `type`. LumoAuth checks
+the rest: it reads the common members of RFC 9396 (`actions`, `locations`, `datatypes`,
+`identifier`, `privileges`). The granted details come back as `authorization_details` in the token response.
+`pushAuthorizationRequest()` and `deviceAuthorization()` take the same option.
 
 With `usePar: true`, `buildAuthorizationUrl()` first pushes the parameters to LumoAuth (RFC 9126
 pushed authorization requests). The URL then carries only `client_id` and the `request_uri` of
@@ -453,6 +470,7 @@ earlier: the promise then rejects with the signal's reason.
 |---|---|---|
 | `scope` | `deviceAuthorization` | A space-separated string or a list. Without it the person grants `openid profile email`, as far as the application may have them |
 | `resource` | `deviceAuthorization` | The address of the API that the tokens are for (RFC 8707). One value |
+| `authorizationDetails` | `deviceAuthorization` | RFC 9396 authorization details for the person to approve: a list of objects with a `type` |
 | `clientId` | both | Another client ID than the client's |
 | `clientAuth` | both | How a confidential application authenticates. In a browser leave it out: a public client sends only `client_id`. On a server use `@lumoauth/backend`, which sends its client secret |
 | `interval`, `expiresIn` | `pollDeviceToken` | The timings of the start answer. Pass the whole answer, as above |
@@ -869,15 +887,15 @@ Every request and response also has a Zod schema, exported with its type, such a
 | | `getAttributeDefinitions(kind?)` | definitions | `orgId`, `abac:read` |
 | | `setUserAttribute(userId, slug, value)` | `void` | `orgId`, `abac:write`, `abac.manage` |
 | | `setResourceAttribute(type, id, slug, value)` | `void` | `orgId`, `abac:write`, `abac.manage` |
-| `auth` | `buildAuthorizationUrl({ redirectUri, scope?, extraParams?, usePar?, clientAuth? })` | `{ url, codeVerifier, state, requestUri?, expiresIn? }` | `orgId`, `clientId`; `usePar` pushes the request first |
-| | `exchangeCodeForTokens({ code, codeVerifier, redirectUri, clientSecret?, clientAuth? })` | `TokenResponse` | `orgId`, `clientId` |
-| | `refreshToken(refreshToken)` | `TokenResponse` | `orgId`, `clientId` |
+| `auth` | `buildAuthorizationUrl({ redirectUri, scope?, extraParams?, authorizationDetails?, usePar?, clientAuth? })` | `{ url, codeVerifier, state, requestUri?, expiresIn? }` | `orgId`, `clientId`; `usePar` pushes the request first |
+| | `exchangeCodeForTokens({ code, codeVerifier, redirectUri, clientSecret?, clientAuth?, authorizationDetails? })` | `TokenResponse` | `orgId`, `clientId` |
+| | `refreshToken(refreshToken, { clientSecret?, clientAuth?, authorizationDetails? })` | `TokenResponse` | `orgId`, `clientId`; `authorizationDetails` asks for a subset of the granted details (`[]`: none) |
 | | `buildAuthorizationUrl({ requestUri })` | `{ url }`: only `client_id` and `request_uri` | `orgId`, `clientId` |
-| | `pushAuthorizationRequest(params, { clientAuth? })` | `{ requestUri, expiresIn }` | `orgId`, `clientId` |
+| | `pushAuthorizationRequest(params, { clientAuth?, authorizationDetails? })` | `{ requestUri, expiresIn }` | `orgId`, `clientId` |
 | | `verifyAuthorizationResponse(response, { expectedState?, clientId?, issuer?, clockSkew? })` | `{ iss, code?, state?, error?, error_description? }` | `orgId` (the issuer's keys from discovery) |
 | | `clientAttestationHeaders({ attestation, instanceKey, alg?, challenge?, lifetime? })` | `{ 'OAuth-Client-Attestation', 'OAuth-Client-Attestation-PoP' }` | `orgId`, `clientId` |
 | | `clientAttestationAuth({ attestation, instanceKey, … })` | a `clientAuth` value: a new proof per request | as above |
-| | `deviceAuthorization({ scope?, resource?, clientId?, clientAuth? })` | `{ deviceCode, userCode, verificationUri, verificationUriComplete?, expiresIn, interval, raw }` | `orgId`, `clientId`, the device code grant |
+| | `deviceAuthorization({ scope?, resource?, authorizationDetails?, clientId?, clientAuth? })` | `{ deviceCode, userCode, verificationUri, verificationUriComplete?, expiresIn, interval, raw }` | `orgId`, `clientId`, the device code grant |
 | | `pollDeviceToken(deviceCode, { interval?, expiresIn?, signal?, clientAuth? })` | `TokenResponse` | as above |
 | | `revokeToken(token, accessToken?, { clientSecret?, clientAuth?, tokenTypeHint? })` | `void` | `orgId`, `clientId` |
 | | `getUserInfo(accessToken, { tokenType? })` | `UserInfo` | `orgId`; `tokenType: 'DPoP'` sends a proof (needs `dpop` in the configuration) |

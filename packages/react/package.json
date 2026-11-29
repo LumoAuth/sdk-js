@@ -41,6 +41,11 @@
     ],
     "author": "LumoAuth",
     "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/LumoAuth/sdk-js.git",
+        "directory": "packages/react"
+    },
     "publishConfig": {
         "access": "public",
         "provenance": true

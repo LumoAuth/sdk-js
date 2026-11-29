@@ -536,7 +536,9 @@ then `https://auth.acme.com`, and the discovery document is
 
 The result is the typed claims: `sub` (`agent_agt_…` or a user id),
 `scope` (`accessTokenScopes(claims)` splits it), `is_agent`,
-`capabilities`, `act` (the actor chain) and `cnf`. A failed check throws
+`capabilities`, `act` (the actor chain), `cnf`, and `authorization_details`
+when the person approved RFC 9396 authorization details at sign-in (a list
+of objects with a `type`, as LumoAuth wrote them). A failed check throws
 `AccessTokenError` with `statusCode` 401 and `code` `invalid_token`,
 `invalid_dpop_proof` or `jwks_fetch_failed`. Answer a failure with
 `WWW-Authenticate: DPoP error="<code>"` (or `Bearer …`).
