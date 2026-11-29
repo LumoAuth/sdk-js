@@ -1,6 +1,6 @@
 {
     "name": "@lumoauth/agent",
-    "version": "1.7.0",
+    "version": "1.8.1",
     "description": "LumoAuth AAuth client — agent identity, HTTP message signing (RFC 9421), and agent-to-agent delegation. Node 18+ only.",
     "license": "MIT",
     "repository": {
@@ -42,7 +42,7 @@
         "ai-agent"
     ],
     "dependencies": {
-        "@lumoauth/shared": "^1.7.0"
+        "@lumoauth/shared": "^1.8.1"
     },
     "devDependencies": {
         "@types/node": "^20.19.43",

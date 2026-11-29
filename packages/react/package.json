@@ -1,6 +1,6 @@
 {
     "name": "@lumoauth/react",
-    "version": "1.7.0",
+    "version": "1.8.1",
     "description": "Official LumoAuth React SDK — Drop-in authentication components and hooks for React & Next.js applications.",
     "main": "dist/index.js",
     "module": "dist/index.mjs",
@@ -51,7 +51,7 @@
         "provenance": true
     },
     "dependencies": {
-        "@lumoauth/client": "^1.7.0",
+        "@lumoauth/client": "^1.8.1",
         "zod": "^4.6.7"
     },
     "devDependencies": {
