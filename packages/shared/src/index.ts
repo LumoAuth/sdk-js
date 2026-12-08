@@ -116,6 +116,11 @@ export {
     type RequestObjectSigningOptions,
     type RequestObjectParameters,
     type RefreshTokenOptions,
+    // Workload Authorization Grant (draft-carleton-workload-authz-grant-02).
+    WORKLOAD_GRANT,
+    type WorkloadGrant,
+    type RequestWorkloadGrantOptions,
+    type RedeemWorkloadGrantOptions,
 } from './modules/auth';
 
 // ─── OAuth request building ───────────────────────────────────────────

@@ -2,17 +2,24 @@ import {
     HttpClient,
     AgentsModule,
     ApprovalsModule,
+    AuthModule,
     DelegationModule,
     JitModule,
     McpModule,
     LumoAuthApiError,
     LumoAuthConfigError,
     LumoAuthNetworkError,
+    LumoAuthValidationError,
     LumoAuthAddress,
+    DPOP_SCHEME,
     errorFromBodyCode,
     retryAfterSeconds,
     fetchWithDpop,
     type DpopProofProvider,
+    type RedeemWorkloadGrantOptions,
+    type RequestWorkloadGrantOptions,
+    type TokenResponse,
+    type WorkloadGrant,
     type DelegationApplication,
     type AgentAskResult,
     type AgentCallOptions,
@@ -167,6 +174,8 @@ export class LumoAgent {
     private refreshPromise: Promise<string> | null = null;
     /** The token vault, on the agent's own token. */
     private readonly vault: TokenVault;
+    /** The token endpoint calls of a Workload Authorization Grant. It holds no credential. */
+    private readonly grants: AuthModule;
 
     constructor(options: LumoAgentOptions = {}) {
         // Checks the custom domain now. A custom domain wins over the base URL.
@@ -221,6 +230,13 @@ export class LumoAgent {
 
         this.agents = new AgentsModule(http, this.orgId);
         this.vault = new TokenVault(http);
+        this.grants = new AuthModule({
+            baseUrl: this.baseUrl,
+            customDomain,
+            orgId: this.orgId,
+            clientId: this.clientId,
+            fetch: options.fetch,
+        });
         this.jit = new JitModule(http, this.orgId);
         this.approvals = new ApprovalsModule(http, this.orgId);
         this.mcp = new McpModule({
@@ -471,6 +487,88 @@ export class LumoAgent {
     async getConnectionToken(connectionId: string, options: ConnectionTokenOptions = {}): Promise<ConnectionToken> {
         this.requireOrgId();
         return this.vault.getConnectionToken(connectionId, options);
+    }
+
+    // ── Workload Authorization Grant ──────────────────────────────────
+
+    /**
+     * Ask LumoAuth for a grant that names this agent at another
+     * authorization server (Workload Authorization Grant). The organization
+     * lists that server in the portal under Agents › Agent platforms, with
+     * the agents that get a grant for it. Present the grant at the server's
+     * token endpoint to get an access token there:
+     *
+     * ```ts
+     * const grant = await agent.requestWorkloadGrant('https://auth.tickets.example');
+     * const token = await agent.redeemWorkloadGrant(grant, 'https://tickets.example/mcp', {
+     *   tokenEndpoint: 'https://auth.tickets.example/oauth/token',
+     * });
+     * ```
+     *
+     * The agent signs in first when it holds no token, and the request
+     * carries a DPoP proof when the agent's token is DPoP-bound. Use the
+     * agent's normal token: LumoAuth refuses a scope-narrowed agent token
+     * here (`authenticate(scopes)`, or `scopes` in the options of the
+     * constructor). A grant is valid for a few minutes and works once, so request one each
+     * time a token is needed. The agent does not keep it.
+     *
+     * @param audience The issuer identifier of the other authorization
+     *   server, exactly as it is listed (a trailing slash counts).
+     * @param options `scopes`: some of the scopes listed for that server.
+     *   Without it the grant carries all of them.
+     * @throws {LumoAuthValidationError} for an empty `audience` (before any request).
+     * @throws {LumoAuthApiError} when LumoAuth refuses (`invalid_target`,
+     *   `invalid_scope`, `invalid_grant`), or when the agent cannot sign in.
+     */
+    async requestWorkloadGrant(
+        audience: string,
+        options: Pick<RequestWorkloadGrantOptions, 'scopes'> = {},
+    ): Promise<WorkloadGrant> {
+        if (typeof audience !== 'string' || audience === '') {
+            throw new LumoAuthValidationError('audience is required: the issuer identifier of the authorization server', [
+                { field: 'audience' },
+            ]);
+        }
+        this.requireOrgId();
+        const subjectToken = await this.getAccessToken();
+        // A DPoP-bound agent token is accepted only with a proof of its key.
+        const bound = (this.token?.tokenType ?? '').toLowerCase() === DPOP_SCHEME.toLowerCase();
+        return this.grants.requestWorkloadGrant(subjectToken, audience, {
+            scopes: options?.scopes,
+            dpop: bound ? this.dpop : undefined,
+        });
+    }
+
+    /**
+     * Present a grant at a token endpoint and get an access token for
+     * `resource`: the same call as `auth.redeemWorkloadGrant()`. The grant
+     * is the only credential: the agent sends no client ID, no secret, no
+     * client assertion and no access token of its own. When the agent has a
+     * `dpop` signer, the request carries a DPoP proof and the issued token
+     * is bound to the agent's key: check `token_type` in the answer, and
+     * send a `DPoP` token with `buildDpopHeaders()`.
+     *
+     * @param assertion The grant from {@link requestWorkloadGrant} (the
+     *   result object, or the string).
+     * @param resource The one API or MCP server that the token is for (RFC 8707).
+     * @param options `scopes` narrows what the authorization server would
+     *   give. `tokenEndpoint` is the token endpoint of the authorization
+     *   server that the grant is for (absolute `https`); without it, the
+     *   token endpoint of this agent's own organization.
+     * @returns The token response (`access_token`, `token_type`,
+     *   `expires_in`, `scope`). Never a refresh token.
+     */
+    async redeemWorkloadGrant(
+        assertion: string | WorkloadGrant,
+        resource: string,
+        options: Pick<RedeemWorkloadGrantOptions, 'scopes' | 'tokenEndpoint'> = {},
+    ): Promise<TokenResponse> {
+        if (options?.tokenEndpoint === undefined || options.tokenEndpoint === null) this.requireOrgId();
+        return this.grants.redeemWorkloadGrant(assertion, resource, {
+            scopes: options?.scopes,
+            tokenEndpoint: options?.tokenEndpoint,
+            dpop: this.dpop,
+        });
     }
 
     // ── Internal ──────────────────────────────────────────────────────

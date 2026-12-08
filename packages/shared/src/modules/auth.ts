@@ -1,6 +1,7 @@
 import { generateCodeVerifier, generateCodeChallenge, generateState } from '../utils/pkce';
 import { LumoAuthApiError, LumoAuthConfigError, LumoAuthError, LumoAuthNetworkError, LumoAuthValidationError } from '../errors';
 import { LumoAuthAddress, type RouteName } from '../routes';
+import { TOKEN_TYPES, type TokenType } from './delegation';
 import { authorizedFetch, fetchWithDpop, type DpopProofProvider } from '../utils/dpop';
 import {
     authorizationDetailsClaim,
@@ -48,6 +49,29 @@ const ATTESTATION_POP_TYP = 'oauth-client-attestation-pop+jwt';
 /** Default and longest lifetime of an attestation proof (LumoAuth: `exp` at most 10 minutes ahead). */
 const ATTESTATION_POP_LIFETIME = 60;
 const ATTESTATION_POP_MAX_LIFETIME = 600;
+const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
+
+/**
+ * The constants of a Workload Authorization Grant
+ * (draft-carleton-workload-authz-grant-02; sdk-contract/vectors/workload-grant.json).
+ *
+ * - `TOKEN_TYPE`: the `requested_token_type` that asks LumoAuth for a grant,
+ *   and the `issued_token_type` of the answer. It is never a subject or
+ *   actor token type, so it is not one of `TOKEN_TYPES`.
+ * - `ASSERTION_TYPE`: the `typ` header of a grant.
+ * - `GRANT_TYPE`: the `grant_type` that presents a grant at a token endpoint (RFC 7523).
+ * - `GRANT_PROFILE`: the value that an authorization server lists in its
+ *   metadata member `authorization_grant_profiles_supported` when it accepts grants.
+ */
+export const WORKLOAD_GRANT = {
+    TOKEN_TYPE: 'urn:ietf:params:oauth:token-type:wag',
+    ASSERTION_TYPE: 'oauth-wag+jwt',
+    GRANT_TYPE: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+    GRANT_PROFILE: 'urn:ietf:params:oauth:grant-profile:wag',
+} as const;
+
+/** Hosts whose token endpoint may use `http://`: the developer's own machine. */
+const LOOPBACK_TOKEN_ENDPOINT_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
 
 // ─── Types ────────────────────────────────────────────────────────────
 
@@ -72,6 +96,8 @@ export interface AuthModuleConfig {
      * carries a new proof (a `use_dpop_nonce` answer is retried once, with a
      * new client assertion), so the tokens come back DPoP-bound
      * (`token_type: DPoP`). `getUserInfo()` then needs `{ tokenType: 'DPoP' }`.
+     * The Workload Authorization Grant calls do not use it: they take the
+     * agent's signer as their own `dpop` option.
      */
     dpop?: DpopProofProvider;
 }
@@ -438,6 +464,138 @@ export interface PollDeviceTokenOptions extends TokenPollingOptions {
     clientId?: string;
     /** How the client authenticates on each poll (as for `deviceAuthorization()`). */
     clientAuth?: ClientAuthentication;
+}
+
+/**
+ * The answer of {@link AuthModule.requestWorkloadGrant}.
+ *
+ * `grant` is the signed statement (a JWT with `typ` `oauth-wag+jwt`) that
+ * names the agent at one authorization server. It is not an access token:
+ * present it at that server's token endpoint
+ * ({@link AuthModule.redeemWorkloadGrant}). It is valid for a few minutes and works once.
+ * It is a credential: never log it. Node's `console.log` and `util.inspect`
+ * show it as `[redacted]` on the object that the SDK returns.
+ */
+export interface WorkloadGrant {
+    /** The grant itself. */
+    grant: string;
+    /** Seconds until the grant expires, or `null` when the answer names none. */
+    expiresIn: number | null;
+    /** The scopes that LumoAuth asserted in the grant, when the organization lists scopes for that server; else `null`. */
+    scope: string | null;
+    /** The authorization server that the grant was requested for, as the caller gave it. */
+    audience: string;
+}
+
+/** Options of {@link AuthModule.requestWorkloadGrant}. */
+export interface RequestWorkloadGrantOptions {
+    /**
+     * Some of the scopes that the organization lists for the authorization
+     * server: a list, or one space-separated string. They are sent in this
+     * order. Without it the grant carries all of them.
+     */
+    scopes?: string | readonly string[];
+    /** RFC 8693 type of the subject token. Default: `TOKEN_TYPES.ACCESS_TOKEN`. */
+    subjectTokenType?: TokenType;
+    /**
+     * The agent's DPoP signer. Pass it when the agent's access token is
+     * DPoP-bound: the request then carries a proof, and a `use_dpop_nonce`
+     * answer is retried once. The module's own `dpop` is not used.
+     */
+    dpop?: DpopProofProvider;
+}
+
+/** Options of {@link AuthModule.redeemWorkloadGrant}. */
+export interface RedeemWorkloadGrantOptions {
+    /** Narrows what the authorization server would give: a list, or one space-separated string. */
+    scopes?: string | readonly string[];
+    /**
+     * A DPoP signer: the request carries a proof for the token endpoint it
+     * goes to, and the issued access token is bound to the signer's key. A
+     * `use_dpop_nonce` answer is retried once. The module's own `dpop` is
+     * not used.
+     */
+    dpop?: DpopProofProvider;
+    /**
+     * The token endpoint of the authorization server that the grant is for:
+     * an absolute `https://` URL (the scheme in lower case) without a
+     * fragment, without user information (`user:password@`) and without
+     * white space (`http://` only for `localhost`, `127.0.0.1` and
+     * `[::1]`). Without it
+     * the grant goes to the token endpoint of the organization that this
+     * client is configured for.
+     */
+    tokenEndpoint?: string;
+}
+
+/** The scopes of a grant call as one value, in the caller's order; `undefined` when there are none. */
+function grantScope(scopes: string | readonly string[] | null | undefined): string | undefined {
+    if (scopes === undefined || scopes === null) return undefined;
+    if (typeof scopes === 'string') return scopes || undefined;
+    return scopes.filter(Boolean).map(String).join(' ') || undefined;
+}
+
+/**
+ * Check a token endpoint that the caller names for a grant, and return it
+ * as it was given. A grant is a credential, so it goes only to an absolute
+ * https URL (http for localhost, 127.0.0.1 and [::1]) without a fragment,
+ * without user information (`user:password@`) and without white space or
+ * control characters, and with the scheme in lower case. The text is
+ * checked before `URL` reads it: `URL`
+ * would repair `https:///token` into a host, and drop white space without
+ * a word. User information is refused because an HTTP client can turn it
+ * into an `Authorization` header, and this call sends none.
+ */
+function externalTokenEndpoint(url: unknown): string {
+    const refuse = (): LumoAuthValidationError =>
+        new LumoAuthValidationError(
+            'tokenEndpoint must be an absolute https:// URL (the scheme in lower case) without a fragment, ' +
+                'user information (user:password@), white space or control characters ' +
+                '(http:// only for localhost, 127.0.0.1 and [::1])',
+            [{ field: 'tokenEndpoint' }],
+        );
+    // White space and control characters (code points up to 0x20, and 0x7F)
+    // anywhere, also at either end: never trimmed, always refused.
+    if (typeof url !== 'string' || /[\u0000-\u0020\u007f\s#\\]/.test(url)) {
+        throw refuse();
+    }
+    // Exactly `https://` or `http://` in lower case, then an authority.
+    // Another spelling of the scheme is refused, never rewritten. No user
+    // information in the authority (an empty one, `https://@host/`, included).
+    const authority = /^https?:\/\/([^\/?#]+)/.exec(url)?.[1];
+    if (authority === undefined || authority.includes('@')) {
+        throw refuse();
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(url);
+    } catch {
+        throw refuse();
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+        host === '' ||
+        parsed.username !== '' ||
+        parsed.password !== '' ||
+        (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_TOKEN_ENDPOINT_HOSTS.includes(host)))
+    ) {
+        throw refuse();
+    }
+    return url;
+}
+
+/**
+ * The result object of a grant request. In Node, `console.log` and
+ * `util.inspect` print the grant as `[redacted]`, so that a debug line does
+ * not put a credential in a log. `JSON.stringify` and a spread keep it.
+ */
+function workloadGrantResult(grant: string, expiresIn: number | null, scope: string | null, audience: string): WorkloadGrant {
+    const result: WorkloadGrant = { grant, expiresIn, scope, audience };
+    Object.defineProperty(result, Symbol.for('nodejs.util.inspect.custom'), {
+        value: () => ({ ...result, grant: '[redacted]' }),
+        enumerable: false,
+    });
+    return result;
 }
 
 const EMPTY_EMAIL_CHECK: EmailCheckResult = {
@@ -1102,6 +1260,159 @@ export class AuthModule {
         );
     }
 
+    // ── Workload Authorization Grant ─────────────────────────────────
+
+    /**
+     * Ask LumoAuth for a Workload Authorization Grant for an agent
+     * (draft-carleton-workload-authz-grant-02).
+     *
+     * The organization is the agent's platform and LumoAuth its Workload
+     * Identity Provider: the answer is a short-lived signed statement that
+     * names the agent at one other authorization server. The agent presents
+     * it there ({@link redeemWorkloadGrant}) and gets an access token from
+     * that server.
+     *
+     * `subjectToken` is the agent's own access token: it is the credential
+     * of this call, so no client authentication is sent (no `client_id`, no
+     * secret, no `Authorization` header). `audience` is the issuer identifier
+     * of the other authorization server, exactly as it is listed in the
+     * portal under Agents › Agent platforms. It is sent as given: a trailing
+     * slash counts. `scopes` asks for some of the scopes that the
+     * organization lists for that server; without it the grant carries all
+     * of them.
+     *
+     * Pass `dpop` when the agent's token is DPoP-bound.
+     * `LumoAgent.requestWorkloadGrant()` of `@lumoauth/agent` does all of
+     * this with the agent's own token.
+     *
+     * A grant is valid for a few minutes and works once. The SDK does not keep it.
+     *
+     * @throws {LumoAuthValidationError} for an empty token or audience
+     *   (before any request), and for an answer that is not a grant.
+     * @throws {LumoAuthApiError} when LumoAuth refuses: `code` is
+     *   `invalid_target` (the server is not listed, or the agent is not named
+     *   for it), `invalid_scope` or `invalid_grant`.
+     * @throws {LumoAuthBudgetExceededError} when the agent's budget is spent
+     *   (429 `budget_exceeded`).
+     *
+     * @example
+     * ```ts
+     * const grant = await auth.requestWorkloadGrant(agentAccessToken, 'https://auth.tickets.example');
+     * const token = await auth.redeemWorkloadGrant(grant, 'https://tickets.example/mcp', {
+     *   tokenEndpoint: 'https://auth.tickets.example/oauth/token',
+     * });
+     * ```
+     */
+    async requestWorkloadGrant(
+        subjectToken: string,
+        audience: string,
+        options: RequestWorkloadGrantOptions = {},
+    ): Promise<WorkloadGrant> {
+        if (typeof subjectToken !== 'string' || subjectToken === '') {
+            throw new LumoAuthValidationError("subjectToken is required: the agent's own access token", [{ field: 'subjectToken' }]);
+        }
+        if (typeof audience !== 'string' || audience === '') {
+            throw new LumoAuthValidationError('audience is required: the issuer identifier of the authorization server', [
+                { field: 'audience' },
+            ]);
+        }
+        const form = new URLSearchParams({
+            grant_type: TOKEN_EXCHANGE_GRANT,
+            requested_token_type: WORKLOAD_GRANT.TOKEN_TYPE,
+            audience,
+            subject_token: subjectToken,
+            subject_token_type: options?.subjectTokenType ?? TOKEN_TYPES.ACCESS_TOKEN,
+        });
+        const scope = grantScope(options?.scopes);
+        if (scope) form.set('scope', scope);
+
+        const what = 'Workload Authorization Grant request';
+        const res = await this.sendForm(this.routeUrl('oauth.token'), async () => ({ body: form, headers: {} }), what, {
+            dpop: options?.dpop ?? false,
+        });
+        const answer = await readJsonBody(res);
+        if (!res.ok) {
+            throw oauthErrorFromResponse(res.status, answer, what, 'TOKEN_ERROR', res.headers);
+        }
+        const grant = answer.access_token;
+        if (typeof grant !== 'string' || grant === '' || answer.issued_token_type !== WORKLOAD_GRANT.TOKEN_TYPE) {
+            // The answer may hold a token: it is not put in the error.
+            throw new LumoAuthValidationError(
+                `Unexpected answer to a Workload Authorization Grant request: no grant of type ${WORKLOAD_GRANT.TOKEN_TYPE}`,
+                [{ field: typeof grant !== 'string' || grant === '' ? 'access_token' : 'issued_token_type' }],
+            );
+        }
+        const expiresIn = answer.expires_in;
+        return workloadGrantResult(
+            grant,
+            typeof expiresIn === 'number' && Number.isFinite(expiresIn) ? Math.trunc(expiresIn) : null,
+            typeof answer.scope === 'string' ? answer.scope : null,
+            audience,
+        );
+    }
+
+    /**
+     * Present a Workload Authorization Grant at a token endpoint and get an
+     * access token (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`).
+     *
+     * `assertion` is the grant: the string, or the {@link WorkloadGrant}
+     * from {@link requestWorkloadGrant}. `resource` (RFC 8707) is the one
+     * API or MCP server that the token is for. `scopes` narrows what the
+     * authorization server would give.
+     *
+     * Without `tokenEndpoint` the grant goes to the token endpoint of the
+     * organization that this client is configured for: use that when the
+     * organization registered the agent's platform. With `tokenEndpoint` it
+     * goes to that URL and nowhere else: a redirect is an error, not a
+     * second request.
+     *
+     * The grant is the only credential of this call. The SDK sends no client
+     * ID, no secret, no client assertion, no API key and no `Authorization`
+     * header. `dpop` binds the issued token to the signer's key. A grant
+     * works once, so the call is never repeated after a refusal, and the
+     * answer never holds a refresh token: request a new grant when the
+     * access token expires.
+     *
+     * @throws {LumoAuthValidationError} for an empty grant or resource, or a
+     *   `tokenEndpoint` that is not an acceptable URL (before any request).
+     * @throws {LumoAuthApiError} when the authorization server refuses the
+     *   grant, with its `error` as `code` (for example `invalid_grant`).
+     */
+    async redeemWorkloadGrant(
+        assertion: string | WorkloadGrant,
+        resource: string,
+        options: RedeemWorkloadGrantOptions = {},
+    ): Promise<TokenResponse> {
+        const grant = typeof assertion === 'object' && assertion !== null ? assertion.grant : assertion;
+        if (typeof grant !== 'string' || grant === '') {
+            throw new LumoAuthValidationError('assertion is required: the Workload Authorization Grant', [{ field: 'assertion' }]);
+        }
+        if (typeof resource !== 'string' || resource === '') {
+            throw new LumoAuthValidationError('resource is required: the one API or MCP server the token is for', [
+                { field: 'resource' },
+            ]);
+        }
+        const form = new URLSearchParams({
+            grant_type: WORKLOAD_GRANT.GRANT_TYPE,
+            assertion: grant,
+            resource,
+        });
+        const scope = grantScope(options?.scopes);
+        if (scope) form.set('scope', scope);
+
+        const what = 'Workload Authorization Grant redemption';
+        const dpop = options?.dpop ?? false;
+        if (options?.tokenEndpoint === undefined || options.tokenEndpoint === null) {
+            return this.postForm<TokenResponse>(this.routeUrl('oauth.token'), form, what, 'TOKEN_ERROR', {}, { dpop });
+        }
+        // Another authorization server: this URL and no other. A redirect is
+        // an error, not a second request with the grant.
+        return this.postForm<TokenResponse>(externalTokenEndpoint(options.tokenEndpoint), form, what, 'TOKEN_ERROR', {}, {
+            dpop,
+            redirect: 'error',
+        });
+    }
+
     /**
      * How the client authenticates when a call names no `clientAuth`. In
      * this module, a public client: `client_id` only. `@lumoauth/backend`
@@ -1400,13 +1711,14 @@ export class AuthModule {
      * the body (and headers) for every attempt, so that a retry after a DPoP
      * `use_dpop_nonce` answer carries a new client assertion. With `dpop`
      * (`true` for the configured signer, or a signer for this call), each
-     * attempt carries a new proof.
+     * attempt carries a new proof. `redirect` is fetch's redirect mode, for
+     * a request whose body must not follow a redirect.
      */
     protected async sendForm(
         url: string,
         build: () => Promise<{ body: URLSearchParams; headers: Record<string, string> }>,
         what: string,
-        options: { dpop?: boolean | DpopProofProvider; signal?: AbortSignal },
+        options: { dpop?: boolean | DpopProofProvider; signal?: AbortSignal; redirect?: RequestRedirect },
     ): Promise<Response> {
         const init = async (): Promise<RequestInit> => {
             const { body, headers } = await build();
@@ -1415,6 +1727,7 @@ export class AuthModule {
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers },
                 body,
                 ...(options.signal ? { signal: options.signal } : {}),
+                ...(options.redirect ? { redirect: options.redirect } : {}),
             };
         };
         const signer = typeof options.dpop === 'object' ? options.dpop : options.dpop ? this.dpop : undefined;
@@ -1441,7 +1754,7 @@ export class AuthModule {
         what: string,
         defaultCode: string,
         headers: Record<string, string> = {},
-        options: { dpop?: boolean | DpopProofProvider } = {},
+        options: { dpop?: boolean | DpopProofProvider; redirect?: RequestRedirect } = {},
     ): Promise<T> {
         const build = typeof body === 'function' ? body : async () => ({ body, headers });
         const res = await this.sendForm(url, build, what, options);

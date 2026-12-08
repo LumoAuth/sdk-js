@@ -28,6 +28,7 @@ typed, ships ESM and CommonJS builds, and runs on Node 18 or newer.
   - [Use a custom domain](#use-a-custom-domain)
 - [Configuration](#configuration)
 - [Guides](#guides)
+  - [Workload Authorization Grant: tokens at another authorization server](#workload-authorization-grant-tokens-at-another-authorization-server)
   - [Verify requests from personal agents](#verify-requests-from-personal-agents)
 - [Errors](#errors)
 - [API reference](#api-reference)
@@ -808,6 +809,85 @@ DpopProofSigner.generate() })`. The exchange then carries an RFC 9449 proof,
 [agent package README](./packages/agent/README.md#dpop-sender-constrained-tokens)
 has the details.
 
+### Workload Authorization Grant: tokens at another authorization server
+
+An agent often needs a token from an authorization server that is not its own, for
+example the one in front of a partner's MCP server. With a
+[Workload Authorization Grant](https://docs.lumoauth.dev/agents/workload-authorization-grant)
+the agent needs no client registration and no secret there. LumoAuth signs a
+short statement that names the agent, the grant. The other authorization server
+trusts your organization and gives the agent an access token for the grant.
+
+The agent makes two calls:
+
+```ts
+import { LumoAgent } from '@lumoauth/agent';
+
+const agent = new LumoAgent();
+
+// 1. Ask LumoAuth for a grant for that authorization server
+const grant = await agent.requestWorkloadGrant('https://auth.tickets.example');
+
+// 2. Present the grant there and get an access token for one resource
+const token = await agent.redeemWorkloadGrant(grant, 'https://tickets.example/mcp', {
+  tokenEndpoint: 'https://auth.tickets.example/oauth/token',
+});
+const accessToken = token.access_token;
+```
+
+Before the first call works, an administrator does two things in the portal under
+**AI Agents → Agents → Agent platforms**: lists the authorization server with the agents that
+get a grant for it, and switches **Issue grants for your own agents** on.
+
+The first argument of `requestWorkloadGrant()` is the issuer identifier of the
+other authorization server. Pass it exactly as it is listed in the portal. A
+trailing slash counts. `{ scopes }` asks for some of the scopes that are listed for
+that server, as a list or as one space-separated string. Without it the grant
+carries all of them. The call returns a `WorkloadGrant` with `grant`, `expiresIn`,
+`scope` and `audience`.
+
+`redeemWorkloadGrant()` sends the grant with one `resource`, the API or MCP
+server that the token is for. The grant is the only credential of this call. The
+SDK sends no client ID, no secret and no API key with it. `tokenEndpoint` is the
+token endpoint of the other authorization server, an absolute `https://` URL with
+the scheme in lower case. The SDK posts the grant to that URL only and does not
+follow a redirect. It throws `LumoAuthValidationError` before any request for a URL
+with a fragment, user information (`user:password@`) or white space. Without
+`tokenEndpoint` the grant goes to the token endpoint of your own organization. The
+call returns the token response: `access_token`, `token_type`, `expires_in` and
+`scope`.
+
+A grant is valid for a few minutes and works once. The answer never holds a refresh
+token. When the access token expires, request a new grant and redeem it. The grant
+is a credential, so do not log it.
+
+Three things to know:
+
+- Use the agent's normal token. LumoAuth refuses a grant request that comes with a
+  scope-narrowed agent token (`authenticate(scopes)`).
+- An agent that was created with a `dpop` signer sends a DPoP proof with both calls,
+  and the access token is bound to the agent's key when the other server supports
+  DPoP. Check `token.token_type`. When it is `DPoP`, send the token with
+  `buildDpopHeaders(dpop, { method, url, accessToken: token.access_token })`.
+- LumoAuth answers `invalid_target` when the authorization server is not listed or
+  the agent is not named for it, and `invalid_scope` for a scope that is not listed.
+  Both throw `LumoAuthApiError` with that `code`.
+
+On `LumoAuthBackend` the same calls are
+`lumo.auth.requestWorkloadGrant(subjectToken, audience)`, which takes the agent's
+access token, and `lumo.auth.redeemWorkloadGrant(grant, resource)`. Both take the
+agent's DPoP signer as `{ dpop }`. They do not use the `dpop` signer of the
+backend's configuration.
+
+**Your organization as the authorization server.** When your organization accepts the
+agents of another platform (the platform is registered under **AI Agents → Agents → Agent platforms**),
+an agent of that platform redeems its grant at your token endpoint. With this SDK that is
+`lumo.auth.redeemWorkloadGrant(grant, resource)` on a client that is configured for
+your organization, without `tokenEndpoint`.
+
+The constants are in `WORKLOAD_GRANT`: `TOKEN_TYPE`, `ASSERTION_TYPE` (the `typ`
+header of a grant), `GRANT_TYPE` and `GRANT_PROFILE`.
+
 ### Check MCP tool calls
 
 An MCP server can ask LumoAuth whether a caller may run a tool. The MCP
@@ -1216,6 +1296,8 @@ says which credential the server accepts; see [Credentials](#credentials).
 | `clientAttestationAuth({ attestation, instanceKey, … })` | a `clientAuth` value | a new proof for every request |
 | `deviceAuthorization({ scope?, resource?, clientId?, clientAuth? })` | `{ deviceCode, userCode, verificationUri, verificationUriComplete?, expiresIn, interval, raw }` | RFC 8628 device flow |
 | `pollDeviceToken(deviceCode, { interval?, expiresIn?, signal?, clientAuth? })` | `TokenResponse` | waits `interval` s, +5 s on `slow_down`; `LumoAuthApprovalDeniedError` / `LumoAuthApprovalTimeoutError` |
+| `requestWorkloadGrant(subjectToken, audience, { scopes?, subjectTokenType?, dpop? })` | `WorkloadGrant`: `{ grant, expiresIn, scope, audience }` | asks LumoAuth for a grant with the agent's access token; no client authentication. See [Workload Authorization Grant](#workload-authorization-grant-tokens-at-another-authorization-server) |
+| `redeemWorkloadGrant(grant, resource, { scopes?, dpop?, tokenEndpoint? })` | `TokenResponse` | presents a grant; no client authentication; `tokenEndpoint` names another authorization server |
 | `revokeToken(token, accessToken?, { clientSecret?, clientAuth?, tokenTypeHint? })` | `void` | best effort |
 | `getUserInfo(accessToken, { tokenType? })` | `UserInfo` | `tokenType: 'DPoP'` sends a proof (with `dpop` in the configuration) |
 | `passwordGrant(username, password, scope?, redirectUri?)` | `TokenResponse` | only for a client that allows the password grant |

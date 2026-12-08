@@ -399,6 +399,8 @@ A refusal keeps the server's reason in `err.body.error`:
 | `reportUsage({ tokens, costUsd })` | `Promise<UsageReportResult>` | Report model tokens and cost; token and cost limits count only reported usage |
 | `listConnections()` | `Promise<VaultConnection[]>` | The token vault connections that the agent may use. See [Call an outside API with the token vault](#call-an-outside-api-with-the-token-vault) |
 | `getConnectionToken(connectionId, { userId? })` | `Promise<{ accessToken, tokenType, expiresAt, scopes }>` | A live third-party token of a connection |
+| `requestWorkloadGrant(audience, { scopes? })` | `Promise<WorkloadGrant>`: `{ grant, expiresIn, scope, audience }` | A grant that names this agent at another authorization server. `audience` is that server's issuer identifier. See [Workload Authorization Grant](../../README.md#workload-authorization-grant-tokens-at-another-authorization-server) |
+| `redeemWorkloadGrant(grant, resource, { scopes?, tokenEndpoint? })` | `Promise<TokenResponse>` | Presents a grant for an access token for one `resource`. `tokenEndpoint` is the token endpoint of the other authorization server; without it, your own organization's |
 | `baseUrl`, `orgId`, `clientId` | `string` | The resolved configuration |
 
 ### Namespaces

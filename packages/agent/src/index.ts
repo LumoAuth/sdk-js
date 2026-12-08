@@ -81,6 +81,17 @@ export {
     type FetchWithDpopOptions,
 } from '@lumoauth/shared';
 
+// ─── Workload Authorization Grant ─────────────────────────────────────
+// `LumoAgent.requestWorkloadGrant()` / `redeemWorkloadGrant()`: the
+// constants, the result of a request, and the options of both calls.
+export {
+    WORKLOAD_GRANT,
+    type WorkloadGrant,
+    type RequestWorkloadGrantOptions,
+    type RedeemWorkloadGrantOptions,
+    type TokenResponse,
+} from '@lumoauth/shared';
+
 // ─── Agent capability matching (as the server does it) ────────────────
 export { normalizeCapability, capabilityCovers, anyCapabilityCovers } from './capabilities';
 
