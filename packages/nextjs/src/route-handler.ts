@@ -1,8 +1,10 @@
 import { AuthModule, checkAuthorizationDetails, signOutConfirmationPage, signOutDecision } from '@lumoauth/shared';
 import { clientAuthOf, credentialOf, dpopOf, requestObjectSigningOf } from './client-auth';
 import { addressOf, resolveConfig, type LumoAuthNextConfig } from './config';
+import { signInParams } from './authorization-params';
 import { appOrigin, callbackUrl } from './origin';
 import { refreshServerSession } from './refresh';
+import { authorizationErrorCode, signInErrorLocation, type SignInErrorCode } from './sign-in-error';
 import {
     SESSION_COOKIE,
     PKCE_COOKIE,
@@ -92,7 +94,10 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
                 authorizationDetails,
                 usePar: cfg.usePar === true,
                 clientAuth: clientAuthOf(cfg),
-                ...(signedResponse ? { extraParams: { response_mode: cfg.responseMode! } } : {}),
+                extraParams: {
+                    ...(await signInParams(cfg, request)),
+                    ...(signedResponse ? { response_mode: cfg.responseMode! } : {}),
+                },
                 ...(signing ? { requestObject: (params: Record<string, string>) => mod.createRequestObject(params, signing) } : {}),
             });
 
@@ -117,28 +122,39 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
 
         if (action === 'callback') {
             const pkce = await unseal<PkceState>(readCookie(request, PKCE_COOKIE), cfg.secret);
+            // A fixed code, never text of the URL; a session that the person
+            // already had stays as it is.
+            const failed = (reason: SignInErrorCode) =>
+                redirectTo(signInErrorLocation(origin, cfg, reason), [clearCookie(PKCE_COOKIE, secure)]);
+            if (!pkce) {
+                // The callback loaded again (the Back button, a reload) after a
+                // sign-in that worked: nothing failed.
+                if (isSessionLive(await unseal<ServerSession>(readCookie(request, SESSION_COOKIE), cfg.secret))) {
+                    return redirectTo(origin + cfg.afterSignInUrl!, []);
+                }
+                return failed('sign_in_expired');
+            }
             let code = url.searchParams.get('code');
             let returnedState = url.searchParams.get('state');
+            let error: unknown = url.searchParams.get('error');
             // JARM: the request asked for a signed response, so only a
             // verified `response` counts; a plain code would be a response
-            // whose signature was stripped. A refused one ends like any
-            // failed sign-in.
-            if (pkce?.responseMode) {
+            // whose signature was stripped.
+            if (pkce.responseMode) {
                 const signed = url.searchParams.get('response');
                 const verified = signed
                     ? await (await authModule(cfg)).verifyAuthorizationResponse(signed).catch(() => null)
                     : null;
-                code = typeof verified?.code === 'string' ? verified.code : null;
-                returnedState = typeof verified?.state === 'string' ? verified.state : null;
+                if (!verified) return failed('invalid_response');
+                code = typeof verified.code === 'string' ? verified.code : null;
+                returnedState = typeof verified.state === 'string' ? verified.state : null;
+                error = verified.error;
             }
 
-            if (!code || !returnedState || !pkce) {
-                return redirectTo(origin + cfg.afterSignOutUrl!, [clearCookie(PKCE_COOKIE, secure)]);
-            }
-            // CSRF: the state we issued must match the one that came back.
-            if (returnedState !== pkce.state) {
-                return redirectTo(origin + cfg.afterSignOutUrl!, [clearCookie(PKCE_COOKIE, secure)]);
-            }
+            // CSRF: the state we issued must match the one that came back,
+            // also for an error to count.
+            if (returnedState !== pkce.state) return failed('invalid_state');
+            if (error || !code) return failed(authorizationErrorCode(error));
 
             try {
                 const tokens = await (await authModule(cfg)).exchangeCodeForTokens({
@@ -164,7 +180,7 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
                     clearCookie(PKCE_COOKIE, secure),
                 ]);
             } catch {
-                return redirectTo(origin + cfg.afterSignOutUrl!, [clearCookie(PKCE_COOKIE, secure)]);
+                return failed('exchange_failed');
             }
         }
 

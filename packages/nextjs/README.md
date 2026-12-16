@@ -28,6 +28,8 @@ It is part of the [LumoAuth JavaScript SDK](../../README.md).
 - [Configuration](#configuration)
 - [Guides](#guides)
   - [Read the session in server code](#read-the-session-in-server-code)
+  - [Show why a sign-in failed](#show-why-a-sign-in-failed)
+  - [Set sign-in parameters](#set-sign-in-parameters)
   - [Protect pages](#protect-pages)
   - [Call LumoAuth or your API with the user's token](#call-lumoauth-or-your-api-with-the-users-token)
   - [Use components and hooks in client components](#use-components-and-hooks-in-client-components)
@@ -104,10 +106,11 @@ export const { GET, POST } = createRouteHandler();
 ```
 
 **3. Add the middleware.** It refreshes the access token before each page renders, and it can
-send signed-out visitors to sign-in.
+send signed-out visitors to sign-in. Next.js 16 calls this file `proxy.ts`. In Next.js 14 and 15,
+name it `middleware.ts`; the content is the same.
 
 ```ts
-// middleware.ts
+// proxy.ts
 import { lumoAuthMiddleware } from '@lumoauth/nextjs/server';
 
 export default lumoAuthMiddleware({ protect: ['/dashboard/:path*'] });
@@ -118,9 +121,18 @@ export const config = { matcher: ['/((?!_next|.*\\..*).*)'] };
 
 ```tsx
 // app/page.tsx
+import { Suspense } from 'react';
 import { auth, currentUser } from '@lumoauth/nextjs/server';
 
-export default async function Page() {
+export default function Page() {
+  return (
+    <Suspense fallback={<p>Loading…</p>}>
+      <Account />
+    </Suspense>
+  );
+}
+
+async function Account() {
   const { isSignedIn } = await auth();
   if (!isSignedIn) return <a href="/api/auth/login">Sign in</a>;
 
@@ -133,6 +145,11 @@ export default async function Page() {
   );
 }
 ```
+
+The session is in a cookie, so this part of the page is different for each request. A new Next.js
+16 project has `cacheComponents` on, and `next build` then fails for a page that reads a cookie or
+the query outside `<Suspense>`. Put each component that calls `auth()`, `currentUser()` or
+`protectPage()` inside one. This also works without `cacheComponents`, and in Next.js 14 and 15.
 
 Sign-in and sign-out are plain links to `/api/auth/login` and `/api/auth/logout`. To send the user
 to a page after sign-in, add `?return_to=/path`.
@@ -174,7 +191,10 @@ environment.
 | `secret` | `LUMOAUTH_SECRET` | yes | none | Encrypts the session cookie. At least 32 characters. |
 | `clientSecret` | `LUMOAUTH_CLIENT_SECRET` | confidential clients only | none | Never give it a `NEXT_PUBLIC_` prefix. |
 | `afterSignInUrl` | none | no | `'/'` | Where a user goes after sign-in when there is no `return_to` |
-| `afterSignOutUrl` | none | no | `'/'` | Where a user goes after sign-out. Also used when sign-in fails. |
+| `afterSignOutUrl` | none | no | `'/'` | Where a user goes after sign-out |
+| `signInErrorUrl` | none | no | `afterSignOutUrl` | Where a user goes when sign-in fails or is declined, with `?sign_in_error=<code>`. See [Show why a sign-in failed](#show-why-a-sign-in-failed). |
+| `authorizationParams` | none | no | none | `organization`, `login_hint`, `acr_values`, `prompt`, `max_age` and `ui_locales` for each sign-in: an object, or a function of the login request. See [Set sign-in parameters](#set-sign-in-parameters). |
+| `allowedLoginParams` | none | no | none | The parameters that a link to `/api/auth/login` may carry, such as `['login_hint']` |
 | `signOutAllowedOrigins` | none | no | none | Other origins whose pages may sign people out with a POST, for example `['https://portal.example.com']`. See [How sign-out is protected](#how-sign-out-is-protected). |
 | `scope` | none | no | `'openid profile email'` | OAuth scopes to request. See [Request more scopes](#request-more-scopes). |
 | `authorizationDetails` | none | no | none | RFC 9396 authorization details for each sign-in: a list, or a function of the login request. See [Ask for authorization details](#ask-for-authorization-details). |
@@ -185,7 +205,7 @@ environment.
 | `clientKeyId` | `LUMOAUTH_CLIENT_KEY_ID` | no | none | `kid` of the registered public key |
 | `requestObject` | none | no | `false` | Sign each sign-in into a request object with the private key |
 | `dpopPrivateKey` | `LUMOAUTH_DPOP_PRIVATE_KEY` | no | none | The DPoP key: the session's tokens are DPoP-bound. Or pass `dpop`, a signer |
-| `responseMode` | none | no | `'query'` | `'jwt'` or `'query.jwt'` asks for a signed authorization response (JARM). The callback then accepts only a `response` parameter that verifies against the organization's keys (signature, issuer, audience, expiry); anything else ends the sign-in at `afterSignOutUrl`. Needed for a FAPI 2.0 Advanced application, with `usePar`. `form_post.jwt` and `fragment.jwt` are refused |
+| `responseMode` | none | no | `'query'` | `'jwt'` or `'query.jwt'` asks for a signed authorization response (JARM). The callback then accepts only a `response` parameter that verifies against the organization's keys (signature, issuer, audience, expiry); anything else ends the sign-in with the error code `invalid_response`. Needed for a FAPI 2.0 Advanced application, with `usePar`. `form_post.jwt` and `fragment.jwt` are refused |
 | `usePar` | none | no | `false` | Push the authorization request to LumoAuth first (RFC 9126 pushed authorization requests), with `clientSecret` when one is set. The browser then goes to a URL with only `client_id` and `request_uri`. Needed for an application with "Require PAR" or a FAPI profile. A refused push throws, so Next.js answers `500` and logs the error |
 
 The public values use the `NEXT_PUBLIC_` prefix, so the client provider and the server read the
@@ -198,7 +218,7 @@ Pass the same overrides everywhere when you do not use environment variables:
 ```ts
 const config = { scope: 'openid profile email authz:read', afterSignInUrl: '/dashboard' };
 export const { GET, POST } = createRouteHandler(config);
-// …and in middleware.ts: lumoAuthMiddleware({ ...config, protect: ['/dashboard/:path*'] })
+// …and in proxy.ts (middleware.ts before Next.js 16): lumoAuthMiddleware({ ...config, protect: ['/dashboard/:path*'] })
 ```
 
 ## Guides
@@ -229,6 +249,81 @@ const { isSignedIn, userId, getToken, expiresAt, isStale } = await auth();
 network call each time, so use `auth()` when the subject is enough. A failed UserInfo call
 returns `null` and leaves the session alone.
 
+### Show why a sign-in failed
+
+When a person declines, or a sign-in fails, the callback route sends them to `signInErrorUrl` with
+a code. Without the option they go to `afterSignOutUrl` with the same code. A session that the
+person already had stays.
+
+```ts
+export const { GET, POST } = createRouteHandler({ signInErrorUrl: '/sign-in-error' });
+```
+
+```tsx
+// app/sign-in-error/page.tsx
+import { Suspense } from 'react';
+import type { SignInErrorCode } from '@lumoauth/nextjs/server';
+
+type Props = { searchParams: Promise<{ sign_in_error?: SignInErrorCode }> };
+
+export default function Page({ searchParams }: Props) {
+  return (
+    <main>
+      <Suspense>
+        <Reason searchParams={searchParams} />
+      </Suspense>
+      <a href="/api/auth/login">Try again</a>
+    </main>
+  );
+}
+
+async function Reason({ searchParams }: Props) {
+  const { sign_in_error } = await searchParams;
+  return <p>{sign_in_error === 'access_denied' ? 'You did not finish the sign-in.' : 'The sign-in did not work.'}</p>;
+}
+```
+
+| Code | Meaning |
+|---|---|
+| `access_denied` | The person declined, or may not use the application |
+| `login_required`, `consent_required`, `interaction_required`, `account_selection_required` | `prompt=none` was asked, and a page is needed |
+| `unmet_authentication_requirements` | The level in `acr_values` was not reached |
+| `temporarily_unavailable` | Try again later |
+| `sign_in_expired` | No sign-in was started in this browser in the last 10 minutes |
+| `invalid_state` | The callback belongs to another sign-in |
+| `invalid_response` | The signed response did not verify |
+| `exchange_failed` | LumoAuth refused the code |
+| `sign_in_failed` | Any other reason |
+
+The codes are fixed, and text from the URL is never passed on. Anyone can write an address with
+one of them, so show your own sentence for each code and base no decision on it. The page must not
+need a sign-in; otherwise a person who declines is sent to the sign-in again.
+
+### Set sign-in parameters
+
+`authorizationParams` sets parameters for every sign-in, or for one request:
+
+```ts
+export const { GET, POST } = createRouteHandler({
+  authorizationParams: (request) => ({
+    organization: request.headers.get('host')?.startsWith('globex.') ? 'globex' : undefined,
+  }),
+});
+```
+
+To let a link carry a parameter, such as `/api/auth/login?login_hint=ada@example.com`, name it in
+`allowedLoginParams`. The names are `organization`, `login_hint`, `acr_values` and `prompt`:
+
+```ts
+export const { GET, POST } = createRouteHandler({ allowedLoginParams: ['login_hint', 'acr_values'] });
+```
+
+- A parameter that `authorizationParams` sets wins over the link.
+- `acr_values` in a link counts only when the link is on a page of your app. A link on another
+  site, in an email or in the address bar cannot ask for a weaker sign-in.
+- An action that needs a second factor must check the `acr` claim of the session's token. A link
+  without the parameter also starts a sign-in.
+
 ### Protect pages
 
 Choose one of two ways, or use both.
@@ -246,9 +341,19 @@ export default lumoAuthMiddleware({
 the same object as `auth()`.
 
 ```tsx
+// app/dashboard/page.tsx
+import { Suspense } from 'react';
 import { protectPage } from '@lumoauth/nextjs/server';
 
-export default async function Dashboard() {
+export default function Page() {
+  return (
+    <Suspense>
+      <Dashboard />
+    </Suspense>
+  );
+}
+
+async function Dashboard() {
   const { userId } = await protectPage({ returnTo: '/dashboard' });
   return <p>Signed in as {userId}</p>;
 }
@@ -741,6 +846,7 @@ the build)
 | `lumoAuthMiddleware(options?)` | Refresh and route protection. Options: `protect` (globs such as `/dashboard/:path*`, regular expressions, or a function of the request) and `refresh` (default `true`), plus any config value. |
 | `resolveConfig(overrides?)` | Merges overrides with the environment and checks the required values |
 | `SESSION_COOKIE` | `'lumo_session'` |
+| `SIGN_IN_ERROR_PARAM` | `'sign_in_error'`, the query parameter with the reason of a failed sign-in |
 | `REFRESHED_SESSION_HEADER` | `'x-lumo-session'` |
 | `isSessionLive(session)`, `isTokenStale(session)` | Helpers for custom integrations |
 | `withPoppySession(options, handler)` | Wraps a route handler that personal agents call. The handler gets `context.poppy`; a refusal is returned unchanged |
@@ -749,14 +855,14 @@ the build)
 | `PoppyModule` | The `poppy` namespace: `verifyRequest`, `getSessionStatus`, `endSession` |
 | `withBearerToken(options, handler)`, `verifyBearerRequest(request, options)` | Bearer tokens in API route handlers, verified locally with the audience. See [Protect an API route with a bearer token](#protect-an-api-route-with-a-bearer-token) |
 | Error classes | `LumoAuthError`, `LumoAuthApiError`, `LumoAuthAuthenticationError`, `LumoAuthPermissionDeniedError`, `LumoAuthNotFoundError`, `LumoAuthRateLimitError`, `LumoAuthBudgetExceededError`, `LumoAuthValidationError`, `LumoAuthConfigError`, `LumoAuthNetworkError`, the approval errors, and `AccessTokenError` (also on the client entry, except `AccessTokenError`) |
-| Types | `AuthObject`, `MiddlewareOptions`, `LumoAuthNextConfig`, `ServerSession`, `PoppyRequestOptions`, `PoppyVerifier`, `PoppyVerification`, `PoppyVerified`, `PoppyRefused`, `PoppySession`, `PoppyAccount`, `PoppySessionStatus`, `PoppyEndSessionResult`, `PoppyModuleConfig` |
+| Types | `AuthObject`, `MiddlewareOptions`, `LumoAuthNextConfig`, `SignInParams`, `LoginLinkParam`, `SignInErrorCode`, `ServerSession`, `PoppyRequestOptions`, `PoppyVerifier`, `PoppyVerification`, `PoppyVerified`, `PoppyRefused`, `PoppySession`, `PoppyAccount`, `PoppySessionStatus`, `PoppyEndSessionResult`, `PoppyModuleConfig` |
 
 **Routes from `createRouteHandler()`** (shown with the default mount point)
 
 | Route | Method | What it does |
 |---|---|---|
-| `/api/auth/login` | GET | Starts sign-in and redirects to LumoAuth. Accepts `?return_to=/path`. With `usePar`, it pushes the request first and redirects with `client_id` and `request_uri` only. |
-| `/api/auth/callback` | GET | Checks `state` (with `responseMode: 'jwt'`, after it verified the signed `response`), exchanges the code, stores the session, and redirects to `return_to` |
+| `/api/auth/login` | GET | Starts sign-in and redirects to LumoAuth. Accepts `?return_to=/path`, and the parameters that `allowedLoginParams` names. With `usePar`, it pushes the request first and redirects with `client_id` and `request_uri` only. |
+| `/api/auth/callback` | GET | Checks `state` (with `responseMode: 'jwt'`, after it verified the signed `response`), exchanges the code, stores the session, and redirects to `return_to`. A failed sign-in goes to `signInErrorUrl` with a fixed code. |
 | `/api/auth/session` | GET | Returns `{ accessToken, expiresAt }` for the client provider (`Cache-Control: no-store`). A token that is about to expire is refreshed first, and the new session cookie is set. Returns `null` values without a session or when the refresh is refused (the cookie is then cleared), and `404` with `sessionRoute: false`. |
 | `/api/auth/logout` | GET, POST | Revokes the refresh token (or, without one, the access token), clears the cookie, and ends the LumoAuth session through its logout endpoint, with the ID token as `id_token_hint`. LumoAuth then redirects to `?return_to=/path` (same-origin paths only) or to `afterSignOutUrl`. Register each address as a post-logout redirect URI. A request from another site gets a confirmation page or `403` instead (see [How sign-out is protected](#how-sign-out-is-protected)). |
 
@@ -775,7 +881,8 @@ the build)
 | `@lumoauth/nextjs is missing required config: …` | A required environment variable is not set. | Set the variables named in the message, or pass them as config. |
 | `LUMOAUTH_SECRET must be set to at least 32 characters` | The secret is missing or too short. | Generate one with `openssl rand -hex 32`. |
 | `getToken()` returns `null` while `isSignedIn` is `true` | The access token expired and no middleware ran on this route. | Install `lumoAuthMiddleware()` and make sure its `matcher` covers the route. |
-| After sign-in the user lands on `afterSignOutUrl` | The callback failed. The `state` did not match, the PKCE cookie expired after 10 minutes, or the code exchange failed. | Start sign-in again. Check that the redirect URI and the client secret are correct. |
+| `useUser()` stays `null` for a signed-in user, and the browser console shows a CORS error | Client components call LumoAuth from the browser, and your origin is not in the OAuth client's allowed origins. | Add your origin, for example `https://app.example.com`, to the allowed origins of the client. |
+| After sign-in the user lands on a page with `?sign_in_error=…` | The sign-in failed. | Look up the code in [Show why a sign-in failed](#show-why-a-sign-in-failed). For `exchange_failed`, check the redirect URI and the client secret. |
 | After sign-out the user is still signed in at LumoAuth | `<origin><afterSignOutUrl>` is not a registered post-logout redirect URI. | Register it on the OAuth client. |
 | `/api/auth/logout` shows "Do you want to sign out?" | The request came from another site, or the browser sent no `Sec-Fetch-Site` header. | Link to `/api/auth/logout` from your own pages, or let the person click the button. |
 | A sign-out POST answers `403 forbidden` | Its `Origin` is not the app's origin. | For another origin of yours, add it to `signOutAllowedOrigins`. |

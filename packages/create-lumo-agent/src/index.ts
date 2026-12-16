@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import prompts from 'prompts';
 import kleur from 'kleur';
 
@@ -55,7 +56,7 @@ async function main() {
       {
         type: 'text',
         name: 'domain',
-        message: 'LumoAuth domain (root host, not the /orgs/… path)',
+        message: 'LumoAuth domain (root host, not the /orgs/… path; EU region: https://eu.app.lumoauth.dev)',
         initial: 'https://app.lumoauth.dev',
         validate: (v: string) => (/^https?:\/\//.test(v) ? true : 'must be a URL'),
       },
@@ -68,7 +69,7 @@ async function main() {
       {
         type: 'text',
         name: 'clientId',
-        message: 'OAuth client_id (paste from your LumoAuth dashboard, or leave blank to fill later)',
+        message: 'Client ID of the Starter App (portal → Applications), or leave blank to fill later',
         initial: '',
       },
     ],
@@ -96,6 +97,7 @@ async function main() {
   console.log();
   console.log(kleur.gray(`scaffolding ${projectName}/ from ${template}…`));
   copyDir(templateDir, projectDir, { projectName, domain, orgId, clientId });
+  writeLocalEnv(projectDir);
   console.log(kleur.green('✓') + ' files written');
 
   if (args.install) {
@@ -112,6 +114,7 @@ async function main() {
   console.log(kleur.bold('Next steps:'));
   console.log();
   console.log(`  ${kleur.cyan('cd')} ${projectName}`);
+  console.log(`  ${kleur.gray('# in .env.local, set LUMOAUTH_AGENT_TOKEN' + (clientId ? '' : ' and NEXT_PUBLIC_LUMOAUTH_CLIENT_ID') + ' (see README.md)')}`);
   if (!args.install) console.log(`  ${kleur.cyan('npm install')}`);
   console.log(`  ${kleur.cyan('npm run dev')}`);
   console.log();
@@ -119,6 +122,19 @@ async function main() {
   console.log();
   console.log(kleur.gray('Docs: ') + kleur.cyan('https://docs.lumoauth.dev/quickstarts/create-lumo-agent'));
   console.log();
+}
+
+/**
+ * `.env.local` is `.env.example` with a new secret for the session cookie. The
+ * secret is never in `.env.example`, which people commit. `.gitignore` of the
+ * template excludes `.env.local`.
+ */
+function writeLocalEnv(projectDir: string) {
+  const example = join(projectDir, '.env.example');
+  if (!existsSync(example)) return;
+  const secret = randomBytes(32).toString('base64url');
+  const body = readFileSync(example, 'utf8').replace(/^LUMOAUTH_SECRET=$/m, `LUMOAUTH_SECRET=${secret}`);
+  writeFileSync(join(projectDir, '.env.local'), body, { mode: 0o600 });
 }
 
 interface Vars {

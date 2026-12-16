@@ -178,14 +178,18 @@ function p1363(key: KeyObject) {
 
 /** Per-issuer JWKS cache with discovery and a throttled refetch on unknown `kid`. */
 export class JwksCache {
-    private readonly entries = new Map<string, { keys: AAuthJwk[]; missRefetchAt: number }>();
+    private readonly entries = new Map<string, { keys: AAuthJwk[]; missRefetchAt: number; refetch?: Promise<AAuthJwk[]> }>();
 
     constructor(private readonly fetchFn?: typeof globalThis.fetch) {}
 
     /**
      * Find `kid` in the issuer's JWKS. An unknown `kid` triggers one refetch
      * (a key rotation); repeated misses refetch at most every 30 s, so a
-     * stream of bogus tokens cannot hammer the JWKS endpoint.
+     * stream of bogus tokens cannot hammer the JWKS endpoint. Misses in
+     * between share the outcome of the last refetch, also a failed one. The
+     * cached keys stay when it fails.
+     *
+     * @throws AccessTokenError `jwks_fetch_failed` when the keys cannot be read.
      */
     async find(issuer: string, kid: string, fetchFn?: typeof globalThis.fetch): Promise<AAuthJwk | undefined> {
         const doFetch = fetchFn ?? this.fetchFn ?? globalThis.fetch;
@@ -194,13 +198,14 @@ export class JwksCache {
             entry = { keys: await fetchJwks(issuer, doFetch), missRefetchAt: 0 };
             this.entries.set(issuer, entry);
         }
-        let jwk = entry.keys.find((k) => k.kid === kid);
-        if (!jwk && Date.now() - entry.missRefetchAt >= JWKS_REFETCH_INTERVAL_MS) {
-            entry = { keys: await fetchJwks(issuer, doFetch), missRefetchAt: Date.now() };
-            this.entries.set(issuer, entry);
-            jwk = entry.keys.find((k) => k.kid === kid);
+        const cached = entry.keys.find((k) => k.kid === kid);
+        if (cached) return cached;
+        if (!entry.refetch || Date.now() - entry.missRefetchAt >= JWKS_REFETCH_INTERVAL_MS) {
+            entry.missRefetchAt = Date.now();
+            entry.refetch = fetchJwks(issuer, doFetch);
         }
-        return jwk;
+        entry.keys = await entry.refetch;
+        return entry.keys.find((k) => k.kid === kid);
     }
 
     /** Drop the cached keys of one issuer, or of all when omitted. */
@@ -234,6 +239,16 @@ export function trustedIssuer(options: { issuer?: string; customDomain?: string 
 }
 
 async function fetchJwks(issuer: string, doFetch: typeof globalThis.fetch): Promise<AAuthJwk[]> {
+    try {
+        return await readJwks(issuer, doFetch);
+    } catch (error) {
+        if (error instanceof AccessTokenError) throw error;
+        // No connection, a timeout, or an answer that is not JSON.
+        throw new AccessTokenError(`Failed to fetch issuer JWKS (${(error as Error).message})`, 'jwks_fetch_failed', 503);
+    }
+}
+
+async function readJwks(issuer: string, doFetch: typeof globalThis.fetch): Promise<AAuthJwk[]> {
     // The platform issuer is its own API base. A custom domain's issuer is
     // the bare domain, and its documents are under /api/v1.
     const base = apiBaseOfIssuer(issuer);

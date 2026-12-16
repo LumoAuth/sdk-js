@@ -1,6 +1,6 @@
 import React, { useState, useCallback } from 'react';
 import { useLumoAuthContext } from '../provider';
-import type { SignInProps } from '../types';
+import type { SignInProps, SignInWithRedirectOptions, SocialProviderOption } from '../types';
 import { accountPageUrl, sanitizeRedirectUrl } from '../utils/url';
 
 // ─── Social Provider SVG Icons ────────────────────────────────────────
@@ -44,8 +44,42 @@ function getSocialLabel(provider: string): string {
         linkedin: 'LinkedIn',
         twitter: 'X (Twitter)',
         gitlab: 'GitLab',
+        // A connection with the general protocol: its key says nothing to a
+        // person, so give it a label.
+        oidc: 'single sign-on',
     };
     return names[provider] || provider.charAt(0).toUpperCase() + provider.slice(1);
+}
+
+function SocialButtons({ providers, onSelect, disabled }: {
+    providers: SocialProviderOption[];
+    onSelect: (provider: string) => void;
+    disabled?: boolean;
+}) {
+    if (providers.length === 0) return null;
+    return (
+        <>
+            <div className="la-social-buttons">
+                {providers.map((option) => {
+                    const { provider, label }: { provider: string; label?: string } =
+                        typeof option === 'string' ? { provider: option } : option;
+                    return (
+                        <button
+                            key={provider}
+                            type="button"
+                            className="la-social-btn"
+                            onClick={() => onSelect(provider)}
+                            disabled={disabled}
+                        >
+                            {SOCIAL_ICONS[provider] || null}
+                            Continue with {label || getSocialLabel(provider)}
+                        </button>
+                    );
+                })}
+            </div>
+            <div className="la-divider">or</div>
+        </>
+    );
 }
 
 // ─── SignIn Component ─────────────────────────────────────────────────
@@ -72,10 +106,10 @@ export function SignIn({
     appearance,
     socialProviders = [],
 }: SignInProps) {
-    const { signIn, signInWithSocial, config, status, authStrategy } = useLumoAuthContext();
+    const { signIn, signInWithRedirect, signInWithSocial, config, status, authStrategy } = useLumoAuthContext();
 
     const resolvedAfterSignInUrl = afterSignInUrl || config.afterSignInUrl || '/';
-    const resolvedSignUpUrl = signUpUrl || config.afterSignUpUrl || '/sign-up';
+    const resolvedSignUpUrl = signUpUrl || '/sign-up';
 
     const themeClass = appearance?.theme === 'dark'
         ? 'la-dark'
@@ -90,7 +124,8 @@ export function SignIn({
     if (authStrategy === 'pkce') {
         return (
             <SignInPkce
-                signIn={signIn}
+                signInWithRedirect={signInWithRedirect}
+                afterSignInUrl={afterSignInUrl}
                 signInWithSocial={signInWithSocial}
                 socialProviders={socialProviders}
                 resolvedSignUpUrl={resolvedSignUpUrl}
@@ -117,23 +152,26 @@ export function SignIn({
 // ─── PKCE Mode Sign-In ───────────────────────────────────────────────
 
 function SignInPkce({
-    signIn,
+    signInWithRedirect,
+    afterSignInUrl,
     signInWithSocial,
     socialProviders,
     resolvedSignUpUrl,
     themeClass,
     appearance,
 }: {
-    signIn: (email?: string, password?: string) => Promise<void> | void;
-    signInWithSocial: (provider: string) => void;
-    socialProviders: string[];
+    signInWithRedirect: (options?: SignInWithRedirectOptions) => void;
+    /** Only what `<SignIn>` was given: the callback page knows the defaults. */
+    afterSignInUrl?: string;
+    signInWithSocial: (provider: string, options?: { afterSignInUrl?: string }) => void;
+    socialProviders: SocialProviderOption[];
     resolvedSignUpUrl: string;
     themeClass: string;
     appearance?: { className?: string; variables?: Record<string, string> };
 }) {
     const handleSocialLogin = useCallback((provider: string) => {
-        signInWithSocial(provider);
-    }, [signInWithSocial]);
+        signInWithSocial(provider, { afterSignInUrl });
+    }, [signInWithSocial, afterSignInUrl]);
 
     return (
         <div
@@ -148,29 +186,13 @@ function SignInPkce({
             {/* Social Login Buttons — opt-in via the `socialProviders` prop.
                 Empty by default: enabled providers are only readable through an
                 admin-authenticated endpoint, so the card cannot discover them. */}
-            {socialProviders.length > 0 && (
-            <div className="la-social-buttons">
-                {socialProviders.map((provider) => (
-                    <button
-                        key={provider}
-                        type="button"
-                        className="la-social-btn"
-                        onClick={() => handleSocialLogin(provider)}
-                    >
-                        {SOCIAL_ICONS[provider] || null}
-                        Continue with {getSocialLabel(provider)}
-                    </button>
-                ))}
-            </div>
-            )}
-
-            {socialProviders.length > 0 && <div className="la-divider">or</div>}
+            <SocialButtons providers={socialProviders} onSelect={handleSocialLogin} />
 
             {/* Email sign-in via redirect */}
             <button
                 type="button"
                 className="la-btn la-btn-primary"
-                onClick={() => signIn()}
+                onClick={() => signInWithRedirect({ afterSignInUrl })}
             >
                 Sign in with email
             </button>
@@ -196,8 +218,8 @@ function SignInPassword({
     appearance,
 }: {
     signIn: (email?: string, password?: string) => Promise<void> | void;
-    signInWithSocial: (provider: string) => void;
-    socialProviders: string[];
+    signInWithSocial: (provider: string, options?: { afterSignInUrl?: string }) => void;
+    socialProviders: SocialProviderOption[];
     config: { domain: string; orgId: string; clientId: string };
     resolvedAfterSignInUrl: string;
     resolvedSignUpUrl: string;
@@ -227,8 +249,8 @@ function SignInPassword({
     }, [signIn, email, password, resolvedAfterSignInUrl]);
 
     const handleSocialLogin = useCallback((provider: string) => {
-        signInWithSocial(provider);
-    }, [signInWithSocial]);
+        signInWithSocial(provider, { afterSignInUrl: resolvedAfterSignInUrl });
+    }, [signInWithSocial, resolvedAfterSignInUrl]);
 
     return (
         <div
@@ -243,24 +265,7 @@ function SignInPassword({
             {/* Social Login Buttons — opt-in via the `socialProviders` prop.
                 Empty by default: enabled providers are only readable through an
                 admin-authenticated endpoint, so the card cannot discover them. */}
-            {socialProviders.length > 0 && (
-            <div className="la-social-buttons">
-                {socialProviders.map((provider) => (
-                    <button
-                        key={provider}
-                        type="button"
-                        className="la-social-btn"
-                        onClick={() => handleSocialLogin(provider)}
-                        disabled={loading}
-                    >
-                        {SOCIAL_ICONS[provider] || null}
-                        Continue with {getSocialLabel(provider)}
-                    </button>
-                ))}
-            </div>
-            )}
-
-            {socialProviders.length > 0 && <div className="la-divider">or</div>}
+            <SocialButtons providers={socialProviders} onSelect={handleSocialLogin} disabled={loading} />
 
             {/* Email/Password Form */}
             <form onSubmit={handleSubmit}>

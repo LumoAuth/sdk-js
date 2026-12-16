@@ -170,3 +170,24 @@ test('web storage keeps carrying tokens, so duplicated tabs share one refresh to
     assert.ok(spy.seen.some((m) => m.type === 'tokens'));
     spy.close(); a.dispose(); b.dispose();
 });
+
+test('a sign-out in tab A revokes the sign-in that tab B holds by itself', async () => {
+    // Memory stores never take tokens from the channel: each tab has a
+    // sign-in, and so a refresh token, of its own.
+    const revoked = [];
+    const own = () => new LumoAuthSession({
+        auth: { ...auth, async revokeToken(token) { revoked.push(token); } },
+        redirectUri: 'https://app.example/callback',
+        storage: memoryStorageAdapter(),
+        crossTab: true,
+    });
+    const a = own(), b = own();
+    await a.adopt({ access_token: 'a', token_type: 'Bearer', expires_in: 3600, refresh_token: 'ra' });
+    await b.adopt({ access_token: 'b', token_type: 'Bearer', expires_in: 3600, refresh_token: 'rb' });
+
+    await a.signOut();
+
+    assert.ok(await until(() => !b.getSnapshot().isSignedIn && revoked.length === 2), 'tab B signs out and revokes');
+    assert.deepEqual([...revoked].sort(), ['ra', 'rb']);
+    a.dispose(); b.dispose();
+});

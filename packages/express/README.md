@@ -119,7 +119,7 @@ Credentials and scopes are explained in the [client README](../client/README.md#
 | `postLoginRedirect` | `string` | `'/'` | Where to go after sign-in when there is no `return_to` |
 | `postLogoutRedirect` | `string` | `'/'` | Where to go after sign-out. A path is resolved against the request's origin. Register the resulting absolute URL as a post-logout redirect URI on the OAuth client. See [Sign-out](#sign-out). |
 | `autoRefresh` | `boolean` | `true` | Refresh the access token when it expires in less than 60 seconds |
-| `endSessionOnLogout` | `boolean` | `true` | On sign-out, revoke the refresh token and end the LumoAuth session. `false` only clears the local session. |
+| `endSessionOnLogout` | `boolean` | `true` | On sign-out, end the LumoAuth session too. `false` signs the person out of this app only. The app's tokens are revoked with both values. |
 | `logoutAllowedOrigins` | `string[]` | none | Other origins whose pages may sign people out with a POST, for example `['https://portal.example.com']`. See [Sign-out](#sign-out). |
 | `scope` | `string` | `'openid profile email'` | OAuth scopes to request. Add `authz:read` if the app lists the user's permissions, or `abac:read` for ABAC checks. The OAuth client must allow them. |
 | `authorizationParams` | object or `(req) => object` | none | More parameters for the authorization request, such as `organization`, `login_hint` or `prompt`. See [Add parameters to the authorization request](#add-parameters-to-the-authorization-request). |
@@ -401,8 +401,17 @@ check. The `sub` claim is the user's LumoAuth id. A check about another subject 
 ### Run behind a proxy
 
 The middleware builds the callback URL from the request's protocol and `Host` header. Behind a
-load balancer or a reverse proxy, call `app.set('trust proxy', true)`. Express then reads the
+load balancer or a reverse proxy, tell Express which proxies it may trust. Express then reads their
 `X-Forwarded-*` headers, and the callback URL matches the one that you registered.
+
+```ts
+app.set('trust proxy', 1);                        // one proxy in front of the app
+app.set('trust proxy', 'loopback, 10.0.0.0/8');   // or the addresses of your proxies
+```
+
+Do not set it to `true`. Express then believes these headers from every client, so anyone can
+choose the host and the address that your app sees. Give the exact number of proxies, and make sure
+that nobody can reach the app without them.
 
 ### Use a custom domain
 
@@ -629,7 +638,7 @@ app.use((err, req, res, next) => {
 |---|---|---|
 | `500 session_middleware_missing` | `express-session` is mounted after LumoAuth, or not at all. | Mount it first. |
 | The callback answers `400 invalid_state` | The session was lost between sign-in and callback. This happens with a new memory store after a restart, a cookie that the browser did not send back, or several servers without a shared store. | Use a shared session store. Check the session cookie's `secure` and `sameSite` settings. |
-| LumoAuth rejects the redirect URI | The callback URL that was built does not match a registered one. This is common behind a proxy. | Set `app.set('trust proxy', true)` and register the exact URL. |
+| LumoAuth rejects the redirect URI | The callback URL that was built does not match a registered one. This is common behind a proxy. | Set `trust proxy` to the number or the addresses of your proxies, as in [Run behind a proxy](#run-behind-a-proxy), and register the exact URL. |
 | `/auth/logout` shows "Do you want to sign out?" | The request came from another site, or the browser sent no `Sec-Fetch-Site` header. | Link to `/auth/logout` from your own pages, or let the person click the button. |
 | A sign-out POST answers `403 forbidden` | Its `Origin` is not your app's origin. Behind a proxy, the app may see another origin than the browser. | Set `trust proxy`. For another origin of yours, add it to `logoutAllowedOrigins`. |
 | After sign-out, the user stays on LumoAuth's "signed out" page | The post-logout address is not registered on the OAuth client. | Register the absolute address, for example `https://app.example.com/` for `postLogoutRedirect: '/'`. |
@@ -669,8 +678,9 @@ address; for any other, it ends its session and shows its own "signed out" page.
 set `app.set('trust proxy', …)` so that the origin comes from `X-Forwarded-Proto` and
 `X-Forwarded-Host`, as Express does for `req.protocol` and `req.host`.
 
-Set `endSessionOnLogout: false` to only clear the local session. A path then stays a local
-redirect.
+Set `endSessionOnLogout: false` to sign the person out of this app only. The route then skips
+the second step: the LumoAuth session stays, and the next sign-in needs no password. The
+refresh token is still revoked. A path stays a local redirect.
 
 The app holds the ID token, so `/auth/logout` ends the LumoAuth session without asking. To keep
 another site from signing people out with a link or a hidden form, the route looks at what the

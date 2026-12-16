@@ -13,21 +13,24 @@ const DOMAIN = 'https://auth.acme.com';
 
 /**
  * Render the provider on the server and report what it hands its children:
- * the context config, and the address that `signUp()` navigates to.
+ * the context config, and the address that `signUp()` navigates to
+ * (`seen.signUp()` resolves to it).
  */
 function render(props) {
     const seen = {};
     function Probe() {
         const ctx = useLumoAuthContext();
         seen.config = ctx.config;
-        // signUp() assigns window.location.href before it awaits anything.
-        globalThis.window = { location: {} };
-        try {
-            void ctx.signUp({ email: 'ada@example.com', password: 'x' });
-            seen.signUpUrl = globalThis.window.location.href;
-        } finally {
-            delete globalThis.window;
-        }
+        seen.signUp = async () => {
+            globalThis.window = { location: {} };
+            try {
+                void ctx.signUp({ email: '', password: '' });
+                for (let i = 0; i < 100 && !globalThis.window.location.href; i++) await new Promise((r) => setTimeout(r, 5));
+                return new URL(globalThis.window.location.href);
+            } finally {
+                delete globalThis.window;
+            }
+        };
         return null;
     }
     renderToString(
@@ -40,22 +43,25 @@ function render(props) {
     return seen;
 }
 
-test('with customDomain, the sign-up page and the config use the domain, without orgId', () => {
+test('with customDomain, the sign-up request and the config use the domain, without orgId', async () => {
     for (const props of [{ customDomain: 'auth.acme.com' }, { customDomain: DOMAIN, orgId: 'acme-corp', domain: BASE }]) {
-        const { config, signUpUrl } = render(props);
-        const page = new URL(signUpUrl);
-        assert.equal(page.origin + page.pathname, `${DOMAIN}/register`);
+        const { config, signUp } = render(props);
+        const page = await signUp();
+        assert.equal(page.origin + page.pathname, `${DOMAIN}/api/v1/oauth/authorize`);
         assert.equal(page.searchParams.get('client_id'), 'spa-1');
+        // The hosted sign-up page, inside an authorization request that comes back.
+        assert.equal(page.searchParams.get('prompt'), 'create');
+        assert.equal(page.searchParams.get('redirect_uri'), 'https://app.example.com/auth/callback');
         assert.equal(config.domain, DOMAIN, 'components link to the origin in use');
         assert.equal(config.customDomain, DOMAIN);
         assert.equal(config.orgId, props.orgId ?? '');
     }
 });
 
-test('without customDomain, the sign-up page is the platform page, as before', () => {
-    const { config, signUpUrl } = render({ domain: `${BASE}/`, orgId: 'acme-corp' });
-    const page = new URL(signUpUrl);
-    assert.equal(page.origin + page.pathname, `${BASE}/orgs/acme-corp/register`);
+test('without customDomain, the sign-up request goes to the organization on the LumoAuth host', async () => {
+    const { config, signUp } = render({ domain: `${BASE}/`, orgId: 'acme-corp' });
+    const page = await signUp();
+    assert.equal(page.origin + page.pathname, `${BASE}/orgs/acme-corp/api/v1/oauth/authorize`);
     assert.equal(config.domain, `${BASE}/`);
     assert.equal(config.customDomain, undefined);
     assert.equal(config.orgId, 'acme-corp');

@@ -93,3 +93,74 @@ test('the MFA row needs the mfa_enabled claim', () => {
     assert.equal(hasMfaStatus({ claims: { mfa_enabled: 'yes' } }), false);
     assert.equal(hasMfaStatus({}), false);
 });
+
+// ─── Contrast (WCAG 2.x AA: 4.5:1 for text of this size) ──────────────
+
+/** The colours of a theme, with `var(--other)` followed. */
+function theme(selector) {
+    const values = Object.fromEntries([...rule(selector).matchAll(/(--la-[a-z-]+): ([^;]+);/g)].map((m) => [m[1], m[2]]));
+    return (name) => {
+        let value = values[name];
+        while (/^var\(/.test(value)) value = values[value.slice(4, -1)];
+        assert.ok(value, `${name} has a value`);
+        return value;
+    };
+}
+
+/** [r, g, b] of a colour, laid over `under` when it is translucent. */
+function rgb(value, under) {
+    if (value.startsWith('#')) return [1, 3, 5].map((i) => parseInt(value.slice(i, i + 2), 16));
+    const [r, g, b, a = 1] = value.match(/[\d.]+/g).map(Number);
+    return [r, g, b].map((c, i) => c * a + (a < 1 ? rgb(under)[i] * (1 - a) : 0));
+}
+
+function contrast(a, b) {
+    const light = (c) => {
+        const [r, g, bl] = c.map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+        return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+    };
+    const [x, y] = [light(a), light(b)].sort((p, q) => q - p);
+    return (x + 0.05) / (y + 0.05);
+}
+
+// Every text colour with the backgrounds that the components put it on.
+const TEXT_PAIRS = [
+    ['--la-text', ['--la-bg', '--la-bg-subtle', '--la-bg-muted', '--la-bg-hover']],
+    ['--la-text-secondary', ['--la-bg', '--la-bg-muted', '--la-badge-muted-bg']], // subtitle, tag, muted badge
+    ['--la-text-muted', ['--la-bg', '--la-bg-subtle']], // divider, password label; placeholder
+    ['--la-primary-text', ['--la-primary', '--la-primary-hover']],
+    ['--la-link', ['--la-bg']],
+    ['--la-danger', ['--la-bg', '--la-danger-bg']],
+    ['--la-success', ['--la-success-bg']],
+    ['--la-badge-success-text', ['--la-badge-success-bg']],
+    ['--la-badge-warning-text', ['--la-badge-warning-bg']],
+];
+
+for (const [name, selector] of [['light', ':root,\n.la-light,\n[data-lumoauth-theme="light"]'], ['dark', '.la-dark,\n[data-lumoauth-theme="dark"]']]) {
+    test(`the ${name} theme: every text pair has a contrast of at least 4.5:1`, () => {
+        const color = theme(selector);
+        const low = [];
+        for (const [text, backgrounds] of TEXT_PAIRS) {
+            for (const background of backgrounds) {
+                const under = color('--la-bg');
+                const ratio = contrast(rgb(color(text), under), rgb(color(background), under));
+                if (ratio < 4.5) low.push(`${text} on ${background}: ${ratio.toFixed(2)}`);
+            }
+        }
+        assert.deepEqual(low, []);
+        // WCAG 1.4.11: 3:1 for the ring that marks the focused control.
+        assert.ok(contrast(rgb(color('--la-border-focus')), rgb(color('--la-bg'))) >= 3);
+    });
+}
+
+test('every control that removes the outline shows a focus ring', () => {
+    for (const name of ['.la-btn', '.la-social-btn', '.la-user-trigger', '.la-dropdown-item']) {
+        assert.match(rule(name), /outline: none;/);
+        assert.match(rule(`${name}:focus-visible`), /2px var\(--la-border-focus\)|4px var\(--la-border-focus\)/);
+    }
+});
+
+test('long role and group names stay inside the profile card', () => {
+    assert.match(rule('.la-profile-tags'), /min-width: 0;/);
+    assert.match(rule('.la-profile-tag'), /max-width: 100%;\s*overflow-wrap: anywhere;/);
+});

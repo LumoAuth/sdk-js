@@ -61,4 +61,6 @@ export type {
     UseMagicLinkReturn,
     UseEmailFirstReturn,
     SignInWithRedirectOptions,
+    SocialProviderOption,
+    CallbackResult,
 } from './types';

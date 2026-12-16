@@ -35,6 +35,9 @@ import {
 const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 /** Do not refetch the issuer's keys for unknown `kid`s more often than this. */
 const JWKS_REFETCH_INTERVAL_MS = 30_000;
+
+/** How long a best-effort token revocation waits for an answer. */
+const REVOKE_TIMEOUT_MS = 5_000;
 /** JWT claims of a JARM response that are not authorization response parameters. */
 const JARM_JWT_CLAIMS = ['aud', 'exp', 'iat', 'nbf', 'jti'];
 /** RFC 9101 §10.8 media type of a request object. */
@@ -873,7 +876,7 @@ export class AuthModule {
     }
 
     /** The issuer's key with this `kid`: cached, read again once for an unknown one (at most every 30 s). */
-    private async issuerKey(kid: string): Promise<JsonWebKey | undefined> {
+    protected async issuerKey(kid: string): Promise<JsonWebKey | undefined> {
         if (!this.issuerKeys) this.issuerKeys = { keys: await this.fetchIssuerKeys(), missRefetchAt: 0 };
         const find = () => this.issuerKeys?.keys.find((k) => (k as { kid?: unknown }).kid === kid);
         let jwk = find();
@@ -1430,13 +1433,27 @@ export class AuthModule {
      * `client_id`, and `client_secret` when one is given. Revoking a refresh
      * token also revokes the access tokens issued with it.
      *
-     * Best-effort: network errors and error replies are ignored.
+     * On sign-out, revoke the refresh token: revoking an access token leaves
+     * the refresh token usable.
+     *
+     * Best-effort: network errors, error replies and no answer within
+     * `timeoutMs` (default 5000) are ignored, so a sign-out that awaits this
+     * call always goes on. `keepalive` lets the browser finish the request
+     * when the page goes away.
      */
     async revokeToken(
         token: string,
         accessToken?: string,
-        options: { clientSecret?: string; clientAuth?: ClientAuthentication; tokenTypeHint?: 'access_token' | 'refresh_token' } = {},
+        options: {
+            clientSecret?: string;
+            clientAuth?: ClientAuthentication;
+            tokenTypeHint?: 'access_token' | 'refresh_token';
+            timeoutMs?: number;
+            keepalive?: boolean;
+        } = {},
     ): Promise<void> {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? REVOKE_TIMEOUT_MS);
         try {
             await this.sendForm(
                 this.routeUrl('oauth.revoke'),
@@ -1455,10 +1472,12 @@ export class AuthModule {
                     return { body, headers };
                 },
                 'Token revocation',
-                {},
+                { signal: controller.signal, keepalive: options.keepalive },
             );
         } catch {
             // Best-effort revocation — don't throw
+        } finally {
+            clearTimeout(timer);
         }
     }
 
@@ -1718,7 +1737,7 @@ export class AuthModule {
         url: string,
         build: () => Promise<{ body: URLSearchParams; headers: Record<string, string> }>,
         what: string,
-        options: { dpop?: boolean | DpopProofProvider; signal?: AbortSignal; redirect?: RequestRedirect },
+        options: { dpop?: boolean | DpopProofProvider; signal?: AbortSignal; redirect?: RequestRedirect; keepalive?: boolean },
     ): Promise<Response> {
         const init = async (): Promise<RequestInit> => {
             const { body, headers } = await build();
@@ -1728,6 +1747,7 @@ export class AuthModule {
                 body,
                 ...(options.signal ? { signal: options.signal } : {}),
                 ...(options.redirect ? { redirect: options.redirect } : {}),
+                ...(options.keepalive ? { keepalive: true } : {}),
             };
         };
         const signer = typeof options.dpop === 'object' ? options.dpop : options.dpop ? this.dpop : undefined;

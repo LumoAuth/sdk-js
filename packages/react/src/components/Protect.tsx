@@ -2,6 +2,7 @@ import React from 'react';
 import { usePermission, useZanzibar, useAbac } from '../hooks';
 import { useLumoAuthContext } from '../provider';
 import type { LumoAuthUser, ProtectProps } from '../types';
+import { resolveZanzibarSubject } from '../utils/zanzibar';
 
 // ─── Protect Component ────────────────────────────────────────────────
 
@@ -113,21 +114,7 @@ function ProtectWithPermission({
     return <>{children}</>;
 }
 
-/**
- * The Zanzibar subject for a `<Protect zanzibar>` check: the explicit
- * `subject` when given, else `user:<sub>` of the signed-in user. `null` when
- * there is no subject to ask about (nobody is signed in).
- *
- * @internal Exported for tests.
- */
-export function resolveZanzibarSubject(
-    explicit: string | undefined,
-    user: Pick<LumoAuthUser, 'id' | 'sub'> | null | undefined,
-): string | null {
-    if (explicit) return explicit;
-    const sub = user?.sub || user?.id;
-    return sub ? `user:${sub}` : null;
-}
+export { resolveZanzibarSubject };
 
 /** @internal Exported for tests. */
 export function ProtectWithZanzibar({

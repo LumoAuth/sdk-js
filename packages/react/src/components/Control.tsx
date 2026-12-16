@@ -9,6 +9,7 @@ import type {
     RedirectToSignInProps,
 } from '../types';
 import { sanitizeRedirectUrl } from '../utils/url';
+import { Activator } from './Activator';
 
 // ─── SignedIn ─────────────────────────────────────────────────────────
 
@@ -61,7 +62,7 @@ export function SignedOut({ children }: SignedOutProps) {
  * ```
  */
 export function SignInButton({ children, signInUrl, className }: SignInButtonProps) {
-    const { signIn, authStrategy, config } = useLumoAuthContext();
+    const { signIn, authStrategy } = useLumoAuthContext();
 
     const handleClick = () => {
         if (authStrategy === 'pkce') {
@@ -69,16 +70,12 @@ export function SignInButton({ children, signInUrl, className }: SignInButtonPro
         } else if (signInUrl) {
             window.location.href = sanitizeRedirectUrl(signInUrl);
         } else {
-            window.location.href = sanitizeRedirectUrl(config.afterSignInUrl || '/sign-in');
+            window.location.href = '/sign-in';
         }
     };
 
     if (children) {
-        return (
-            <span onClick={handleClick} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') handleClick(); }}>
-                {children}
-            </span>
-        );
+        return <Activator onActivate={handleClick}>{children}</Activator>;
     }
 
     return (
@@ -101,19 +98,12 @@ export function SignInButton({ children, signInUrl, className }: SignInButtonPro
  * ```
  */
 export function SignUpButton({ children, signUpUrl, className }: SignUpButtonProps) {
-    const { config } = useLumoAuthContext();
-
     const handleClick = () => {
-        const url = signUpUrl || config.afterSignUpUrl || '/sign-up';
-        window.location.href = sanitizeRedirectUrl(url);
+        window.location.href = sanitizeRedirectUrl(signUpUrl || '/sign-up');
     };
 
     if (children) {
-        return (
-            <span onClick={handleClick} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') handleClick(); }}>
-                {children}
-            </span>
-        );
+        return <Activator onActivate={handleClick}>{children}</Activator>;
     }
 
     return (
@@ -144,11 +134,7 @@ export function SignOutButton({ children, afterSignOutUrl, className }: SignOutB
     };
 
     if (children) {
-        return (
-            <span onClick={handleClick} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') handleClick(); }}>
-                {children}
-            </span>
-        );
+        return <Activator onActivate={handleClick}>{children}</Activator>;
     }
 
     return (

@@ -12,7 +12,9 @@ import { goAfterSignIn, sanitizeRedirectUrl } from '../utils/url';
  * Automatically:
  * 1. Parses the authorization code and state from the URL
  * 2. Exchanges the code for tokens using the PKCE verifier
- * 3. Redirects to `afterSignInUrl` on success
+ * 3. Goes to the page that the sign-in asked for (`afterSignInUrl` of
+ *    `<SignIn>`, `afterSignUpUrl` of `<SignUp>`), otherwise to the
+ *    `afterSignInUrl` given here, otherwise to the provider's
  *
  * @example
  * ```tsx
@@ -39,9 +41,9 @@ export function AuthCallback({
         let cancelled = false;
 
         handleCallback()
-            .then(() => {
+            .then((result) => {
                 if (cancelled || typeof window === 'undefined') return;
-                goAfterSignIn(sanitizeRedirectUrl(resolvedAfterSignInUrl), {
+                goAfterSignIn(sanitizeRedirectUrl(result?.afterSignInUrl || resolvedAfterSignInUrl), {
                     navigate,
                     tokensSurviveReload: config.tokensSurviveReload,
                 });

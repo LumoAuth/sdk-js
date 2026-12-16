@@ -576,8 +576,9 @@ const client = new LumoAuth({ baseUrl, orgId: 'acme-corp', token: () => session.
 // React to changes
 const unsubscribe = session.subscribe(() => render(session.getSnapshot()));
 
-// Sign out locally
-await session.clearSession();
+// Sign out: clear the tokens in every tab and revoke them
+const { idToken } = await session.signOut();
+location.assign(auth.buildEndSessionUrl({ idTokenHint: idToken ?? undefined, postLogoutRedirectUri: `${location.origin}/` }));
 ```
 
 | Member | What it does |
@@ -587,7 +588,8 @@ await session.clearSession();
 | `refresh()` | Refreshes now. Callers that run at the same time share one request. |
 | `adopt(tokenResponse)` | Stores tokens that you obtained elsewhere, such as from a code exchange |
 | `buildAuthorizationUrl(extraParams?)` | Builds the PKCE URL with the session's redirect URI and scope |
-| `clearSession(error?, { broadcast?, emit? })` | Drops the tokens and tells other tabs |
+| `signOut({ emit? })` | Drops the tokens, tells other tabs, and revokes the refresh token, which also ends the access tokens of the sign-in. Returns the dropped tokens. An error or a missing answer never keeps the user signed in. |
+| `clearSession(error?, { broadcast?, emit? })` | Drops the tokens and tells other tabs. They stay valid at LumoAuth. |
 | `subscribe(listener)` / `getSnapshot()` | Store interface; works with React's `useSyncExternalStore` |
 | `getTokens()` | The stored tokens |
 | `dispose()` | Stops timers and listeners |
@@ -596,9 +598,10 @@ await session.clearSession();
 `'authenticated'` or `'unauthenticated'`. `error` says why the last step failed, for example
 `'refresh_failed'`.
 
-`clearSession()` clears local state only. To end the LumoAuth session too, send the browser to
-the organization's logout endpoint, `/orgs/{orgId}/api/v1/oauth/logout`, with
-`post_logout_redirect_uri` and `id_token_hint`. `@lumoauth/react` does this in `signOut()`.
+`signOut()` does not end the LumoAuth session of the browser. Send the browser to
+`auth.buildEndSessionUrl()` for that, as in the example. Otherwise the next sign-in needs no
+password. `@lumoauth/react` does both in `signOut()`. With the cookie adapter, your server revokes
+the tokens: send the browser to its logout route instead.
 
 ### Choose where tokens are stored
 
@@ -897,7 +900,7 @@ Every request and response also has a Zod schema, exported with its type, such a
 | | `clientAttestationAuth({ attestation, instanceKey, … })` | a `clientAuth` value: a new proof per request | as above |
 | | `deviceAuthorization({ scope?, resource?, authorizationDetails?, clientId?, clientAuth? })` | `{ deviceCode, userCode, verificationUri, verificationUriComplete?, expiresIn, interval, raw }` | `orgId`, `clientId`, the device code grant |
 | | `pollDeviceToken(deviceCode, { interval?, expiresIn?, signal?, clientAuth? })` | `TokenResponse` | as above |
-| | `revokeToken(token, accessToken?, { clientSecret?, clientAuth?, tokenTypeHint? })` | `void` | `orgId`, `clientId` |
+| | `revokeToken(token, accessToken?, { clientSecret?, clientAuth?, tokenTypeHint?, timeoutMs?, keepalive? })` | `void` | `orgId`, `clientId`. Revoke the refresh token to end a sign-in; a revoked access token leaves it usable. Never throws, and waits at most `timeoutMs` (5000) |
 | | `getUserInfo(accessToken, { tokenType? })` | `UserInfo` | `orgId`; `tokenType: 'DPoP'` sends a proof (needs `dpop` in the configuration) |
 | | `checkEmailExists(email)` | `EmailCheckResult` | `orgId`, `clientId` |
 | | `requestMagicLink({ email, returnTo?, captchaToken? })` | `{ sent: true }` | `orgId`, `clientId` |

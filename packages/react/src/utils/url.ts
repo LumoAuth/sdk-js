@@ -18,9 +18,12 @@ export function sanitizeRedirectUrl(url: string | null | undefined, defaultUrl =
         // Test if the URL is absolute
         const parsedUrl = new URL(sanitizedUrl, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
 
-        // Allow relative URLs starting with / (but not // which is protocol-relative)
+        // Allow relative URLs starting with / (but not // which is
+        // protocol-relative). The origin is compared as the browser reads it:
+        // it takes `/\host` for `//host`.
         if (sanitizedUrl.startsWith('/') && !sanitizedUrl.startsWith('//')) {
-            return sanitizedUrl;
+            const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+            return parsedUrl.origin === new URL(base).origin ? sanitizedUrl : defaultUrl;
         }
 
         // Block dangerous schemes

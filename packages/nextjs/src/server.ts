@@ -9,6 +9,8 @@ export { auth, currentUser, protectPage, type AuthObject } from './auth';
 export { createRouteHandler } from './route-handler';
 export { lumoAuthMiddleware, type MiddlewareOptions } from './middleware';
 export { resolveConfig, type LumoAuthNextConfig } from './config';
+export type { LoginLinkParam, SignInParams } from './authorization-params';
+export { SIGN_IN_ERROR_PARAM, type SignInErrorCode } from './sign-in-error';
 // FAPI 2: a DPoP signer for the `dpop` option (Web Crypto, also on the edge runtime),
 // and the session fetch behind auth().fetch().
 export { WebCryptoDpopSigner, type AuthorizationDetail, type ClientAuthentication } from '@lumoauth/shared';

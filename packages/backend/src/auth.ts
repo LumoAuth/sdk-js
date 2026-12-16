@@ -5,10 +5,13 @@ import {
     LumoAuthValidationError,
     TOKEN_TYPES,
     checkClientAuthentication,
+    decodeJws,
+    isJwsAlgorithm,
     oauthErrorFromResponse,
     pollTokenEndpoint,
     readJsonBody,
     scopeParameter,
+    verifyJwsSignature,
     type JwsAlgorithm,
     type AuthModuleConfig,
     type ClientAttestationHeaders,
@@ -21,6 +24,7 @@ import {
     type TokenResponse,
     type TokenType,
 } from '@lumoauth/shared';
+import { IdTokenError, checkIdTokenClaims, type IdTokenClaims, type VerifyIdTokenOptions } from './id-token';
 import { signingAlgorithm, toJwsPrivateKey, type ServerSigningKey } from './keys';
 
 const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
@@ -254,8 +258,8 @@ export interface PollBackchannelTokenOptions extends TokenPollingOptions, Confid
 /**
  * `lumo.auth` of `@lumoauth/backend`: the OAuth calls of `AuthModule`, plus
  * the two that need the application's client secret and therefore run only
- * on a server: the client credentials grant and token introspection. Both
- * authenticate with the backend's `clientId` and `clientSecret`
+ * on a server: the client credentials grant and token introspection, and the
+ * check of an ID token. Those two authenticate with the backend's `clientId` and `clientSecret`
  * (`client_secret_post`), never with the `secretKey` API key.
  */
 export class BackendAuthModule extends AuthModule {
@@ -275,6 +279,73 @@ export class BackendAuthModule extends AuthModule {
         return this.defaultClientSecret
             ? { method: 'client_secret_post', clientSecret: this.defaultClientSecret }
             : { method: 'none' };
+    }
+
+    /**
+     * Verify the `id_token` of a sign-in and return its claims. Do it before
+     * you read who signed in from it, and always when the token came through
+     * a browser or another service.
+     *
+     * Checks the signature against the organization's keys (found through its
+     * discovery document, cached, and read again for an unknown `kid`),
+     * `alg` (RS*, PS* and ES* only; never `none` or HMAC), `typ` (an access
+     * token or a logout token is refused), `iss`, `aud` = the client ID,
+     * `azp`, `sub`, `exp`, `iat` and, when given, `nonce` (OpenID Connect
+     * Core 1.0 §3.1.3.7).
+     *
+     * An ID token says who signed in to YOUR application. It is not an access
+     * token; an API verifies access tokens (`@lumoauth/agent`,
+     * `@lumoauth/express`).
+     *
+     * @throws {IdTokenError} when the token is refused; `code` says why, and
+     *   `TOKEN_KEYS_UNAVAILABLE` means that the keys could not be read.
+     * @throws {LumoAuthConfigError} without a client ID, or with an empty `nonce`.
+     *
+     * @example
+     * ```ts
+     * const tokens = await lumo.auth.exchangeCodeForTokens({ code, codeVerifier, redirectUri });
+     * const { sub, email } = await lumo.auth.verifyIdToken(tokens.id_token!, { nonce: session.nonce });
+     * ```
+     */
+    async verifyIdToken(token: string, options: VerifyIdTokenOptions = {}): Promise<IdTokenClaims> {
+        const clientId = options.clientId ?? this.clientId;
+        if (!clientId) throw new LumoAuthConfigError('verifyIdToken() needs the clientId: it is the aud of the ID token.');
+        const { nonce } = options;
+        if ('nonce' in options && (typeof nonce !== 'string' || nonce === '')) {
+            // A lost session value, not "no nonce".
+            throw new LumoAuthConfigError('verifyIdToken(): nonce must be the value that you sent with the sign-in.');
+        }
+
+        const parts = decodeJws(token);
+        if (!parts) throw new IdTokenError('The ID token is not a compact JWS.', 'ID_TOKEN_MALFORMED');
+        const { typ, alg, kid, crit } = parts.header;
+        if (typ !== undefined && !(typeof typ === 'string' && typ.toLowerCase() === 'jwt')) {
+            // at+jwt is an access token, logout+jwt a logout token: both can
+            // carry this client's ID as their aud.
+            throw new IdTokenError('This is not an ID token (typ).', 'ID_TOKEN_WRONG_TYPE');
+        }
+        if (crit !== undefined) throw new IdTokenError('The ID token uses an extension that is not supported (crit).', 'ID_TOKEN_MALFORMED');
+        if (!isJwsAlgorithm(alg)) throw new IdTokenError('The algorithm of the ID token is not accepted (RS*, PS* and ES* only).', 'ID_TOKEN_BAD_ALG');
+
+        let jwk: JsonWebKey | undefined;
+        try {
+            jwk = typeof kid === 'string' && kid !== '' ? await this.issuerKey(kid) : undefined;
+        } catch (error) {
+            throw new IdTokenError("The organization's signing keys could not be read.", 'TOKEN_KEYS_UNAVAILABLE', error);
+        }
+        if (!jwk) throw new IdTokenError('The organization has no key with the kid of the ID token.', 'TOKEN_UNKNOWN_KEY');
+        if (jwk.kty !== (alg.startsWith('ES') ? 'EC' : 'RSA') || (jwk.alg !== undefined && jwk.alg !== alg)) {
+            throw new IdTokenError(`The signing key does not fit the algorithm ${alg}.`, 'ID_TOKEN_BAD_ALG');
+        }
+        if (!(await verifyJwsSignature(parts, jwk, alg))) {
+            throw new IdTokenError('The signature of the ID token does not verify.', 'ID_TOKEN_BAD_SIGNATURE');
+        }
+        return checkIdTokenClaims(parts.payload, {
+            issuer: this.address.issuer,
+            clientId,
+            nonce,
+            clockSkew: options.clockSkew ?? 60,
+        });
     }
 
     /**

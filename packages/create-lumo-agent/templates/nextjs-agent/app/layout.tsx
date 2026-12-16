@@ -1,5 +1,4 @@
 import type { ReactNode } from 'react';
-import { Providers } from './providers';
 
 export const metadata = {
   title: '{{projectName}} · LumoAuth agent',
@@ -18,7 +17,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           minHeight: '100vh',
         }}
       >
-        <Providers>{children}</Providers>
+        {children}
       </body>
     </html>
   );

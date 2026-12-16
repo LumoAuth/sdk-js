@@ -89,9 +89,17 @@ export interface LumoAuthProviderProps {
      * The application must also be allowed to request each scope.
      */
     scope?: string;
-    /** URL to redirect after sign-in (defaults to current page) */
+    /**
+     * Where `<AuthCallback>` goes after a sign-in that did not name a page
+     * itself (`<SignIn afterSignInUrl>`, `signInWithRedirect({ afterSignInUrl })`).
+     * A path or an address of your app's origin; another origin is not used.
+     * @default '/'
+     */
     afterSignInUrl?: string;
-    /** URL to redirect after sign-up */
+    /**
+     * Where a person goes after `<SignUp>` or `signUp()`, unless those name a
+     * page. Without it, the same as after a sign-in.
+     */
     afterSignUpUrl?: string;
     /** URL to redirect after sign-out (defaults to "/") */
     afterSignOutUrl?: string;
@@ -139,7 +147,11 @@ export interface AppearanceProps {
 // ─── Component Props ──────────────────────────────────────────────────
 
 export interface SignInProps {
-    /** URL to redirect after successful sign-in */
+    /**
+     * Where to go after this sign-in: a path or an address of your app's
+     * origin (another origin is not used). It wins over the `afterSignInUrl`
+     * of `<AuthCallback>` and of the provider, which are the defaults.
+     */
     afterSignInUrl?: string;
     /** URL for the sign-up link */
     signUpUrl?: string;
@@ -163,12 +175,24 @@ export interface SignInProps {
      *
      * Recognised icons: `google`, `github`, `microsoft`, `apple`. Any other
      * value renders with a label and no icon.
+     *
+     * The button says "Continue with" and the provider's name. Give a
+     * `label` for a connection of your own, for example
+     * `{ provider: 'oidc', label: 'Acme' }`: the page cannot read the name
+     * that the connection has in the portal.
      */
-    socialProviders?: string[];
+    socialProviders?: SocialProviderOption[];
 }
 
+/** One button of `<SignIn socialProviders>`: the provider's key, or the key with the name to show. */
+export type SocialProviderOption = string | { provider: string; label?: string };
+
 export interface SignUpProps {
-    /** URL to redirect after successful sign-up */
+    /**
+     * Where to go after this sign-up: a path or an address of your app's
+     * origin (another origin is not used). Defaults to the provider's
+     * `afterSignUpUrl`, then to the page after a sign-in.
+     */
     afterSignUpUrl?: string;
     /** URL for the sign-in link */
     signInUrl?: string;
@@ -207,7 +231,10 @@ export interface ProtectProps {
 }
 
 export interface AuthCallbackProps {
-    /** URL to redirect after successful authentication (defaults to afterSignInUrl) */
+    /**
+     * Where to go after a sign-in that did not name a page itself. Defaults
+     * to the provider's `afterSignInUrl`, then `/`.
+     */
     afterSignInUrl?: string;
     /**
      * Go to the page after sign-in with your router, for example
@@ -362,6 +389,13 @@ export interface TokenState {
 /** Options of `signInWithRedirect()`, sent as authorization request parameters. */
 export interface SignInWithRedirectOptions {
     /**
+     * Where to go after this sign-in: a path or an address of your app's
+     * origin (another origin is not used). It stays in this tab and is not
+     * sent to LumoAuth. Defaults to the `afterSignInUrl` of `<AuthCallback>`,
+     * then of the provider.
+     */
+    afterSignInUrl?: string;
+    /**
      * `login_hint`: the address (or username) to fill in on the sign-in page,
      * for example the one that your own form collected.
      */
@@ -400,6 +434,12 @@ export interface SignInWithRedirectOptions {
     authorizationDetails?: AuthorizationDetail[];
 }
 
+/** What `handleCallback()` resolves to. */
+export interface CallbackResult {
+    /** The page that this sign-in or sign-up asked to end on, when it named one. */
+    afterSignInUrl?: string;
+}
+
 export interface LumoAuthContextValue extends AuthState {
     /**
      * Sign in.
@@ -415,24 +455,33 @@ export interface LumoAuthContextValue extends AuthState {
      */
     signInWithRedirect: (options?: SignInWithRedirectOptions) => void;
     /** Sign in with a social provider using PKCE. */
-    signInWithSocial: (provider: string) => void;
-    /** Sign up with email, password, and optional name (password mode only). */
+    signInWithSocial: (provider: string, options?: { afterSignInUrl?: string }) => void;
+    /**
+     * Sign up. In PKCE mode this opens the hosted sign-up page, and the new
+     * account comes back to the app signed in, on `afterSignUpUrl`; the first
+     * argument is not used. Password mode has no sign-up and throws.
+     */
     signUp: (params: {
         email: string;
         password: string;
         firstName?: string;
         lastName?: string;
-    }) => Promise<void>;
+    }, options?: { afterSignUpUrl?: string }) => Promise<void>;
     /**
-     * Sign out the current user. Revokes the access token, clears local
-     * tokens, and redirects the browser through the OIDC RP-initiated
-     * logout endpoint so the IdP session cookie is also invalidated.
+     * Sign out the current user, in every tab. Clears the local tokens,
+     * revokes the refresh token (which also ends the access tokens of the
+     * sign-in), and redirects the browser through the OIDC RP-initiated
+     * logout endpoint so the IdP session cookie is also invalidated. A
+     * revocation that fails does not stop the sign-out.
      */
     signOut: (options?: { afterSignOutUrl?: string }) => Promise<void>;
     /** Get the current access token (refreshes if expired) */
     getToken: () => Promise<string | null>;
-    /** Handle the OAuth callback — exchange code for tokens */
-    handleCallback: () => Promise<void>;
+    /**
+     * Handle the OAuth callback — exchange code for tokens. The result names
+     * the page that the sign-in asked to end on; your callback page goes there.
+     */
+    handleCallback: () => Promise<CallbackResult>;
     /**
      * Ask for a sign-in link to be mailed to the address. Resolves when the
      * server accepted the request (it answers the same whether or not the
@@ -452,6 +501,8 @@ export interface LumoAuthContextValue extends AuthState {
      * Used to implement email-first login flows.
      */
     checkEmail: (email: string) => Promise<EmailCheckResult>;
+    /** `true` when someone is signed in but the profile (`user`) could not be loaded. */
+    userFailed?: boolean;
     /** The authentication strategy in use */
     authStrategy: 'pkce' | 'password';
     /** Provider configuration */

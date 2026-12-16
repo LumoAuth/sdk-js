@@ -23,8 +23,9 @@ function getPasswordStrength(password: string): { score: number; label: string }
 /**
  * Drop-in sign-up/registration component.
  *
- * - **PKCE mode (default):** Renders a button that redirects to the
- *   LumoAuth hosted registration page.
+ * - **PKCE mode (default):** Renders a button that opens the LumoAuth
+ *   hosted registration page. The new account comes back to the app signed
+ *   in, on `afterSignUpUrl`.
  *
  * - **Password mode:** Renders the inline registration form with
  *   password strength indicator.
@@ -68,7 +69,7 @@ export function SignUp({
                 <button
                     type="button"
                     className="la-btn la-btn-primary"
-                    onClick={() => signUp({ email: '', password: '' })}
+                    onClick={() => signUp({ email: '', password: '' }, { afterSignUpUrl })}
                 >
                     Create account
                 </button>

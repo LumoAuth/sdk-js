@@ -1,13 +1,14 @@
 import { createContext, useContext, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { defaultMagicLinkReturnTo, takeMagicLinkContinue } from './utils/magicLink';
+import { goAfterSignIn, sanitizeRedirectUrl } from './utils/url';
 import { LumoAuthSession, type EmailCheckResult } from '@lumoauth/client';
 import { AuthModule, LumoAuthAddress } from '@lumoauth/client';
 import type {
     LumoAuthProviderProps,
     LumoAuthContextValue,
     AuthState,
+    CallbackResult,
     LumoAuthUser,
-    TokenState,
     SignInWithRedirectOptions,
 } from './types';
 import { injectStyles } from './styles';
@@ -40,12 +41,18 @@ type AuthAction =
 
 const PKCE_VERIFIER_KEY = 'lumoauth_pkce_verifier';
 const PKCE_STATE_KEY = 'lumoauth_pkce_state';
+/** The page that one sign-in or sign-up asked to end on. */
+const AFTER_SIGN_IN_KEY = 'lumoauth_after_sign_in';
 
-function savePkceParams(codeVerifier: string, state: string): void {
+function savePkceParams(codeVerifier: string, state: string, afterSignInUrl?: string): void {
     try {
         if (typeof window !== 'undefined') {
             sessionStorage.setItem(PKCE_VERIFIER_KEY, codeVerifier);
             sessionStorage.setItem(PKCE_STATE_KEY, state);
+            // Only an address of this app is kept; another one counts as not set.
+            const target = typeof afterSignInUrl === 'string' ? sanitizeRedirectUrl(afterSignInUrl, '') : '';
+            if (target) sessionStorage.setItem(AFTER_SIGN_IN_KEY, target);
+            else sessionStorage.removeItem(AFTER_SIGN_IN_KEY);
         }
     } catch {
         // Ignore
@@ -66,11 +73,21 @@ function loadPkceParams(): { codeVerifier: string | null; state: string | null }
     return { codeVerifier: null, state: null };
 }
 
+function loadAfterSignInUrl(): string | undefined {
+    try {
+        // Checked again: any script of the page can write the storage.
+        return sanitizeRedirectUrl(sessionStorage.getItem(AFTER_SIGN_IN_KEY), '') || undefined;
+    } catch {
+        return undefined;
+    }
+}
+
 function clearPkceParams(): void {
     try {
         if (typeof window !== 'undefined') {
             sessionStorage.removeItem(PKCE_VERIFIER_KEY);
             sessionStorage.removeItem(PKCE_STATE_KEY);
+            sessionStorage.removeItem(AFTER_SIGN_IN_KEY);
         }
     } catch {
         // Ignore
@@ -157,11 +174,18 @@ export function LumoAuthProvider({
 }: LumoAuthProviderProps) {
     if (authStrategy === 'password') warnPasswordStrategyOnce();
 
+    // The default store (sessionStorage) survives a reload; memory does not.
+    const tokensSurviveReload = storage?.survivesReload !== false;
+
     const [user, setUser] = useState<LumoAuthUser | null>(null);
-    const tokensRef = useRef<TokenState>({ accessToken: null, refreshToken: null, expiresAt: null, idToken: null });
+    const [userFailed, setUserFailed] = useState(false);
+    const signingOutRef = useRef<ReturnType<LumoAuthSession['signOut']> | null>(null);
     const callbackHandledRef = useRef(false);
     const magicLinkContinueRef = useRef(false);
-    const callbackInflightRef = useRef<{ code: string; promise: Promise<void> } | null>(null);
+    const callbackInflightRef = useRef<{ code: string; promise: Promise<CallbackResult> } | null>(null);
+    // A callback page (<AuthCallback> or the app's own) took over the callback
+    // and goes to the next page itself.
+    const callbackOwnedRef = useRef(false);
 
     // Inject styles once
     useEffect(() => { injectStyles(); }, []);
@@ -204,16 +228,9 @@ export function LumoAuthProvider({
                 redirectUri: resolvedRedirectUri,
                 storage,
                 crossTab,
-                // Mirror the store's tokens into the ref the flow code below
-                // still reads, so signOut can build id_token_hint and the
-                // callback path can inspect what was persisted.
-                onTokens: (t) => {
-                    tokensRef.current = {
-                        accessToken: t.accessToken,
-                        refreshToken: t.refreshToken,
-                        idToken: t.idToken,
-                        expiresAt: t.expiresAt,
-                    };
+                // A new session: its sign-out is a new one.
+                onTokens: () => {
+                    signingOutRef.current = null;
                 },
             }),
         [authModule, resolvedRedirectUri, storage, crossTab],
@@ -261,11 +278,6 @@ export function LumoAuthProvider({
     // Token lifetime — persistence, refresh scheduling, single-flight refresh,
     // and cross-tab coordination — is owned by LumoAuthSession in
     // @lumoauth/client. This provider only binds it to React.
-    const refreshAccessToken = useCallback(
-        (): Promise<string | null> => session.refresh(),
-        [session],
-    );
-
     const getToken = useCallback(
         (): Promise<string | null> => session.getToken(),
         [session],
@@ -274,6 +286,7 @@ export function LumoAuthProvider({
     // ── Sign In with Redirect (PKCE) ─────────────────────────────────
 
     const signInWithRedirect = useCallback((options?: SignInWithRedirectOptions) => {
+        const afterUrl = options?.afterSignInUrl;
         authModule.buildAuthorizationUrl({
             redirectUri: resolvedRedirectUri,
             scope,
@@ -281,7 +294,7 @@ export function LumoAuthProvider({
             // Only a list counts: as a click handler, options is an event.
             ...(Array.isArray(options?.authorizationDetails) ? { authorizationDetails: options.authorizationDetails } : {}),
         }).then(({ url, codeVerifier, state: stateParam }) => {
-            savePkceParams(codeVerifier, stateParam);
+            savePkceParams(codeVerifier, stateParam, afterUrl);
             if (typeof window !== 'undefined') {
                 window.location.href = url;
             }
@@ -290,13 +303,14 @@ export function LumoAuthProvider({
 
     // ── Sign In with Social (PKCE) ───────────────────────────────────
 
-    const signInWithSocial = useCallback((provider: string) => {
+    const signInWithSocial = useCallback((provider: string, options?: { afterSignInUrl?: string }) => {
+        const afterUrl = options?.afterSignInUrl;
         authModule.buildAuthorizationUrl({
             redirectUri: resolvedRedirectUri,
             scope,
             extraParams: { provider },
         }).then(({ url, codeVerifier, state: stateParam }) => {
-            savePkceParams(codeVerifier, stateParam);
+            savePkceParams(codeVerifier, stateParam, afterUrl);
             if (typeof window !== 'undefined') {
                 window.location.href = url;
             }
@@ -340,8 +354,8 @@ export function LumoAuthProvider({
 
     // ── Handle OAuth Callback (PKCE) ─────────────────────────────────
 
-    const handleCallback = useCallback(async () => {
-        if (typeof window === 'undefined') return;
+    const runCallback = useCallback(async (): Promise<CallbackResult> => {
+        if (typeof window === 'undefined') return {};
 
         const params = new URLSearchParams(window.location.search);
         const code = params.get('code');
@@ -353,7 +367,7 @@ export function LumoAuthProvider({
             return callbackInflightRef.current.promise;
         }
 
-        const promise = (async () => {
+        const promise = (async (): Promise<CallbackResult> => {
             const returnedState = params.get('state');
             const error = params.get('error');
             const errorDescription = params.get('error_description');
@@ -384,6 +398,7 @@ export function LumoAuthProvider({
             }
 
             dispatch({ type: 'LOADING' });
+            const afterUrl = loadAfterSignInUrl();
 
             try {
                 const data = await authModule.exchangeCodeForTokens({
@@ -398,6 +413,7 @@ export function LumoAuthProvider({
 
                 const user = await fetchUser(data.access_token);
                 dispatch({ type: 'AUTHENTICATED', user });
+                return afterUrl ? { afterSignInUrl: afterUrl } : {};
             } catch (err) {
                 clearPkceParams();
                 dispatch({ type: 'ERROR', error: err instanceof Error ? err.message : 'Token exchange failed' });
@@ -417,9 +433,14 @@ export function LumoAuthProvider({
         return promise;
     }, [authModule, resolvedRedirectUri, fetchUser, session, dispatch]);
 
+    const handleCallback = useCallback((): Promise<CallbackResult> => {
+        callbackOwnedRef.current = true;
+        return runCallback();
+    }, [runCallback]);
+
     // ── Sign Up ──────────────────────────────────────────────────────
 
-    // `params` is intentionally unused: PKCE mode redirects to the hosted
+    // `params` is intentionally unused: PKCE mode opens the hosted
     // registration page, and password mode throws (no JSON registration
     // endpoint exists — see below). The signature is kept so the call site
     // does not change when Phase 4 adds inline registration.
@@ -428,19 +449,15 @@ export function LumoAuthProvider({
         password: string;
         firstName?: string;
         lastName?: string;
-    }) => {
+    }, options?: { afterSignUpUrl?: string }) => {
         if (authStrategy === 'pkce') {
-            // In PKCE mode, redirect to hosted signup page
-            const signUpUrl = `${address.page('register')}?` +
-                new URLSearchParams({
-                    client_id: clientId,
-                    redirect_uri: resolvedRedirectUri,
-                    response_type: 'code',
-                    scope,
-                }).toString();
-            if (typeof window !== 'undefined') {
-                window.location.href = signUpUrl;
-            }
+            // An authorization request that opens the hosted sign-up page
+            // (`prompt=create`), so that the new account comes back to this
+            // app signed in. A link to the page alone ended at LumoAuth.
+            signInWithRedirect({
+                prompt: 'create',
+                afterSignInUrl: options?.afterSignUpUrl || afterSignUpUrl,
+            });
             return;
         }
 
@@ -465,7 +482,7 @@ export function LumoAuthProvider({
             `registration page (${address.page('register')}), ` +
             'or set authStrategy: "pkce".',
         );
-    }, [authStrategy, address, clientId, resolvedRedirectUri, scope, signIn]);
+    }, [authStrategy, address, afterSignUpUrl, signInWithRedirect, dispatch]);
 
     // ── Magic Link ───────────────────────────────────────────────────
 
@@ -494,16 +511,10 @@ export function LumoAuthProvider({
     // ── Sign Out ─────────────────────────────────────────────────────
 
     const signOut = useCallback(async (options?: { afterSignOutUrl?: string }) => {
-        const { accessToken, idToken } = tokensRef.current;
-
-        // SSR/non-browser: there's no IdP redirect to do, so just clear local
-        // state and exit. Everything below requires `window`.
+        // SSR/non-browser: there's no IdP redirect to do, so just end the
+        // session and exit. Everything below requires `window`.
         if (typeof window === 'undefined') {
-            if (accessToken) {
-                authModule.revokeToken(accessToken, accessToken).catch(() => { });
-            }
-            tokensRef.current = { accessToken: null, refreshToken: null, expiresAt: null, idToken: null };
-            await session.clearSession();
+            await session.signOut();
             dispatch({ type: 'UNAUTHENTICATED' });
             return;
         }
@@ -521,43 +532,40 @@ export function LumoAuthProvider({
             if (target.origin === window.location.origin) {
                 signOutUrl.searchParams.set('return_to', `${target.pathname}${target.search}`);
             }
-            tokensRef.current = { accessToken: null, refreshToken: null, expiresAt: null, idToken: null };
             await session.clearSession(null, { emit: false, keepStorage: true });
             window.location.replace(signOutUrl.toString());
             await new Promise<void>(() => { });
         }
 
-        // Build the IdP logout URL using the *current* idToken before
-        // anything else — once we clear it, we can't supply id_token_hint.
-        const postLogoutRedirectUri = new URL(targetUrl, window.location.origin).toString();
-        const params = new URLSearchParams({
-            post_logout_redirect_uri: postLogoutRedirectUri,
-        });
-        if (idToken) {
-            params.set('id_token_hint', idToken);
-        }
-        const logoutUrl = `${address.url('oauth.logout')}?${params.toString()}`;
-
-        // Clear local tokens *before* navigating so they don't survive in
-        // sessionStorage if the navigation is somehow cancelled. We do NOT
-        // dispatch UNAUTHENTICATED here: doing so would re-render the tree,
-        // mount any <SignedOut><RedirectToSignIn /></SignedOut> guard, and
-        // its effect would race a second `window.location.href = authorizeUrl`
+        // End the session here and revoke it at LumoAuth (the refresh token,
+        // which ends its access tokens too; see LumoAuthSession#signOut).
+        // This happens *before* navigating, so that nothing survives in
+        // sessionStorage if the navigation is somehow cancelled. It never
+        // fails because of the revocation, and waits for it only briefly.
+        //
+        // emit:false is load-bearing. We do NOT report the sign-out to this
+        // tree: doing so would re-render it, mount any
+        // <SignedOut><RedirectToSignIn /></SignedOut> guard, and its effect
+        // would race a second `window.location.href = authorizeUrl`
         // assignment that overwrites our pending logout navigation — sending
         // the user straight back to /authorize where the IdP session is still
         // alive and silently re-issues a code (defeating logout entirely).
+        // Other tabs are still told to sign out.
         //
-        // With a server-managed store (the cookie adapter) the logout route
-        // of the app's server revokes the tokens. A second revocation from
-        // the browser would arrive with a token that is already revoked and
-        // show up as a failed request in the console.
-        if (accessToken && !storage?.serverManaged) {
-            authModule.revokeToken(accessToken, accessToken).catch(() => { });
+        // A second call while the first one still waits shares its result, so
+        // that it has the ID token too.
+        const ended = await (signingOutRef.current ??= session.signOut({ emit: false }).catch((err: unknown) => {
+            signingOutRef.current = null; // The store could not be cleared: the next call tries again.
+            throw err;
+        }));
+
+        const params = new URLSearchParams({
+            post_logout_redirect_uri: new URL(targetUrl, window.location.origin).toString(),
+        });
+        if (ended.idToken) {
+            params.set('id_token_hint', ended.idToken);
         }
-        tokensRef.current = { accessToken: null, refreshToken: null, expiresAt: null, idToken: null };
-        // emit:false is load-bearing — see LumoAuthSession#clearSession. Other
-        // tabs are still told to sign out (broadcast defaults to true).
-        await session.clearSession(null, { emit: false });
+        const logoutUrl = `${address.url('oauth.logout')}?${params.toString()}`;
 
         // Use replace() so the dashboard URL doesn't sit in browser history
         // as the back-target after logout.
@@ -566,7 +574,7 @@ export function LumoAuthProvider({
         // Block forever — the page is unloading. This guarantees no caller
         // code runs after signOut() resolves and tries to navigate elsewhere.
         await new Promise<void>(() => { });
-    }, [authModule, address, afterSignOutUrl, session, storage, dispatch]);
+    }, [address, afterSignOutUrl, session, storage, dispatch]);
 
     // ── Initialize (check for existing session) ──────────────────────
 
@@ -598,17 +606,24 @@ export function LumoAuthProvider({
                 callbackHandledRef.current = true;
 
                 try {
-                    await handleCallback();
+                    const { afterSignInUrl: target } = await runCallback();
                     if (cancelled) return;
 
-                    // Clean the URL — remove OAuth params
-                    params.delete('code');
-                    params.delete('state');
-                    params.delete('iss');
-                    const cleanUrl = params.toString()
-                        ? `${window.location.pathname}?${params}`
-                        : window.location.pathname;
-                    window.history.replaceState({}, '', cleanUrl);
+                    // Clean the URL — remove OAuth params. Not when the
+                    // callback page already went on (a memory store changes
+                    // the address in place): that address is the app's.
+                    const page = new URL(window.location.href);
+                    if (page.searchParams.get('code') === code) {
+                        for (const name of ['code', 'state', 'iss', 'session_state']) page.searchParams.delete(name);
+                        window.history.replaceState(window.history.state, '', `${page.pathname}${page.search}${page.hash}`);
+                    }
+
+                    // No callback page in this app: the provider goes where
+                    // the sign-in asked to end.
+                    if (target && !callbackOwnedRef.current
+                        && new URL(target, window.location.href).href !== window.location.href) {
+                        goAfterSignIn(target, { tokensSurviveReload });
+                    }
                     return;
                 } catch {
                     callbackHandledRef.current = false;
@@ -637,7 +652,7 @@ export function LumoAuthProvider({
             }
         });
         return () => { cancelled = true; };
-    }, [fetchUser, handleCallback, refreshAccessToken, session, signInWithRedirect]);
+    }, [runCallback, session, signInWithRedirect, tokensSurviveReload, dispatch]);
 
     // Keep the user in sync with the session.
     //
@@ -650,6 +665,7 @@ export function LumoAuthProvider({
         let cancelled = false;
         if (!sessionState.isSignedIn) {
             setUser(null);
+            setUserFailed(false);
             return;
         }
         // Already have the identity for this session; nothing to do. Without
@@ -661,8 +677,12 @@ export function LumoAuthProvider({
             if (cancelled || !token) return;
             try {
                 const fetched = await fetchUser(token);
-                if (!cancelled) setUser(fetched);
+                if (!cancelled) {
+                    setUser(fetched);
+                    setUserFailed(false);
+                }
             } catch {
+                if (!cancelled) setUserFailed(true);
                 // Leave the session alone: a failed /userinfo does not mean the
                 // token is invalid, and signing the user out here would turn a
                 // transient network error into a logout.
@@ -688,6 +708,7 @@ export function LumoAuthProvider({
         sendMagicLink,
         checkEmail,
         authStrategy,
+        userFailed: userFailed && !state.user,
         config: {
             // On a custom domain, the origin in use is that domain.
             domain: address.isCustomDomain ? address.baseUrl : (domain ?? ''),
@@ -698,10 +719,9 @@ export function LumoAuthProvider({
             afterSignInUrl,
             afterSignUpUrl,
             afterSignOutUrl,
-            // The default store (sessionStorage) survives a reload; memory does not.
-            tokensSurviveReload: storage?.survivesReload !== false,
+            tokensSurviveReload,
         },
-    }), [storage, state, signIn, signInWithRedirect, signInWithSocial, signUp, signOut, getToken, handleCallback, sendMagicLink, checkEmail, authStrategy, domain, orgId, address, clientId, resolvedRedirectUri, afterSignInUrl, afterSignUpUrl, afterSignOutUrl]);
+    }), [tokensSurviveReload, userFailed, state, signIn, signInWithRedirect, signInWithSocial, signUp, signOut, getToken, handleCallback, sendMagicLink, checkEmail, authStrategy, domain, orgId, address, clientId, resolvedRedirectUri, afterSignInUrl, afterSignUpUrl, afterSignOutUrl]);
 
     return (
         <LumoAuthContext.Provider value={contextValue}>

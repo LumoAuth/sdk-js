@@ -29,6 +29,7 @@ It is part of the [LumoAuth JavaScript SDK](../../README.md), and it is built on
 - [Hooks](#hooks)
 - [Common patterns](#common-patterns)
 - [Appearance](#appearance)
+- [Choose the page after sign-in](#choose-the-page-after-sign-in)
 - [Sign-in strategies](#sign-in-strategies)
 - [Errors](#errors)
 - [API reference](#api-reference)
@@ -156,8 +157,8 @@ The full scope table is in the [client README](../client/README.md#scopes).
 | `clientId` | `string` | required | OAuth client ID |
 | `redirectUri` | `string` | `<origin>/auth/callback` | Callback URL. It must be registered on the OAuth client. |
 | `scope` | `string` | `'openid profile email'` | Space-separated scopes for sign-in and sign-up. Add `abac:read` for `useAbac` and `<Protect abac>`, and `authz:read` for `listSlugs()`. The OAuth client must allow each scope. |
-| `afterSignInUrl` | `string` | `'/'` | Where `<AuthCallback>` sends the user after sign-in |
-| `afterSignUpUrl` | `string` | none | Where to go after sign-up |
+| `afterSignInUrl` | `string` | `'/'` | Where `<AuthCallback>` sends the user after sign-in. One sign-in can name another page; see [Choose the page after sign-in](#choose-the-page-after-sign-in). |
+| `afterSignUpUrl` | `string` | as after sign-in | Where `<SignUp>` and `signUp()` send the new user |
 | `afterSignOutUrl` | `string` | `'/'` | Where to go after sign-out. Register it as a post-logout redirect URI on the client. |
 | `authStrategy` | `'pkce' \| 'password'` | `'pkce'` | Keep `'pkce'`. `'password'` is deprecated and cannot sign in. See [Sign-in strategies](#sign-in-strategies) |
 | `storage` | `TokenStorage` | `sessionStorage` in a browser, memory on a server | Where tokens are stored. Import an adapter from `@lumoauth/client`. |
@@ -228,17 +229,17 @@ email and password form, which cannot sign in (see [Sign-in strategies](#sign-in
 
 | Prop | Type | Description |
 |---|---|---|
-| `afterSignInUrl` | `string` | Where to go after sign-in |
+| `afterSignInUrl` | `string` | Where to go after this sign-in. It wins over the `afterSignInUrl` of `<AuthCallback>` and of the provider. |
 | `signUpUrl` | `string` | Link to your sign-up page |
-| `socialProviders` | `string[]` | Providers to show. The default is `[]`. Each button sends the user straight to that provider. If the organization has not set the provider up, the user sees the LumoAuth sign-in page instead. Icons are included for `google`, `github`, `microsoft` and `apple`. |
+| `socialProviders` | `(string \| { provider, label? })[]` | Providers to show. The button says "Continue with" and the name of the provider. For a connection of your own, give the name as `label`, for example `{ provider: 'oidc', label: 'Acme' }`. The default is `[]`. Each button sends the user straight to that provider. If the organization has not set the provider up, the user sees the LumoAuth sign-in page instead. Icons are included for `google`, `github`, `microsoft` and `apple`. |
 | `appearance` | `AppearanceProps` | See [Appearance](#appearance) |
 
 The SDK has no default list of providers. An unauthenticated page cannot read which providers
 the organization has turned on, so you list them yourself.
 
-**`<SignUp>`** renders a sign-up card. In PKCE mode it sends the user to the LumoAuth registration
-page. Password mode has no inline registration, because LumoAuth has no JSON registration
-endpoint.
+**`<SignUp>`** renders a sign-up card. In PKCE mode it opens the LumoAuth registration page. The
+new user comes back to your callback route signed in, and goes to `afterSignUpUrl`. Password mode
+has no inline registration, because LumoAuth has no JSON registration endpoint.
 
 ```tsx
 <SignUp afterSignUpUrl="/onboarding" signInUrl="/sign-in" />
@@ -257,7 +258,7 @@ code for tokens, loads the user and redirects.
 
 | Prop | Type | Description |
 |---|---|---|
-| `afterSignInUrl` | `string` | Where to go on success. Falls back to the provider's `afterSignInUrl`, then `/`. |
+| `afterSignInUrl` | `string` | Where to go when the sign-in did not name a page. Falls back to the provider's `afterSignInUrl`, then `/`. |
 | `loading` | `ReactNode` | Shown during the exchange |
 | `error` | `ReactNode \| (message: string) => ReactNode` | Shown when sign-in fails |
 
@@ -361,7 +362,9 @@ LumoAuth. In password mode it sends the user to `signInUrl`, when you pass one.
 
 ### Unstyled buttons
 
-These buttons have no styling of their own. Put your own markup inside them.
+These buttons have no styling of their own. Put your own markup inside them: a `<button>`, a link,
+a button component or text. Your control stays the only one on the page for the keyboard and for
+screen readers. A disabled control does nothing, and a link does not follow its `href`.
 
 ```tsx
 <SignInButton><button className="btn">Log in</button></SignInButton>
@@ -396,12 +399,12 @@ return <button onClick={() => signOut()}>Sign out {user!.displayName}</button>;
 | `isLoaded` | `boolean` | The first session check has finished |
 | `isSignedIn` | `boolean` | A user is signed in |
 | `signIn(email?, password?)` | function | PKCE mode: call with no arguments to redirect to LumoAuth. The deprecated password mode sends the password grant, which LumoAuth refuses. |
-| `signInWithRedirect(options?)` | function | Starts the PKCE redirect in either mode. `loginHint` and `prompt` become `login_hint` and `prompt`; see [Sign-in strategies](#sign-in-strategies) |
-| `signInWithSocial(provider)` | function | Starts the PKCE redirect straight to a social provider, such as `'google'` |
-| `signUp(params)` | function | PKCE mode: sends the user to the registration page. Password mode: throws, because inline registration is not available. |
-| `signOut({ afterSignOutUrl? })` | function | Revokes the access token, clears local tokens, and ends the LumoAuth session through the logout endpoint |
+| `signInWithRedirect(options?)` | function | Starts the PKCE redirect in either mode. `loginHint` and `prompt` become `login_hint` and `prompt`, and `afterSignInUrl` names the page for afterwards; see [Sign-in strategies](#sign-in-strategies) |
+| `signInWithSocial(provider, { afterSignInUrl? }?)` | function | Starts the PKCE redirect straight to a social provider, such as `'google'` |
+| `signUp(params, { afterSignUpUrl? }?)` | function | PKCE mode: opens the registration page, and the new user comes back signed in. Password mode: throws, because inline registration is not available. |
+| `signOut({ afterSignOutUrl? })` | function | Clears the tokens in every tab, revokes the refresh token and with it the access tokens, and ends the LumoAuth session through the logout endpoint. A failed revocation does not stop the sign-out. |
 | `getToken()` | `() => Promise<string \| null>` | A valid access token. It refreshes first when needed. |
-| `handleCallback()` | function | Exchanges the code on the callback page. `<AuthCallback>` calls it for you. |
+| `handleCallback()` | function | Exchanges the code on the callback page. `<AuthCallback>` calls it for you. Resolves to `{ afterSignInUrl? }`, the page that the sign-in named. |
 | `sendMagicLink(email, returnTo?, { captchaToken? }?)` | function | Emails a sign-in link. Rejects with a `LumoAuthApiError` when the server refuses the request. |
 | `checkEmail(email)` | `(email) => Promise<EmailCheckResult>` | Reports the sign-in methods that the organization offers. The answer is the same for every address. |
 | `authStrategy` | `'pkce' \| 'password'` | The strategy in use |
@@ -448,11 +451,12 @@ const canEdit = await client.permissions.check('document.edit');
 
 ```tsx
 const { allowed, isLoading } = usePermission('document.edit');
-const editor = useZanzibar({ object: 'document:readme', relation: 'editor', subject: 'user:alice' });
+const editor = useZanzibar({ object: 'document:readme', relation: 'editor' });
 const canRead = useAbac({ resourceType: 'document', action: 'read', resourceId: 'doc-123' });
 ```
 
-A Zanzibar check about a user other than the signed-in user needs the `authz:check` scope or
+`useZanzibar` asks about the signed-in user (`user:<sub>`) unless you pass a `subject`. A check
+about a user other than the signed-in user needs the `authz:check` scope or
 permission. `useAbac` needs `abac:read`; see [Core concepts](#core-concepts).
 
 **`useMagicLink()`** returns `{ sendMagicLink, isLoading, isSent, error, errorCode, reset }`:
@@ -624,7 +628,8 @@ Every ready-made component accepts an `appearance` prop:
 
 Commonly changed properties: `--la-primary`, `--la-primary-hover`, `--la-primary-text`, `--la-bg`,
 `--la-text`, `--la-text-secondary`, `--la-border`, `--la-radius-md` and `--la-font-family`. The
-stylesheet defines more for spacing, shadows, font sizes and states.
+stylesheet defines more for spacing, shadows, font sizes and states. The default colours of text
+meet WCAG AA (a contrast of 4.5:1) in both themes. When you change one, check the contrast.
 
 **Follow the theme of your app.** Without a choice the components follow the colour scheme of the
 operating system, so a light app can get dark components. Choose the theme in one of three ways:
@@ -653,6 +658,23 @@ const appearance = {
 
 <UserButton appearance={appearance} />
 ```
+
+## Choose the page after sign-in
+
+`<SignIn>`, `<SignUp>`, `signInWithRedirect()` and `signInWithSocial()` can name the page for one
+sign-in:
+
+```tsx
+<SignIn afterSignInUrl="/reports" />
+<button onClick={() => signInWithRedirect({ afterSignInUrl: location.pathname })}>Sign in</button>
+```
+
+The page is kept in this tab until the user comes back, and is not sent to LumoAuth. Without one,
+the `afterSignInUrl` of `<AuthCallback>` counts, then the one of the provider, then `/`.
+
+The address must be a path, or an address on the origin of your app. Another origin is not used.
+An app without `<AuthCallback>` needs nothing more: the provider goes to the page itself. Your own
+callback page finds it in the result of `handleCallback()`.
 
 ## Sign-in strategies
 
@@ -744,7 +766,7 @@ The prop and return types are exported too, for example `LumoAuthProviderProps`,
 | The callback page shows a CORS error | Your origin is not in the OAuth client's allowed origins. | Add it in the LumoAuth dashboard. |
 | The callback fails with a redirect URI error | `redirectUri` does not match a registered redirect URI exactly. | Register `<origin>/auth/callback`, or pass the registered value as `redirectUri`. |
 | After sign-out, the user is signed straight back in | `afterSignOutUrl` is not a registered post-logout redirect URI, so the LumoAuth session did not end. | Register the URL on the OAuth client. |
-| `signUp()` throws in password mode | Inline registration is not available. | Use PKCE mode, which sends the user to the registration page. |
+| `signUp()` throws in password mode | Inline registration is not available. | Use PKCE mode, which opens the registration page. |
 | `signIn(email, password)` fails with `unsupported_grant_type`, and the console warns about `authStrategy="password"` | LumoAuth does not offer the password grant. | Remove `authStrategy="password"`. Use `signInWithRedirect({ loginHint: email })` to keep your own email field. |
 | The page shows signed-out content first, then the user | A client-side provider must load the session after the page renders. | Use `@lumoauth/nextjs` for server-rendered sessions. |
 

@@ -1,7 +1,7 @@
 // `responseMode: 'jwt'` (JARM) in createRouteHandler(): the login asks for a
 // signed response, the sealed PKCE cookie remembers it, and the callback
 // accepts only a verified `response`. A plain code, a forged or a
-// mismatched response ends at afterSignOutUrl without a session.
+// mismatched response ends with a fixed error code and without a session.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
@@ -75,15 +75,16 @@ test('a plain code, a forged response and another state end without a session', 
     assert.equal(location.searchParams.get('response_mode'), 'query.jwt');
     const state = location.searchParams.get('state');
     const other = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' });
-    for (const query of [
-        `code=code-1&state=${state}`,
-        `response=${await response({ code: 'c', state }, other)}`,
-        `response=${await response({ code: 'c', state: 'other' })}`,
-        `response=${await response({ error: 'access_denied', state })}`,
+    for (const [query, code] of [
+        [`code=code-1&state=${state}`, 'invalid_response'],
+        [`error=access_denied&state=${state}`, 'invalid_response'],
+        [`response=${await response({ code: 'c', state }, other)}`, 'invalid_response'],
+        [`response=${await response({ code: 'c', state: 'other' })}`, 'invalid_state'],
+        [`response=${await response({ error: 'access_denied', state })}`, 'access_denied'],
     ]) {
         const res = await callback(handler, query, cookie);
         assert.equal(res.status, 302, query);
-        assert.equal(res.headers.get('location'), 'https://app.example.com/', query);
+        assert.equal(res.headers.get('location'), `https://app.example.com/?sign_in_error=${code}`, query);
         assert.doesNotMatch(res.headers.get('set-cookie') ?? '', /lumo_session=[^;]/, query);
     }
     assert.equal(calls.some((c) => c.url.endsWith('/oauth/token')), false, 'no code was exchanged');

@@ -202,10 +202,11 @@ test('endSessionOnLogout: false keeps a relative redirect local', async () => {
     assert.equal(out.redirect, '/');
 });
 
-test('endSessionOnLogout: false only clears the local session', async () => {
+test('endSessionOnLogout: false revokes the tokens and keeps the LumoAuth session', async () => {
     const { mw, calls, session } = setup({ postLogoutRedirect: 'https://app.example.com/', endSessionOnLogout: false });
     const { out } = await run(mw, session, { path: '/auth/logout' });
-    assert.equal(calls.length, 0);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].url.endsWith('/oauth/revoke'), calls[0].url);
     assert.equal(out.redirect, 'https://app.example.com/');
     assert.equal(session.__lumoAuth.tokens, undefined);
 });

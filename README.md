@@ -1285,6 +1285,7 @@ says which credential the server accepts; see [Credentials](#credentials).
 | `createRequestObject(params, { key, alg?, kid?, lifetime?, clientId?, audience? })` | the signed request object (JWT) | RFC 9101, Web Crypto (PKCS#8 PEM, JWK, Web Crypto key; `@lumoauth/backend` also any PEM and `KeyObject`); pass it to `buildAuthorizationUrl({ requestObject })` |
 | `pushAuthorizationRequest(params, { clientAuth? })` | `{ requestUri, expiresIn }` | RFC 9126 |
 | `verifyAuthorizationResponse(response, { expectedState?, clientId?, issuer?, clockSkew? })` | `{ iss, code?, state?, error?, error_description? }` | JARM: verifies the signed `response` of a callback (keys from discovery); browser-safe |
+| `verifyIdToken(token, { clientId?, nonce?, clockSkew? })` | the claims of the ID token | `@lumoauth/backend` only; signature, `iss`, `aud`, `azp`, `exp`, `iat`, `nonce`; `IdTokenError` with a `code` |
 | `introspect(token, { tokenTypeHint?, clientAuth? })` | RFC 7662 answer; `{ active: false }` is a result | `@lumoauth/backend` only; older form `introspectToken(token, { tokenTypeHint?, clientSecret? })` |
 | `registerClient(metadata, { initialAccessToken? })` | the RFC 7591 answer (`client_id`, `client_secret?`, `registration_access_token?`, `registration_client_uri?`, the metadata) | `@lumoauth/backend` only; sends only the initial access token |
 | `getClientConfiguration(clientId, registrationAccessToken)` | the stored metadata | `@lumoauth/backend` only (RFC 7592 read) |
@@ -1298,7 +1299,7 @@ says which credential the server accepts; see [Credentials](#credentials).
 | `pollDeviceToken(deviceCode, { interval?, expiresIn?, signal?, clientAuth? })` | `TokenResponse` | waits `interval` s, +5 s on `slow_down`; `LumoAuthApprovalDeniedError` / `LumoAuthApprovalTimeoutError` |
 | `requestWorkloadGrant(subjectToken, audience, { scopes?, subjectTokenType?, dpop? })` | `WorkloadGrant`: `{ grant, expiresIn, scope, audience }` | asks LumoAuth for a grant with the agent's access token; no client authentication. See [Workload Authorization Grant](#workload-authorization-grant-tokens-at-another-authorization-server) |
 | `redeemWorkloadGrant(grant, resource, { scopes?, dpop?, tokenEndpoint? })` | `TokenResponse` | presents a grant; no client authentication; `tokenEndpoint` names another authorization server |
-| `revokeToken(token, accessToken?, { clientSecret?, clientAuth?, tokenTypeHint? })` | `void` | best effort |
+| `revokeToken(token, accessToken?, { clientSecret?, clientAuth?, tokenTypeHint?, timeoutMs?, keepalive? })` | `void` | best effort; revoking the refresh token also ends its access tokens; gives up after `timeoutMs` (5000) |
 | `getUserInfo(accessToken, { tokenType? })` | `UserInfo` | `tokenType: 'DPoP'` sends a proof (with `dpop` in the configuration) |
 | `passwordGrant(username, password, scope?, redirectUri?)` | `TokenResponse` | only for a client that allows the password grant |
 
@@ -1488,7 +1489,7 @@ any package being published.
 **Tests.** `shared`, `client`, `backend`, `express`, `agent`, `react` and
 `nextjs` have `node --test` suites, which run against the built `dist/`. The
 `react` and `nextjs` suites also build one source file into `tests/.build`.
-`create-lumo-agent` is covered by the type check and the release smoke test.
+`create-lumo-agent` has a `node --test` suite that runs its CLI and the API routes of its template.
 The browser test suite also covers `react`. Two suites in `packages/shared/tests` compare the
 SDK with its sources of truth. Each one skips with a message when its source
 is missing:

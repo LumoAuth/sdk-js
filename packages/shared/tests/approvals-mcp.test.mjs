@@ -170,3 +170,18 @@ test('create: delivery is [] for the email fallback and for an answer without it
     const odd = approvals(() => jsonResponse({ approval_token: 'apr', status: 'pending', task_id: 't-1', delivery: ['push', 7, null, 'carrier-pigeon'] }, 201));
     assert.deepEqual((await odd.mod.create(REQ)).delivery, ['push', 'carrier-pigeon'], 'strings are kept, other values dropped');
 });
+
+test('auth.revokeToken gives up after timeoutMs and never throws', async () => {
+    const auth = new AuthModule({
+        baseUrl: 'https://app.lumoauth.dev',
+        orgId: 'acme',
+        clientId: 'c1',
+        fetch: (url, init) => new Promise((resolve, reject) => {
+            assert.equal(init.keepalive, true);
+            init.signal.addEventListener('abort', () => reject(init.signal.reason));
+        }),
+    });
+    const start = Date.now();
+    await auth.revokeToken('rt', undefined, { tokenTypeHint: 'refresh_token', keepalive: true, timeoutMs: 30 });
+    assert.ok(Date.now() - start < 2000);
+});

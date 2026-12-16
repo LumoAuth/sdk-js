@@ -279,3 +279,110 @@ test('a server-managed store whose second read is still stale keeps the session 
     assert.equal(store.clears, 0);
     s.dispose();
 });
+
+// ─── signOut ──────────────────────────────────────────────────────────
+//
+// The refresh token must not work after a sign-out. Revoking the access
+// token leaves it usable, so signOut() revokes the refresh token.
+
+/** An auth stand-in that records revocations; `answer` decides how they end. */
+function revokingAuth({ onRefresh, answer = async () => {} } = {}) {
+    const auth = fakeAuth({ onRefresh });
+    auth.revoked = [];
+    auth.revokeToken = (token, accessToken, options) => {
+        auth.revoked.push({ token, accessToken, ...options });
+        return answer();
+    };
+    return auth;
+}
+
+const stored = (over = {}) => {
+    const storage = memoryStorageAdapter();
+    storage.set({ accessToken: 'at', refreshToken: 'rt', idToken: 'id', expiresAt: Date.now() + HOUR, ...over });
+    return storage;
+};
+
+test('signOut revokes the refresh token, not the access token', async () => {
+    const auth = revokingAuth();
+    const storage = stored();
+    const s = mkSession(auth, storage);
+    await s.hydrate();
+    const dropped = await s.signOut();
+    assert.deepEqual(auth.revoked, [{ token: 'rt', accessToken: undefined, tokenTypeHint: 'refresh_token', keepalive: true }]);
+    assert.equal(dropped.idToken, 'id', 'the ID token is returned for the logout address');
+    assert.deepEqual(await storage.get(), EMPTY_TOKENS);
+    assert.equal(s.getSnapshot().isSignedIn, false);
+    s.dispose();
+});
+
+test('signOut revokes the refresh token also when the access token has run out, or before hydrate()', async () => {
+    const auth = revokingAuth();
+    const s = mkSession(auth, stored({ expiresAt: Date.now() - 1000 }));
+    await s.signOut(); // not hydrated: the tokens are only in the store
+    assert.deepEqual(auth.revoked.map((r) => r.token), ['rt']);
+    assert.equal(auth.calls, 0, 'no refresh first');
+    s.dispose();
+});
+
+test('signOut without a refresh token revokes a live access token', async () => {
+    const auth = revokingAuth();
+    const s = mkSession(auth, stored({ refreshToken: null }));
+    await s.hydrate();
+    await s.signOut();
+    assert.deepEqual(auth.revoked.map((r) => [r.token, r.tokenTypeHint]), [['at', 'access_token']]);
+    s.dispose();
+});
+
+test('a revocation that fails or never answers does not keep the person signed in', async () => {
+    for (const answer of [async () => { throw new Error('offline'); }, () => { throw new Error('sync'); }, () => new Promise(() => {})]) {
+        const storage = stored();
+        const s = mkSession(revokingAuth({ answer }), storage);
+        await s.hydrate();
+        const start = Date.now();
+        const done = s.signOut();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.deepEqual(await storage.get(), EMPTY_TOKENS, 'the store is empty before the answer');
+        assert.equal(s.getTokens().accessToken, null);
+        await done;
+        assert.ok(Date.now() - start < 4000, 'the wait is bounded');
+        s.dispose();
+    }
+});
+
+test('signOut with a server-managed store leaves the revocation to the server', async () => {
+    const auth = revokingAuth();
+    const s = mkSession(auth, { ...stored(), serverManaged: true });
+    await s.hydrate();
+    await s.signOut();
+    assert.deepEqual(auth.revoked, []);
+    s.dispose();
+});
+
+test('a refresh that ends after the sign-out does not sign in again, and its tokens are revoked', async () => {
+    let answer;
+    const auth = revokingAuth({ onRefresh: () => new Promise((r) => { answer = r; }) });
+    const storage = stored({ expiresAt: Date.now() + 10_000 }); // due for a refresh
+    const s = mkSession(auth, storage);
+    await s.hydrate();
+    const refreshing = s.refresh();
+    for (let i = 0; i < 200 && !answer; i++) await new Promise((r) => setTimeout(r, 1));
+    await s.signOut();
+    answer({ access_token: 'late', token_type: 'Bearer', expires_in: 3600, refresh_token: 'late-refresh' });
+    assert.equal(await refreshing, null);
+    assert.equal(s.getTokens().accessToken, null);
+    assert.equal(s.getSnapshot().isSignedIn, false);
+    assert.deepEqual(await storage.get(), EMPTY_TOKENS);
+    assert.deepEqual(auth.revoked.map((r) => r.token), ['rt', 'late-refresh']);
+    s.dispose();
+});
+
+test('signOut also revokes a session that a new sign-in replaced, but not the tokens that a refresh rotated', async () => {
+    const auth = revokingAuth();
+    const s = mkSession(auth, stored({ expiresAt: Date.now() + 10_000 }));
+    await s.hydrate();
+    await s.refresh(); // rt → new-refresh, the same grant
+    await s.adopt({ access_token: 'at2', token_type: 'Bearer', expires_in: 3600, refresh_token: 'rt2' });
+    await s.signOut();
+    assert.deepEqual(auth.revoked.map((r) => r.token).sort(), ['new-refresh', 'rt2']);
+    s.dispose();
+});

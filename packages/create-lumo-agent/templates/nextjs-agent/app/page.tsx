@@ -1,62 +1,44 @@
-'use client';
+import type { CSSProperties } from 'react';
+import { currentUser } from '@lumoauth/nextjs/server';
+import { AgentDemo } from './agent-demo';
 
-import { useState } from 'react';
-import { SignIn, useAuth } from '@lumoauth/react';
+// The sign-up page of the organization, hosted by LumoAuth.
+const signUpUrl = `${process.env.NEXT_PUBLIC_LUMOAUTH_DOMAIN}/orgs/${process.env.NEXT_PUBLIC_LUMOAUTH_ORG_ID}/register`;
 
-export default function Home() {
-  const { user, isSignedIn, signOut } = useAuth();
-  const [result, setResult] = useState<string>('');
-  const [loading, setLoading] = useState(false);
+const link: CSSProperties = {
+  padding: '0.6rem 1.1rem',
+  borderRadius: 10,
+  border: '1px solid #4338ca',
+  color: '#a5b4fc',
+  textDecoration: 'none',
+};
 
-  async function callAgent() {
-    setLoading(true);
-    setResult('');
-    try {
-      const res = await fetch('/api/agent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task: 'send-monthly-report' }),
-      });
-      const json = await res.json();
-      setResult(JSON.stringify(json, null, 2));
-    } catch (e) {
-      setResult(String(e));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function callApproval() {
-    setLoading(true);
-    setResult('Sending push to your phone — approve in the LumoAuth app…');
-    try {
-      const res = await fetch('/api/approval', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'wire-transfer', amount: 4500, vendor: 'INV-7741' }),
-      });
-      const json = await res.json();
-      setResult(JSON.stringify(json, null, 2));
-    } catch (e) {
-      setResult(String(e));
-    } finally {
-      setLoading(false);
-    }
-  }
+/**
+ * A server component: it reads the session on the server, so the browser gets
+ * the name of the person and no token. The links are plain <a> elements,
+ * because the sign-in and the sign-out leave the app.
+ */
+export default async function Home() {
+  const user = await currentUser();
 
   return (
     <main style={{ maxWidth: 720, margin: '0 auto', padding: '4rem 1.5rem' }}>
-      <h1 style={{ fontSize: '2rem', fontWeight: 700, marginBottom: '0.5rem' }}>
-        {{projectName}}
-      </h1>
+      <h1 style={{ fontSize: '2rem', fontWeight: 700, marginBottom: '0.5rem' }}>{{projectName}}</h1>
       <p style={{ color: '#9ca3af', marginBottom: '2rem' }}>
         A LumoAuth-secured AI agent demo. Sign in, then ask the agent to do something.
       </p>
 
-      {!isSignedIn ? (
-        <SignIn />
+      {!user ? (
+        <p style={{ display: 'flex', gap: '0.75rem' }}>
+          <a href="/api/auth/login" style={{ ...link, background: '#6366f1', color: '#fff', fontWeight: 600 }}>
+            Sign in
+          </a>
+          <a href={signUpUrl} style={link}>
+            Sign up
+          </a>
+        </p>
       ) : (
-        <div>
+        <>
           <div
             style={{
               padding: '1rem 1.25rem',
@@ -70,71 +52,14 @@ export default function Home() {
             }}
           >
             <span>
-              Signed in as <strong>{user?.email}</strong>
+              Signed in as <strong>{user.email ?? user.sub}</strong>
             </span>
-            <button
-              onClick={() => signOut()}
-              style={{
-                padding: '0.4rem 0.875rem',
-                borderRadius: 8,
-                background: 'transparent',
-                color: '#a5b4fc',
-                border: '1px solid #4338ca',
-                cursor: 'pointer',
-              }}
-            >
+            <a href="/api/auth/logout" style={link}>
               Sign out
-            </button>
+            </a>
           </div>
-
-          <div style={{ display: 'flex', gap: '0.75rem', marginBottom: '2rem' }}>
-            <button
-              onClick={callAgent}
-              disabled={loading}
-              style={{
-                padding: '0.75rem 1.25rem',
-                borderRadius: 10,
-                background: '#6366f1',
-                color: '#fff',
-                border: 0,
-                cursor: 'pointer',
-                fontWeight: 600,
-              }}
-            >
-              Run agent task (no approval needed)
-            </button>
-            <button
-              onClick={callApproval}
-              disabled={loading}
-              style={{
-                padding: '0.75rem 1.25rem',
-                borderRadius: 10,
-                background: '#a78bfa',
-                color: '#0a0b1e',
-                border: 0,
-                cursor: 'pointer',
-                fontWeight: 600,
-              }}
-            >
-              Run risky task (push to phone)
-            </button>
-          </div>
-
-          {result && (
-            <pre
-              style={{
-                padding: '1rem',
-                borderRadius: 10,
-                background: '#1f2037',
-                color: '#a5b4fc',
-                fontSize: '0.8125rem',
-                overflowX: 'auto',
-              }}
-            >
-              {result}
-            </pre>
-          )}
-        </div>
+          <AgentDemo />
+        </>
       )}
     </main>
   );

@@ -20,6 +20,7 @@ sure that it is the package that you need? See
 - [Configuration](#configuration)
 - [Use a custom domain](#use-a-custom-domain)
 - [Namespaces](#namespaces)
+- [Read who signed in from an ID token](#read-who-signed-in-from-an-id-token)
 - [Tokens for the application itself](#tokens-for-the-application-itself)
 - [OAuth flows of a confidential application](#oauth-flows-of-a-confidential-application)
 - [Verify requests from personal agents](#verify-requests-from-personal-agents)
@@ -173,7 +174,7 @@ it without the segment.
 | `permissions` | RBAC checks for the credential's subject | `check`, `checkDetailed`, `checkBulk`, `checkAny`, `checkAll`, `checkAnyDetailed`, `checkAllDetailed`, `list`, `listSlugs`, `clearCache` |
 | `zanzibar` | Relationship checks | `check`, `checkDetailed`, `expand`, `isViewer`, `isEditor`, `isOwner`, `isMember`, `isAdmin` |
 | `abac` | Attribute-based decisions and attributes | `check`, `isAllowed`, `checkBulk`, `getMyAttributes`, `setUserAttribute`, `getResourceAttributes`, `setResourceAttribute`, `getAttributeDefinitions` |
-| `auth` | OAuth 2.0 flows on the server | `buildAuthorizationUrl`, `exchangeCodeForTokens`, `refreshToken`, `revokeToken`, `getUserInfo`, `clientCredentials`, `introspect` (older form `introspectToken`), `tokenExchange`, `deviceAuthorization`, `pollDeviceToken`, `pushAuthorizationRequest`, `backchannelAuthorize`, `pollBackchannelToken`, `registerClient`, `getClientConfiguration`, `createRequestObject`. See [Tokens for the application itself](#tokens-for-the-application-itself) and [OAuth flows of a confidential application](#oauth-flows-of-a-confidential-application). `passwordGrant` is deprecated: LumoAuth does not offer the password grant |
+| `auth` | OAuth 2.0 flows on the server | `buildAuthorizationUrl`, `exchangeCodeForTokens`, `refreshToken`, `revokeToken`, `getUserInfo`, `clientCredentials`, `verifyIdToken`, `introspect` (older form `introspectToken`), `tokenExchange`, `deviceAuthorization`, `pollDeviceToken`, `pushAuthorizationRequest`, `backchannelAuthorize`, `pollBackchannelToken`, `registerClient`, `getClientConfiguration`, `createRequestObject`. See [Tokens for the application itself](#tokens-for-the-application-itself) and [OAuth flows of a confidential application](#oauth-flows-of-a-confidential-application). `passwordGrant` is deprecated: LumoAuth does not offer the password grant |
 | `agents` | Agent identity | `ask`, `isAllowed`, `me`, `getCurrentAgent`, `capabilities`, `budget`, `register` |
 | `approvals` | Push approval for agent actions (agent credentials only) | `require`, `create`, `getStatus`, `wait` |
 | `delegation` | Act for a user with RFC 8693 token exchange | `buildConsentUrl`, `handleConsentCallback`, `setUserToken`, `exchange`, `request`, `delegateToSubAgent`, `revoke`, `revokeAll`. The consent, the code redemption and `revoke()` use `clientId`, `clientSecret` and `redirectUri` of the configuration (the application). `getConsentUrl` is deprecated and throws |
@@ -191,6 +192,33 @@ the error classes:
 ```ts
 import { LumoAuthBackend, LumoAuthPermissionDeniedError } from '@lumoauth/backend';
 ```
+
+## Read who signed in from an ID token
+
+`lumo.auth.verifyIdToken()` verifies the `id_token` of a sign-in and returns its claims. Call it
+before you use a claim, and always when the token came through a browser or another service.
+
+```ts
+const tokens = await lumo.auth.exchangeCodeForTokens({ code, codeVerifier, redirectUri });
+const who = await lumo.auth.verifyIdToken(tokens.id_token!, { nonce: session.nonce });
+who.sub; // the key of the account; an email address can change
+```
+
+| Option | Description |
+|---|---|
+| `clientId` | The application that the token must be for. Default: the `clientId` of the configuration |
+| `nonce` | The `nonce` that you sent with the sign-in. The token must carry the same value. An empty value is an error, because it means a lost session |
+| `clockSkew` | Seconds of clock skew. Default 60 |
+
+The check covers the signature (with the organization's keys, which are cached), `alg` (RS, PS and
+ES only), `typ`, `iss`, `aud`, `azp`, `sub`, `exp`, `iat` and the `nonce`. A refused token throws
+`IdTokenError`, and `code` says why: `ID_TOKEN_MALFORMED`, `ID_TOKEN_WRONG_TYPE`,
+`ID_TOKEN_BAD_ALG`, `ID_TOKEN_BAD_SIGNATURE`, `ID_TOKEN_WRONG_ISSUER`, `ID_TOKEN_WRONG_AUDIENCE`,
+`ID_TOKEN_WRONG_AZP`, `ID_TOKEN_MISSING_CLAIM`, `ID_TOKEN_EXPIRED`, `ID_TOKEN_NOT_YET_VALID`,
+`ID_TOKEN_NONCE_MISMATCH` or `TOKEN_UNKNOWN_KEY`. `TOKEN_KEYS_UNAVAILABLE` means that the keys
+could not be read, so nothing is known about the token.
+
+An ID token is not an access token. An API must not accept one in place of it.
 
 ## Tokens for the application itself
 

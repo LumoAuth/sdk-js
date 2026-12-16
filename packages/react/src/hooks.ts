@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { LumoAuth } from '@lumoauth/client';
 import type { ZanzibarCheckRequest, AbacCheckRequest, EmailCheckResult } from '@lumoauth/client';
+import { resolveZanzibarSubject } from './utils/zanzibar';
 import { useLumoAuthContext } from './provider';
 import type { LumoAuthContextValue, LumoAuthUser, UseMagicLinkReturn, UseEmailFirstReturn } from './types';
 
@@ -160,28 +161,37 @@ export function usePermission(slug: string): { allowed: boolean; isLoading: bool
 /**
  * Check a Zanzibar ReBAC relationship. Returns loading and allowed states.
  *
+ * Without a `subject` the check is about the signed-in person
+ * (`user:<sub>`), as in `<Protect zanzibar>`. A check about someone else
+ * needs the `authz:check` scope or permission.
+ *
  * @example
  * ```tsx
  * const { allowed, isLoading } = useZanzibar({
  *   object: 'document:readme',
  *   relation: 'editor',
- *   subject: 'user:alice',
  * });
  * ```
  */
-export function useZanzibar(request: ZanzibarCheckRequest): { allowed: boolean; isLoading: boolean } {
+export function useZanzibar(
+    request: Omit<ZanzibarCheckRequest, 'subject'> & { subject?: string },
+): { allowed: boolean; isLoading: boolean } {
     const client = useLumoAuth();
-    const { isSignedIn, isLoaded } = useLumoAuthContext();
+    const { isSignedIn, isLoaded, user, userFailed } = useLumoAuthContext();
     const [allowed, setAllowed] = useState(false);
     const [isLoading, setIsLoading] = useState(true);
 
-    // Stable key for the request to avoid re-running on every render
-    const requestKey = `${request.object}:${request.relation}:${request.subject}`;
+    const { object, relation } = request;
+    // An empty string is a mistake of the caller, not "the signed-in person".
+    const subject = request.subject === undefined ? resolveZanzibarSubject(undefined, user) : request.subject;
+    // Without the profile there is nobody to ask about: wait for it, and
+    // count a profile that could not be loaded as denied.
+    const waiting = subject === null && !userFailed;
 
     useEffect(() => {
-        if (!isLoaded || !isSignedIn) {
+        if (!isLoaded || !isSignedIn || subject === null) {
             setAllowed(false);
-            setIsLoading(!isLoaded);
+            setIsLoading(!isLoaded || (isSignedIn && waiting));
             return;
         }
 
@@ -189,7 +199,7 @@ export function useZanzibar(request: ZanzibarCheckRequest): { allowed: boolean; 
         setIsLoading(true);
 
         client.zanzibar
-            .check(request)
+            .check({ object, relation, subject })
             .then((result) => {
                 if (!cancelled) {
                     setAllowed(result);
@@ -206,8 +216,7 @@ export function useZanzibar(request: ZanzibarCheckRequest): { allowed: boolean; 
         return () => {
             cancelled = true;
         };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [client, requestKey, isSignedIn, isLoaded]);
+    }, [client, object, relation, subject, waiting, isSignedIn, isLoaded]);
 
     return { allowed, isLoading };
 }

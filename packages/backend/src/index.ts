@@ -38,6 +38,7 @@ export {
     type RequestObjectOptions,
     type ServerClientAttestationOptions,
 } from './auth';
+export { IdTokenError, type IdTokenErrorCode, type IdTokenClaims, type VerifyIdTokenOptions } from './id-token';
 export { type ServerSigningKey } from './keys';
 
 // The full isomorphic surface: authorization modules, OAuth/PKCE helpers,

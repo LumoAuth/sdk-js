@@ -26,7 +26,8 @@ export function injectStyles(): void {
 // ─── Theme colours ────────────────────────────────────────────────────
 // One list for each theme, so that every selector that applies a theme
 // (the default, the operating system, a class, an attribute) uses the same
-// values.
+// values. Text reaches the contrast of WCAG AA (4.5:1) on every background
+// that it is used on; tests/theme.test.mjs computes it.
 
 const LIGHT_THEME = `
     --la-bg: #ffffff;
@@ -36,16 +37,16 @@ const LIGHT_THEME = `
     --la-border: #dee2e6;
     --la-border-focus: #7c5cfc;
     --la-text: #1a1a2e;
-    --la-text-secondary: #6c757d;
-    --la-text-muted: #adb5bd;
-    --la-primary: #7c5cfc;
-    --la-primary-hover: #6a4ce0;
+    --la-text-secondary: #5c636a;
+    --la-text-muted: #666e76;
+    --la-primary: #6f4bf0;
+    --la-primary-hover: #5b3fd0;
     --la-primary-text: #ffffff;
-    --la-danger: #e74c3c;
+    --la-danger: #c0392b;
     --la-danger-bg: #fef2f2;
-    --la-success: #27ae60;
+    --la-success: #1a7f43;
     --la-success-bg: #f0fdf4;
-    --la-link: #7c5cfc;
+    --la-link: #6f4bf0;
     --la-overlay: rgba(0,0,0,0.5);
     --la-card-shadow: var(--la-shadow-xl);
     --la-badge-success-bg: #dcfce7;
@@ -64,7 +65,7 @@ const DARK_THEME = `
     --la-border-focus: #9d85f7;
     --la-text: #e8e8f0;
     --la-text-secondary: #a0a0b8;
-    --la-text-muted: #6a6a88;
+    --la-text-muted: #8c8caa;
     --la-primary: #9d85f7;
     --la-primary-hover: #b39dff;
     --la-primary-text: #1a1a2e;
@@ -247,7 +248,7 @@ ${DARK_THEME}
 }
 
 .la-btn:focus-visible {
-    box-shadow: 0 0 0 3px rgba(124, 92, 252, 0.25);
+    box-shadow: 0 0 0 2px var(--la-bg), 0 0 0 4px var(--la-border-focus);
 }
 
 .la-btn:disabled {
@@ -391,7 +392,7 @@ ${DARK_THEME}
 }
 
 .la-social-btn:focus-visible {
-    box-shadow: 0 0 0 3px rgba(124, 92, 252, 0.15);
+    box-shadow: 0 0 0 2px var(--la-bg), 0 0 0 4px var(--la-border-focus);
 }
 
 .la-social-buttons {
@@ -486,7 +487,7 @@ ${DARK_THEME}
 }
 
 .la-user-trigger:focus-visible {
-    box-shadow: 0 0 0 3px rgba(124, 92, 252, 0.25);
+    box-shadow: 0 0 0 2px var(--la-bg), 0 0 0 4px var(--la-border-focus);
 }
 
 .la-user-avatar {
@@ -581,6 +582,10 @@ ${DARK_THEME}
 
 .la-dropdown-item:hover {
     background: var(--la-bg-hover);
+}
+
+.la-dropdown-item:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--la-border-focus);
 }
 
 .la-dropdown-item-danger {
@@ -779,14 +784,18 @@ ${DARK_THEME}
     flex-wrap: wrap;
     gap: 0.375rem;
     flex: 1;
+    min-width: 0;
 }
 
 .la-profile-tag {
     display: inline-block;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     font-size: 0.75rem;
     font-weight: var(--la-font-weight-medium);
     padding: 0.125rem 0.5rem;
-    border-radius: var(--la-radius-full);
+    /* A pill on one line, and text of several lines stays off the corners. */
+    border-radius: var(--la-radius-lg);
     background: var(--la-bg-muted);
     color: var(--la-text-secondary);
     border: 1px solid var(--la-border);

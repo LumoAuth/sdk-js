@@ -1,5 +1,6 @@
 import { LumoAuthAddress, checkAuthorizationDetails, normalizeCustomDomain, signOutAllowedOrigins, type AuthorizationDetail, type ClientAuthentication, type DpopProofProvider, type JwsPrivateKey } from '@lumoauth/shared';
 import { DEFAULT_DOMAIN } from './defaults';
+import { checkAllowedLoginParams, checkSignInParams, type LoginLinkParam, type SignInParams } from './authorization-params';
 
 export interface LumoAuthNextConfig {
     /**
@@ -37,6 +38,14 @@ export interface LumoAuthNextConfig {
     /** Where to send a signed-out user. @default '/' */
     afterSignOutUrl?: string;
     /**
+     * Where to send a person whose sign-in failed or who declined: a path of
+     * this app that needs no sign-in. The reason is added as
+     * `?sign_in_error=<code>`, one of the fixed codes of `SignInErrorCode`
+     * (`access_denied` when the person declined). A session that the person
+     * already had stays. @default the `afterSignOutUrl`, with the same parameter
+     */
+    signInErrorUrl?: string;
+    /**
      * Other origins whose pages may sign the person out with a POST to
      * `{basePath}/logout`, for example `['https://portal.example.com']`.
      * @default [] (none)
@@ -55,6 +64,24 @@ export interface LumoAuthNextConfig {
     afterSignInUrl?: string;
     /** OAuth scopes. @default 'openid profile email' */
     scope?: string;
+    /**
+     * Parameters for each sign-in: `organization`, `login_hint`,
+     * `acr_values`, `prompt`, `max_age` and `ui_locales`. An object, or a
+     * function of the login request (called on each `GET {basePath}/login`).
+     * They win over the parameters of the login link. An object is checked
+     * when the config is read; another name throws.
+     */
+    authorizationParams?: SignInParams | ((request: Request) => SignInParams | undefined | Promise<SignInParams | undefined>);
+    /**
+     * Parameters that a link to `{basePath}/login` may carry, for example
+     * `['login_hint', 'organization']` for `/api/auth/login?login_hint=…`:
+     * any of `organization`, `login_hint`, `acr_values` and `prompt`. A
+     * parameter that `authorizationParams` sets is never replaced, and
+     * `acr_values` counts only from a page of this app
+     * (`Sec-Fetch-Site: same-origin`), so that a link from elsewhere cannot
+     * ask for a weaker sign-in. @default [] (none)
+     */
+    allowedLoginParams?: LoginLinkParam[];
     /**
      * RFC 9396 authorization details for each sign-in: what the person
      * authorizes beyond the scope, for example `[{ type:
@@ -236,7 +263,14 @@ export function resolveConfig(overrides: Partial<LumoAuthNextConfig> = {}): Lumo
         redirectUri: overrides.redirectUri || env.NEXT_PUBLIC_REDIRECT_URI || undefined,
         afterSignOutUrl: overrides.afterSignOutUrl ?? '/',
         signOutAllowedOrigins: signOutAllowedOrigins(overrides.signOutAllowedOrigins, '@lumoauth/nextjs: signOutAllowedOrigins'),
+        signInErrorUrl: overrides.signInErrorUrl,
         afterSignInUrl: overrides.afterSignInUrl ?? '/',
+        // As below: an object is checked here, a function's result on each sign-in.
+        authorizationParams:
+            typeof overrides.authorizationParams === 'function'
+                ? overrides.authorizationParams
+                : checkSignInParams(overrides.authorizationParams),
+        allowedLoginParams: checkAllowedLoginParams(overrides.allowedLoginParams),
         scope: overrides.scope ?? 'openid profile email',
         // A list is checked here; a function's result on each sign-in.
         authorizationDetails:
@@ -273,6 +307,9 @@ export function resolveConfig(overrides: Partial<LumoAuthNextConfig> = {}): Lumo
                 '(NEXT_PUBLIC_LUMOAUTH_DOMAIN only for the EU region: https://eu.app.lumoauth.dev), ' +
                 'or pass them to createRouteHandler({ ... }).',
         );
+    }
+    if (cfg.signInErrorUrl !== undefined && !/^\/(?![\/\\])/.test(cfg.signInErrorUrl)) {
+        throw new Error('@lumoauth/nextjs: signInErrorUrl must be a path of this app, such as /sign-in-error.');
     }
     if (cfg.redirectUri && !isAbsoluteHttpUrl(cfg.redirectUri)) {
         throw new Error(

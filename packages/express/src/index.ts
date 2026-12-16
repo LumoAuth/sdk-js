@@ -270,10 +270,11 @@ export interface LumoAuthMiddlewareOptions {
    */
   autoRefresh?: boolean;
   /**
-   * On sign-out, revoke the refresh token (RFC 7009) and redirect through
-   * the OIDC end-session endpoint, so the LumoAuth session ends too. The
-   * end-session step needs an absolute `postLogoutRedirect`. Set `false` to
-   * only clear the local session. Default: `true`.
+   * On sign-out, redirect through the OIDC end-session endpoint, so the
+   * LumoAuth session ends too. This step needs an absolute
+   * `postLogoutRedirect`. Set `false` to sign the person out of this app
+   * only: the next sign-in then needs no password. Sign-out revokes the
+   * session's tokens (RFC 7009) with both values. Default: `true`.
    */
   endSessionOnLogout?: boolean;
   /**
@@ -773,13 +774,10 @@ async function handleLogout(
   saveSession(req, sessionState);
   req.user = undefined;
 
-  if (!options.endSession) {
-    res.redirect(postLogoutRedirect);
-    return;
-  }
-
   // Revoke the refresh token (this also revokes the access tokens issued
-  // with it). Best-effort: a failure must not block sign-out.
+  // with it), also when the LumoAuth session stays: this app has just
+  // dropped its only copy, and a token that nobody holds must not stay
+  // valid. Best-effort: a failure must not block sign-out.
   const revocable = tokens?.refresh_token ?? tokens?.access_token;
   if (revocable) {
     try {
@@ -790,6 +788,11 @@ async function handleLogout(
     } catch {
       // ignored
     }
+  }
+
+  if (!options.endSession) {
+    res.redirect(postLogoutRedirect);
+    return;
   }
 
   // End the LumoAuth session too. Otherwise the next /authorize signs the
@@ -995,9 +998,11 @@ function requestOrigin(req: Req): string | undefined {
 
 function sanitizeReturnTo(raw: unknown, fallback: string): string {
   // Open-redirect defence: only allow same-origin paths beginning with `/`
-  // and not starting with `//` (protocol-relative).
+  // and not starting with `//` (protocol-relative). Browsers read a
+  // backslash as a slash and drop tabs and line breaks, so a path with one of
+  // them is refused as well.
   if (typeof raw !== 'string') return fallback;
-  if (!raw.startsWith('/') || raw.startsWith('//')) return fallback;
+  if (!raw.startsWith('/') || raw.startsWith('//') || /[\\\x00-\x1f]/.test(raw)) return fallback;
   return raw;
 }
 

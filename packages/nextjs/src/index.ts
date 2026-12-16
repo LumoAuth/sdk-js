@@ -85,6 +85,9 @@ export type {
     RedirectToSignInProps,
     UseMagicLinkReturn,
     UseEmailFirstReturn,
+    SignInWithRedirectOptions,
+    SocialProviderOption,
+    CallbackResult,
 } from '@lumoauth/react';
 
 export { LumoAuthNextProvider } from './provider';

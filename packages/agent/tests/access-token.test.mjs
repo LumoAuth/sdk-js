@@ -134,6 +134,28 @@ test('discovery failure surfaces as jwks_fetch_failed', async () => {
     await rejects(verifyAccessToken(mint(), { issuer: ISSUER, resource: RESOURCE, fetch: fetchFn, jwksCache: new JwksCache() }), 'jwks_fetch_failed');
 });
 
+test('a failed refetch keeps the good keys, is shared, and says jwks_fetch_failed', async () => {
+    let calls = 0;
+    let down = false;
+    const fetchFn = async (url) => {
+        calls++;
+        if (down) throw new TypeError('fetch failed');
+        return url === `${ISSUER}/.well-known/openid-configuration`
+            ? Response.json({ jwks_uri: `${ISSUER}/.well-known/jwks.json` })
+            : Response.json(JWKS);
+    };
+    const opts = { issuer: ISSUER, resource: RESOURCE, fetch: fetchFn, jwksCache: new JwksCache() };
+    await verifyAccessToken(mint(), opts);
+    assert.equal(calls, 2);
+
+    down = true;
+    await Promise.all(
+        Array.from({ length: 10 }, () => rejects(verifyAccessToken(mint({}, { kid: 'nope' }), opts), 'jwks_fetch_failed')),
+    );
+    assert.equal(calls, 3, 'ten unknown kids share one refetch');
+    await verifyAccessToken(mint(), opts);
+});
+
 // ─── Rejections ───────────────────────────────────────────────────────
 
 test('rejects the wrong audience, issuer, typ, algorithms and signatures', async () => {

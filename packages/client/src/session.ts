@@ -49,6 +49,14 @@ const PROACTIVE_WINDOW_MS = 30_000;
 /** Never schedule a timer shorter than this, to avoid a refresh storm. */
 const MIN_TIMER_MS = 5_000;
 
+/**
+ * How long a sign-out waits for the revocation. The request itself goes on
+ * after that, also when the page goes away (`keepalive`).
+ */
+const REVOKE_WAIT_MS = 2_000;
+/** Refresh tokens of replaced sessions that are kept for the sign-out. */
+const MAX_REPLACED = 10;
+
 /** Cross-tab channel name. Also used as the leader-election lock name. */
 const CHANNEL = 'lumoauth.session';
 
@@ -76,6 +84,8 @@ export interface SessionOptions {
 interface Broadcast {
     type: 'tokens' | 'changed' | 'signout';
     tokens?: StoredTokens;
+    /** The tokens come from a new sign-in, not from a refresh of the same one. */
+    signIn?: boolean;
 }
 
 export class LumoAuthSession {
@@ -86,6 +96,14 @@ export class LumoAuthSession {
     private channel: BroadcastChannel | null = null;
     private unsubscribeStorage: (() => void) | null = null;
     private inflightRefresh: Promise<string | null> | null = null;
+    /** Goes up when the session ends, so that a refresh still under way cannot bring it back. */
+    private ended = 0;
+    /**
+     * Refresh tokens that another sign-in replaced while this tab was open
+     * (a sign-in in a second tab reaches this one over the channel). Each can
+     * belong to a grant of its own, so the sign-out revokes them too.
+     */
+    private replaced = new Set<string>();
 
     private readonly auth: AuthModule;
     private readonly storage: TokenStorage;
@@ -131,7 +149,9 @@ export class LumoAuthSession {
 
     /** Load persisted tokens and settle into signed-in or signed-out. */
     async hydrate(): Promise<void> {
+        const ended = this.ended;
         const tokens = await this.storage.get();
+        if (this.ended !== ended) return; // Signed out meanwhile: these tokens are from before.
         this.tokens = tokens;
 
         if (!tokens.accessToken) {
@@ -163,16 +183,14 @@ export class LumoAuthSession {
         return this.tokens;
     }
 
-    private async persist(tokens: StoredTokens, broadcast = true): Promise<void> {
+    private async persist(tokens: StoredTokens, signIn = false): Promise<void> {
         this.tokens = tokens;
         await this.storage.set(tokens);
-        if (broadcast) {
-            this.channel?.postMessage(
-                (this.storage.broadcastTokens === true
-                    ? { type: 'tokens', tokens }
-                    : { type: 'changed' }) satisfies Broadcast,
-            );
-        }
+        this.channel?.postMessage(
+            (this.storage.broadcastTokens === true
+                ? { type: 'tokens', tokens, ...(signIn ? { signIn } : {}) }
+                : { type: 'changed' }) satisfies Broadcast,
+        );
         this.onTokens?.(tokens);
     }
 
@@ -228,6 +246,7 @@ export class LumoAuthSession {
             return null;
         }
 
+        const ended = this.ended;
         const run = async (): Promise<string | null> => {
             // Another tab may have refreshed while we waited for the lock.
             //
@@ -238,6 +257,8 @@ export class LumoAuthSession {
             // broadcasts, and onBroadcast() updates `this.tokens`. Consulting
             // both makes the check work for shared and per-tab adapters alike.
             const stored = await this.storage.get();
+            // Signed out while this call waited: what it read is from before.
+            if (this.ended !== ended) return null;
             const fresher = [stored, this.tokens]
                 .filter((t) => t.accessToken && t.expiresAt)
                 .sort((a, b) => (b.expiresAt ?? 0) - (a.expiresAt ?? 0))[0];
@@ -260,12 +281,18 @@ export class LumoAuthSession {
 
             try {
                 const res = await this.auth.refreshToken(refreshToken);
+                if (this.ended !== ended) {
+                    // Signed out while the request was under way: the new
+                    // tokens are not kept here, and they end at LumoAuth too.
+                    await this.revoke([res.refresh_token ?? refreshToken]);
+                    return null;
+                }
                 await this.persist(LumoAuthSession.tokensFrom(res, this.tokens));
                 this.scheduleRefresh();
                 this.emit({ status: 'authenticated', isLoaded: true, isSignedIn: true, error: null });
                 return this.tokens.accessToken;
             } catch {
-                await this.clearSession('refresh_failed');
+                if (this.ended === ended) await this.clearSession('refresh_failed');
                 return null;
             }
         };
@@ -314,7 +341,8 @@ export class LumoAuthSession {
 
     /** Adopt tokens obtained elsewhere (e.g. a completed code exchange). */
     async adopt(res: TokenResponse): Promise<void> {
-        await this.persist(LumoAuthSession.tokensFrom(res, this.tokens));
+        this.rememberReplaced(res.refresh_token ?? null);
+        await this.persist(LumoAuthSession.tokensFrom(res, this.tokens), true);
         this.scheduleRefresh();
         this.emit({ status: 'authenticated', isLoaded: true, isSignedIn: true, error: null });
     }
@@ -329,7 +357,70 @@ export class LumoAuthSession {
     }
 
     /**
-     * Drop the session.
+     * Sign out: drop the session in this tab and tell the other tabs, then
+     * revoke it at LumoAuth (RFC 7009). The refresh token is revoked, which
+     * also ends the access tokens of the same sign-in, whether or not the
+     * access token has run out. Without a refresh token the access token is
+     * revoked. A tab that gets the signal does the same with its own tokens.
+     *
+     * The local session goes first, and the revocation is best-effort: no
+     * answer, an error or no network never keeps the person signed in here.
+     * With a server-managed store (the cookie adapter) the server revokes.
+     *
+     * This does not end the LumoAuth session of the browser: send the browser
+     * to `auth.buildEndSessionUrl()` with the returned `idToken` for that, as
+     * `@lumoauth/react` does. `emit` is explained at {@link clearSession}.
+     *
+     * @returns the tokens that were dropped.
+     */
+    async signOut(opts: { emit?: boolean } = {}): Promise<StoredTokens> {
+        const held = this.tokens;
+        // Not read yet (a sign-out right after the page load), or changed by
+        // another tab. A server-managed store has no refresh token to give.
+        const stored = this.storage.serverManaged ? EMPTY_TOKENS : await (async () => this.storage.get())().catch(() => EMPTY_TOKENS);
+        const revoked = this.revokeSession([held, stored]);
+        await this.clearSession(null, opts);
+        await revoked;
+        return held.accessToken ? held : stored;
+    }
+
+    /** Revoke what `sessions` and the replaced sessions still hold. Never throws; waits a short time at most. */
+    private revokeSession(sessions: StoredTokens[]): Promise<void> {
+        const refreshTokens = new Set(this.replaced);
+        this.replaced.clear();
+        for (const s of sessions) if (s.refreshToken) refreshTokens.add(s.refreshToken);
+        const live = sessions.find((s) => s.accessToken && !(s.expiresAt && s.expiresAt <= Date.now()));
+        return this.revoke([...refreshTokens], refreshTokens.size === 0 ? live?.accessToken : null);
+    }
+
+    private async revoke(refreshTokens: string[], accessToken?: string | null): Promise<void> {
+        if (this.storage.serverManaged) return;
+        const one = async (token: string, tokenTypeHint: 'access_token' | 'refresh_token') =>
+            // No Authorization header: the access token may have run out, and
+            // the endpoint wants the client ID only (a public client).
+            this.auth.revokeToken(token, undefined, { tokenTypeHint, keepalive: true });
+        const requests = refreshTokens.map((t) => one(t, 'refresh_token'));
+        if (accessToken) requests.push(one(accessToken, 'access_token'));
+        if (requests.length === 0) return;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const limit = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, REVOKE_WAIT_MS);
+        });
+        await Promise.race([Promise.allSettled(requests), limit]);
+        clearTimeout(timer);
+    }
+
+    /** Keep the current refresh token for the sign-out when a session with another one takes its place. */
+    private rememberReplaced(next: string | null): void {
+        const current = this.tokens.refreshToken;
+        if (!current || current === next || this.storage.serverManaged) return;
+        this.replaced.add(current);
+        if (this.replaced.size > MAX_REPLACED) this.replaced.delete(this.replaced.values().next().value as string);
+    }
+
+    /**
+     * Drop the session in this browser only. The tokens stay valid at
+     * LumoAuth; {@link signOut} revokes them too.
      *
      * `emit: false` clears tokens and storage without notifying subscribers.
      * That is required during sign-out: emitting re-renders the tree, which
@@ -345,6 +436,7 @@ export class LumoAuthSession {
         const { broadcast = true, emit = true, keepStorage = false } = opts;
         if (this.timer) clearTimeout(this.timer);
         this.timer = null;
+        this.ended++;
         this.tokens = EMPTY_TOKENS;
         // `keepStorage`: a server-managed store whose sign-out the browser
         // navigates to; the server clears its own session there.
@@ -360,6 +452,9 @@ export class LumoAuthSession {
     private onBroadcast(msg: Broadcast): void {
         if (!msg) return;
         if (msg.type === 'signout') {
+            // This tab can hold a sign-in of its own, which the other tab
+            // does not know: revoke it as well. Twice the same token is fine.
+            void this.revokeSession([this.tokens]);
             // Do not re-broadcast: that would ping-pong between tabs.
             void this.clearSession(null, { broadcast: false });
             return;
@@ -374,6 +469,7 @@ export class LumoAuthSession {
         // any script of the origin can read and write anyway: a tab with the
         // memory or cookie store never takes tokens that a script posted.
         if (msg.type === 'tokens' && msg.tokens && this.storage.broadcastTokens === true) {
+            if (msg.signIn) this.rememberReplaced(msg.tokens.refreshToken);
             this.tokens = msg.tokens;
             this.scheduleRefresh();
             this.emit({ status: 'authenticated', isLoaded: true, isSignedIn: true, error: null });
