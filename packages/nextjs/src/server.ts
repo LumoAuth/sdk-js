@@ -21,8 +21,11 @@ export {
     withBearerToken,
     type BearerTokenOptions,
     type BearerTokenContext,
+    withAccessToken,
+    type AccessTokenRouteOptions,
+    type AccessTokenRouteContext,
 } from './bearer';
-export { AccessTokenError, type AccessTokenClaims } from '@lumoauth/agent';
+export { AccessTokenError, type AccessTokenClaims, type AccessTokenPrincipal } from '@lumoauth/agent';
 // The SDK error classes, for instanceof checks in route handlers. Import them
 // from here on the server: a class imported from the client entry is a client
 // reference there.
@@ -34,6 +37,8 @@ export {
     LumoAuthNotFoundError,
     LumoAuthRateLimitError,
     LumoAuthBudgetExceededError,
+    LumoAuthLimitExceededError,
+    LumoAuthTooManyPendingApprovalsError,
     LumoAuthValidationError,
     LumoAuthConfigError,
     LumoAuthNetworkError,

@@ -57,7 +57,7 @@ It works with any framework, or with none. It is part of the
 
 ## Requirements
 
-- A runtime with `fetch` and Web Crypto: every current browser, Node 18 or newer, Deno or Bun.
+- A runtime with `fetch` and Web Crypto: every current browser, Node 20 or newer, Deno or Bun.
 - TypeScript 5 or newer is recommended. It is not required.
 - A LumoAuth organization and an OAuth client. For browser apps, use a **public** client with PKCE.
 
@@ -161,7 +161,7 @@ await client.auth.buildAuthorizationUrl({
 | `clientId` | `string` | none | OAuth client ID. Needed for `auth`. |
 | `authStrategy` | `'pkce' \| 'password'` | `'pkce'` | PKCE is the flow for browsers. `'password'` is deprecated: LumoAuth does not offer the password grant. |
 | `timeout` | `number` | `30000` | Request timeout in milliseconds |
-| `cache` | `boolean \| { ttl?: number; maxSize?: number }` | on: 5 minutes, 1000 entries | Cache for permission-check results. `false` turns it off. |
+| `cache` | `false \| { ttl: number; maxSize?: number }` | off | Keeps permission-check results in memory for `ttl` milliseconds, at most 60 000. See [Caching](#caching). |
 | `headers` | `Record<string, string>` | none | Extra headers on every request |
 | `fetch` | `typeof fetch` | global `fetch` | A custom `fetch`, for tests or older runtimes |
 
@@ -227,7 +227,7 @@ const canPublish = await client.permissions.checkAll(['document.edit', 'document
 `check`, `checkAny` and `checkAll` return a boolean. The `…Detailed` variants return the full
 response from the server. These calls check the user whose token you passed. To check a
 different user or an agent, pass `{ userId }` or `{ agentId }` as the third argument. That needs
-the `authz:check` scope or the `authz.check` permission; see the
+the `authz:check` scope; see the
 [workspace README](../../README.md#check-permissions-rbac).
 
 To list every permission that the user holds, the token needs the `authz:read` scope:
@@ -754,7 +754,7 @@ use your organization's credential, or for admin calls, use
 
 ```ts
 import express from 'express';
-import { LumoAuth, LumoAuthApiError } from '@lumoauth/client';
+import { LumoAuth, lumoAuthFailureAnswer } from '@lumoauth/client';
 
 const app = express();
 
@@ -773,8 +773,10 @@ function requirePermission(...permissions: string[]) {
       }
       next();
     } catch (err) {
-      if (err instanceof LumoAuthApiError) return res.status(err.statusCode ?? 502).json({ error: err.message });
-      next(err);
+      // The check carried the caller's own token, so a 401 or 403 stays. An outage is 503.
+      const answer = lumoAuthFailureAnswer(err, { credential: 'caller' });
+      if (!answer) return next(err);
+      res.status(answer.status).set(answer.headers).json(answer.body);
     }
   };
 }
@@ -786,17 +788,18 @@ app.delete('/api/documents/:id', requirePermission('document.delete'), (req, res
 
 ## Caching
 
-Permission-check results are cached in memory for 5 minutes by default. This removes most
-repeated calls from a user interface.
+The client keeps no permission answer by default: every check is a request to LumoAuth. The `cache`
+option keeps the answers for a lifetime that you state. It saves repeated calls from a user
+interface.
 
 ```ts
-new LumoAuth({ baseUrl, token, cache: false });                    // no cache
-new LumoAuth({ baseUrl, token, cache: { ttl: 600_000 } });         // 10 minutes
+new LumoAuth({ baseUrl, token, cache: { ttl: 30_000 } });          // 30 seconds; at most 60_000
 client.clearCache();                                               // after a role change
 ```
 
-Call `clearCache()` after the user's roles, groups or attributes change. Otherwise the client can
-return an old answer until the entry expires.
+With the option on, a revoked permission can keep passing for up to that lifetime. Call
+`clearCache()` after the user's roles, groups or attributes change. `cache: true` and a lifetime
+above 60 000 throw `LumoAuthConfigError`.
 
 ## Errors
 
@@ -925,7 +928,7 @@ Every request and response also has a Zod schema, exported with its type, such a
 | The token exchange fails with a CORS error | Your origin is not in the OAuth client's allowed origins. | Add the origin to the client in the LumoAuth dashboard. |
 | A refresh succeeds once, then the user is signed out | The old refresh token was used again. LumoAuth rotates refresh tokens. | Save the new `refresh_token` from every refresh, or use `LumoAuthSession`. |
 | `LumoAuthRateLimitError` | Too many requests | Wait for `retryAfter` seconds, then retry. |
-| A permission change does not show up | The cached answer has not expired yet. | Call `client.clearCache()`. |
+| A permission change does not show up | The `cache` option is set, and the kept answer has not expired yet. | Call `client.clearCache()`. |
 
 ## Versioning and compatibility
 

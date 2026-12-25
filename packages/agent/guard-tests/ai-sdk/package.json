@@ -1,0 +1,17 @@
+{
+    "name": "lumoauth-guard-tests-ai-sdk",
+    "version": "0.0.0",
+    "private": true,
+    "description": "Tests of @lumoauth/agent/guard/ai-sdk against the real Vercel AI SDK. Not a workspace: it has its own lock file, so the workspace lock file holds no framework.",
+    "type": "module",
+    "scripts": {
+        "test": "node --test *.test.mjs",
+        "typecheck": "node ../../../../node_modules/typescript/bin/tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --skipLibCheck types.check.ts"
+    },
+    "dependencies": {
+        "ai": "7.1.20"
+    },
+    "engines": {
+        "node": ">=20.0.0"
+    }
+}

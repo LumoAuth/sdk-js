@@ -1,3 +1,4 @@
+import { INSPECT, debugText, publicId } from '../utils/debug';
 import {
     LumoAuthAuthenticationError,
     LumoAuthConfigError,
@@ -7,6 +8,7 @@ import {
 } from '../errors';
 import { LumoAuthAddress, type RouteName } from '../routes';
 import { HttpClient } from '../utils/http';
+import type { TraceparentProvider } from '../utils/trace';
 
 /**
  * Personal Agent Protocol (Poppy 1.0) Session verification.
@@ -229,6 +231,8 @@ export interface PoppyModuleConfig {
     timeout?: number;
     /** Custom fetch implementation. */
     fetch?: typeof globalThis.fetch;
+    /** Returns the W3C `traceparent` of the caller's current work, for the header that every request carries. */
+    traceparentProvider?: TraceparentProvider;
     /** Extra headers applied to every request. A credential header among them is not sent. */
     headers?: Record<string, string>;
 }
@@ -254,6 +258,22 @@ export class PoppyModule {
         // A malformed custom domain is an error now, not at the first call.
         new LumoAuthAddress(config);
         this.config = config;
+    }
+
+    /** What `JSON.stringify()` and `console.log()` show: public values, and never a secret, a key or a token. */
+    toJSON(): Record<string, unknown> {
+        return {
+            baseUrl: this.config.baseUrl,
+            customDomain: this.config.customDomain,
+            orgId: this.config.orgId,
+            clientId: publicId(this.config.clientId),
+            configured: Boolean(this.config.clientId && this.config.clientSecret),
+        };
+    }
+
+    /** @internal */
+    [INSPECT](): string {
+        return debugText('PoppyModule', this.toJSON());
     }
 
     /**
@@ -369,6 +389,8 @@ export class PoppyModule {
             timeout,
             fetch,
             headers,
+            // These calls carry a client secret, so they run on a server.
+            traceparent: this.config.traceparentProvider ?? true,
         });
         return this.http;
     }

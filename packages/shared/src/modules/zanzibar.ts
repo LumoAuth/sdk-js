@@ -104,7 +104,7 @@ export class ZanzibarModule {
      * subject have the relation", `expand` answers "who has it at all".
      *
      * Expansion always reveals other subjects, so the server requires the
-     * oracle privilege (the `authz.check` permission or the `authz:check`
+     * oracle privilege (the `authz:check`
      * scope). There is no self-service variant — a token that can only
      * check itself gets a 403.
      *

@@ -1,6 +1,6 @@
 // `.js`: see auth.ts.
 import { NextResponse, type NextRequest } from 'next/server.js';
-import { refreshServerSession } from './refresh';
+import { failureResponse, renewServerSession } from './refresh';
 import { resolveConfig, type LumoAuthNextConfig } from './config';
 import { LOGIN_PATH } from './defaults';
 import { appOrigin } from './origin';
@@ -120,9 +120,17 @@ export function lumoAuthMiddleware(options: MiddlewareOptions = {}) {
         }
 
         // The shared refresh sends the client secret of a confidential client.
-        const next = await refreshServerSession(cfg, session);
-        if (next) {
-            const sealed = await seal(next, cfg.secret);
+        const renewal = await renewServerSession(cfg, session);
+        if ('failure' in renewal) {
+            // LumoAuth did not answer, or it refused the client secret. The
+            // refresh token was not refused, so the session cookie stays. A
+            // protected route answers 503 or 502, not a redirect to sign-in:
+            // the person is still signed in. Another route renders, and
+            // `auth()` reports a stale token.
+            return isProtected ? failureResponse(renewal.failure) : NextResponse.next();
+        }
+        if ('session' in renewal) {
+            const sealed = await seal(renewal.session, cfg.secret);
 
             // Forward to the page rendering THIS request...
             const headers = new Headers(req.headers);

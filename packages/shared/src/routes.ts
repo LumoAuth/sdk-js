@@ -9,7 +9,7 @@
 // routes, not part of the JSON API) are listed in the drift test's
 // KNOWN_DRIFT allowlist with an explanation.
 
-import { LumoAuthConfigError } from './errors';
+import { LumoAuthConfigError, LumoAuthValidationError } from './errors';
 
 export type RouteMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
 
@@ -84,6 +84,12 @@ export const ROUTES = {
     'agents.ask': { method: 'POST', path: '/orgs/{orgId}/api/v1/agents/ask' },
     'agents.me': { method: 'GET', path: '/orgs/{orgId}/api/v1/agents/me' },
     'agents.reportUsage': { method: 'POST', path: '/orgs/{orgId}/api/v1/agents/me/usage' },
+    // Tool-call receipts (AgentsModule.reportToolCalls()), with the agent's own token.
+    'agents.reportToolCalls': { method: 'POST', path: '/orgs/{orgId}/api/v1/agents/me/tool-calls' },
+    // Enrollment by code (LumoAgent.enroll() in @lumoauth/agent). No credential:
+    // the code that a signed-in person approves is the proof.
+    'agents.startEnrollment': { method: 'POST', path: '/orgs/{orgId}/api/v1/agents/enrollments' },
+    'agents.pollEnrollment': { method: 'POST', path: '/orgs/{orgId}/api/v1/agents/enrollments/token' },
     'agents.authorizeMcpTool': {
         method: 'POST',
         path: '/orgs/{orgId}/api/v1/agents/me/mcp/authorize',
@@ -106,6 +112,7 @@ export const ROUTES = {
         method: 'GET',
         path: '/orgs/{orgId}/api/v1/agents/me/approvals/{token}/status',
     },
+    'approvals.redeem': { method: 'POST', path: '/orgs/{orgId}/api/v1/agents/me/approvals/{token}/redeem' },
 
     // ── JIT (just-in-time permissions) ────────────────────────────────
     'jit.createTask': { method: 'POST', path: '/orgs/{orgId}/api/v1/jit/task' },
@@ -118,6 +125,7 @@ export const ROUTES = {
     },
     'jit.token': { method: 'POST', path: '/orgs/{orgId}/api/v1/jit/request/{requestId}/token' },
     'jit.pending': { method: 'GET', path: '/orgs/{orgId}/api/v1/jit/pending' },
+    'jit.redeem': { method: 'POST', path: '/orgs/{orgId}/api/v1/jit/redeem' },
 
     // ── MCP per-tool checks (MCP server's own client-credentials token) ─
     'mcp.authorizeTool': {
@@ -394,5 +402,52 @@ export class LumoAuthAddress {
         if (!this.isCustomDomain || this.orgId === '') return path;
         const own = `/orgs/${encodeURIComponent(this.orgId)}`;
         return path.startsWith(`${own}/`) ? path.slice(own.length) : path;
+    }
+
+    /**
+     * The absolute address of a request that carries the client's
+     * credential. `path` is a path that starts with one `/`, or a full
+     * `http(s)` URL of LumoAuth's own origin. Every other text is refused:
+     * `@other.example/x` or `.other.example/x` after the base URL would name
+     * another host, and the credential would go there. The result is
+     * checked: its origin is the origin of the base URL, or the call throws.
+     *
+     * @throws LumoAuthValidationError The message never holds the address.
+     */
+    requestUrl(path: string): string {
+        const refuse = (): never => {
+            throw new LumoAuthValidationError(
+                'The address of a request to LumoAuth must be a path that starts with "/", for example "/api/v1/oauth/userinfo", ' +
+                    "or a full URL of LumoAuth's own origin. A URL of another origin, a path without the leading \"/\" and an " +
+                    'address with a backslash or a control character are not accepted: the request holds a credential.',
+                [{ field: 'path' }],
+            );
+        };
+        if (typeof path === 'string' && /^https?:\/\//i.test(path)) {
+            // eslint-disable-next-line no-control-regex
+            if (/[\\\u0000-\u001f\u007f]/.test(path)) return refuse();
+            try {
+                const given = new URL(path);
+                const base = new URL(this.baseUrl);
+                if (given.origin === base.origin && given.username === '' && given.password === '') return path;
+            } catch {
+                // Not a URL: refused below.
+            }
+            return refuse();
+        }
+        // eslint-disable-next-line no-control-regex
+        if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || /[\\\u0000-\u001f\u007f]/.test(path)) {
+            return refuse();
+        }
+        const url = `${this.baseUrl}${this.rawPath(path)}`;
+        let sameOrigin = false;
+        try {
+            const base = new URL(this.baseUrl);
+            const parsed = new URL(url);
+            sameOrigin = parsed.origin === base.origin && parsed.username === '' && parsed.password === '';
+        } catch {
+            sameOrigin = false;
+        }
+        return sameOrigin ? url : refuse();
     }
 }

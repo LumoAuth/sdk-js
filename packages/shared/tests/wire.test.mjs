@@ -103,7 +103,11 @@ test('userId and agentId together are rejected before any request', async () => 
 
 test('the cache keeps answers for different subjects apart', async () => {
     const { http, calls } = recorder({ token: 'tok' }, CHECK, { ...CHECK, allowed: false });
-    const permissions = new PermissionsModule(http);
+    const permissions = new PermissionsModule(http, { cache: { ttl: 30_000 } });
+    assert.equal(await permissions.check('doc.edit'), true);
+    assert.equal(await permissions.check('doc.edit', undefined, { userId: USER }), false);
+    assert.equal(calls.length, 2);
+    // Each of the two is kept for itself.
     assert.equal(await permissions.check('doc.edit'), true);
     assert.equal(await permissions.check('doc.edit', undefined, { userId: USER }), false);
     assert.equal(calls.length, 2);

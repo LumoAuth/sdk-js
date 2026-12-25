@@ -258,7 +258,9 @@ test('verifyDpopProof checks the header, key/alg pairing, iat window and jti len
     const old = signer.createProof({ method: 'GET', url: RESOURCE });
     await rejects(verifyDpopProof(old, { ...opts, now: () => now() + 400 }), 'invalid_dpop_proof', /iat/);
     await rejects(verifyDpopProof(old, { ...opts, now: () => now() - 120 }), 'invalid_dpop_proof', /iat/);
-    await verifyDpopProof(old, { ...opts, now: () => now() + 200 });
+    // 200 seconds old: refused by default (60), accepted when the option raises the age to 300.
+    await rejects(verifyDpopProof(old, { ...opts, now: () => now() + 200 }), 'invalid_dpop_proof', /iat/);
+    await verifyDpopProof(old, { ...opts, maxAgeSeconds: 300, now: () => now() + 200 });
 
     // Short jti.
     const shortSigner = DpopProofSigner.generate();

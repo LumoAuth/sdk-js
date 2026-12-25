@@ -127,13 +127,14 @@ No module needs `orgId` on a custom domain. A module that takes an
 object has its own `customDomain` option, and `baseUrl` and `orgId` are then
 optional.
 
-The `cache` option of `PermissionsModule` takes `false`, or
-`{ ttl?, maxSize? }`. The defaults are a 5-minute TTL and 1 000 entries.
+The `cache` option of `PermissionsModule` takes `false`, which is the default,
+or `{ ttl, maxSize? }`. `ttl` is in milliseconds and at most 60 000. `maxSize`
+is at most 1 000 entries. `cache: true` throws `LumoAuthConfigError`.
 
 Every check method of `PermissionsModule` takes an optional third argument,
 `{ userId }` or `{ agentId }`, to check that subject instead of the caller.
 The SDK sends it as `subject: { type, id }`. The caller needs the
-`authz:check` scope or the `authz.check` permission. `AbacModule` sends its
+`authz:check` scope. `AbacModule` sends its
 `context` argument as the ABAC `environment`, and `checkBulk()` sends its
 entries as `checks`.
 

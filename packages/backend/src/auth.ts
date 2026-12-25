@@ -266,7 +266,8 @@ export class BackendAuthModule extends AuthModule {
     private readonly defaultClientSecret: string | undefined;
 
     constructor(config: AuthModuleConfig & { clientSecret?: string }) {
-        super(config);
+        // A server-side client: every request to LumoAuth carries `traceparent`.
+        super({ ...config, traceparent: config.traceparent ?? true });
         this.defaultClientSecret = config.clientSecret;
     }
 
@@ -588,7 +589,7 @@ export class BackendAuthModule extends AuthModule {
      * const { url, codeVerifier, state } = await lumo.auth.buildAuthorizationUrl({
      *   redirectUri: 'https://app.example.com/auth/callback',
      *   usePar: true,
-     *   requestObject: (params) => lumo.auth.createRequestObject(params, { key: process.env.APP_PRIVATE_KEY!, kid: 'app-2026-11' }),
+     *   requestObject: (params) => lumo.auth.createRequestObject(params, { key: process.env.LUMOAUTH_CLIENT_PRIVATE_KEY!, kid: 'app-2026-11' }),
      * });
      * ```
      */

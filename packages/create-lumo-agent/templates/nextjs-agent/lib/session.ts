@@ -26,7 +26,7 @@ export async function requirePerson(request: Request): Promise<Person | NextResp
   const { redirectUri } = resolveConfig();
   // The address of this app comes from the settings, not from the request: a
   // client can send any Host or X-Forwarded-Host header.
-  if (!redirectUri) throw new Error('Set NEXT_PUBLIC_REDIRECT_URI, for example http://localhost:3000/auth/callback');
+  if (!redirectUri) throw new Error('Set NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI, for example http://localhost:3000/auth/callback');
   if (request.headers.get('origin') !== new URL(redirectUri).origin) {
     return refuse(403, 'forbidden_origin');
   }

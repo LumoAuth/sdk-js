@@ -68,13 +68,14 @@ test('usePar for a public client sends client_id only', async () => {
     }
 });
 
-test('a refused push goes to the error handler and starts no sign-in', async () => {
-    const app = await startApp({ usePar: true, clientSecret: 'wrong' }, () => ({ status: 401, body: { error: 'invalid_client', error_description: 'Client authentication failed' } }));
+test('a refused push starts no sign-in, and the visitor gets 502, not the 401 of LumoAuth', async () => {
+    const app = await startApp({ usePar: true, clientSecret: 'wrong', logger: false }, () => ({ status: 401, body: { error: 'invalid_client', error_description: 'Client authentication failed' } }));
     try {
         const res = await fetch(`${app.origin}/auth/login`, { redirect: 'manual' });
-        assert.equal(res.status, 500);
+        // The application's client secret is wrong: the visitor cannot repair that.
+        assert.equal(res.status, 502);
         const body = await res.json();
-        assert.equal(body.error, 'LumoAuthAuthenticationError');
+        assert.deepEqual(body, { error: 'server_error' });
         assert.equal(res.headers.get('location'), null);
         assert.equal(res.headers.get('set-cookie'), null, 'no flow was stored');
     } finally {

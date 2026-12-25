@@ -1,25 +1,24 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import { LumoAuth, LumoAuthApiError } from '@lumoauth/client';
+import { LumoAgent, LumoAuthApiError, LumoAuthConfigError } from '@lumoauth/agent';
+import { LumoAuth } from '@lumoauth/client';
+import { AGENT_PROFILE, lumoAddress } from './agent-config.mjs';
 import type { Person } from './session';
 
 // `baseUrl` is the root address of LumoAuth, without /orgs/...
-const baseUrl = process.env.NEXT_PUBLIC_LUMOAUTH_DOMAIN;
-const orgId = process.env.NEXT_PUBLIC_LUMOAUTH_ORG_ID;
-
-if (!baseUrl) throw new Error('NEXT_PUBLIC_LUMOAUTH_DOMAIN must be set');
-if (!orgId) throw new Error('NEXT_PUBLIC_LUMOAUTH_ORG_ID must be set');
+const { baseUrl, orgId } = lumoAddress();
 
 /**
- * LumoAuth as the agent. The agent's access token carries its identity, and
- * LumoAuth enforces what the agent may do with the capabilities and policies
- * that you set in the portal.
+ * LumoAuth as the agent. The agent has no token and no secret in an
+ * environment file: it loads the enrollment that `npm run enroll` stored on
+ * this machine, and signs in with the key of that enrollment. LumoAuth
+ * enforces what the agent may do with the capabilities that the approver
+ * granted and with the policies of the portal.
+ *
+ * Creating the agent makes no request. On a machine that is not enrolled,
+ * the first call throws LumoAuthConfigError (see `lumoError` below).
  */
-export const agentClient = new LumoAuth({
-  baseUrl,
-  orgId,
-  token: () => process.env.LUMOAUTH_AGENT_TOKEN ?? '',
-});
+export const agent = new LumoAgent({ baseUrl, orgId, profile: AGENT_PROFILE });
 
 /**
  * Whether the signed-in person holds a permission. LumoAuth answers from the
@@ -27,15 +26,22 @@ export const agentClient = new LumoAuth({
  * never gets the cached answer of another.
  */
 export function personMay(person: Person, permission: string): Promise<boolean> {
-  return new LumoAuth({ baseUrl: baseUrl!, orgId, token: person.accessToken }).permissions.check(permission);
+  return new LumoAuth({ baseUrl, orgId, token: person.accessToken }).permissions.check(permission);
 }
 
 /**
- * The answer of a route when a call to LumoAuth fails. Examples: the agent
- * token has expired, or the agent may not act on behalf of users
+ * The answer of a route when a call to LumoAuth fails. Examples: the machine
+ * is not enrolled, or the agent may not act on behalf of users
  * (`delegation_not_permitted`). The action does not run.
  */
 export function lumoError(err: unknown) {
+  if (err instanceof LumoAuthConfigError) {
+    console.error(err.message);
+    return NextResponse.json(
+      { error: 'agent_not_enrolled', reason: 'Run `npm run enroll` on the server and approve the code.' },
+      { status: 503 },
+    );
+  }
   console.error(err);
   if (err instanceof LumoAuthApiError) {
     return NextResponse.json(

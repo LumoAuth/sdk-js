@@ -63,9 +63,27 @@ test('usePar for a public client sends client_id only', async () => {
     assert.equal(calls[0].body.has('client_secret'), false);
 });
 
-test('a refused push throws, so Next.js answers 500 and logs it; no cookie is set', async () => {
+test('a refused push starts no sign-in: the visitor gets 502, not the 401 of LumoAuth, and no cookie is set', async (t) => {
+    const lines = [];
+    t.mock.method(console, 'warn', (line) => lines.push(line));
     answer = { status: 401, body: { error: 'invalid_client', error_description: 'Client authentication failed' } };
-    await assert.rejects(login(createRouteHandler({ usePar: true, clientSecret: 'wrong' })), (e) => e.name === 'LumoAuthAuthenticationError');
+    const res = await login(createRouteHandler({ usePar: true, clientSecret: 'wrong' }));
+    // The application's client secret is wrong: the visitor cannot repair that.
+    assert.equal(res.status, 502);
+    assert.deepEqual(await res.json(), { error: 'server_error' });
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('set-cookie'), null);
+    assert.equal(res.headers.get('location'), null);
+    // The reason is in the log once, without the secret.
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^\[lumoauth\] sign-in: answered 502 server_error\. LumoAuthAuthenticationError/);
+    assert.ok(!lines[0].includes('wrong'));
+
+    // LumoAuth out of reach: 503.
+    answer = { status: 503, body: { error: 'server_error' } };
+    const down = await login(createRouteHandler({ usePar: true, clientSecret: 's' }));
+    assert.equal(down.status, 503);
+    assert.deepEqual(await down.json(), { error: 'temporarily_unavailable' });
 });
 
 test('without usePar the authorization URL carries the parameters and nothing is pushed', async () => {

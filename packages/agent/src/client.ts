@@ -2,7 +2,17 @@ import { generateKeypair, jwkThumbprint, publicJwkFromPrivateKey, type AAuthJwk,
 import { signRequest, type SignRequestOptions } from './signing';
 import { discoverAAuthIssuer, verifyAuthToken, type AAuthTokenClaims, type VerifyAuthTokenOptions } from './verify';
 import { AAuthError } from './errors';
-import { LumoAuthAddress, LumoAuthConfigError, LumoAuthNetworkError, type RouteName } from '@lumoauth/shared';
+import {
+    LumoAuthAddress,
+    LumoAuthConfigError,
+    LumoAuthNetworkError,
+    traceFetch,
+    type RouteName,
+    type TraceparentProvider,
+    readEnv,
+    INSPECT,
+    debugText,
+} from '@lumoauth/shared';
 
 // ─── Types ────────────────────────────────────────────────────────────
 
@@ -43,6 +53,12 @@ export interface AAuthClientOptions {
     kid?: string;
     /** Custom fetch implementation (defaults to the global `fetch`). */
     fetch?: typeof globalThis.fetch;
+    /**
+     * Returns the W3C `traceparent` of the caller's current work. Every
+     * request to LumoAuth carries a `traceparent` header: the value of this
+     * function, else the current OpenTelemetry span, else a new trace.
+     */
+    traceparentProvider?: TraceparentProvider;
     /** Request timeout in milliseconds. Default: 30 000 ms. */
     timeout?: number;
 }
@@ -109,9 +125,6 @@ interface RawTokenResponse {
     error_description?: string;
 }
 
-function envVar(name: string): string | undefined {
-    return typeof process !== 'undefined' && process.env ? process.env[name] : undefined;
-}
 
 // ─── Client ───────────────────────────────────────────────────────────
 
@@ -128,7 +141,7 @@ function envVar(name: string): string | undefined {
  *
  * const client = new AAuthClient({
  *   agentIdentifier: 'https://my-agent.example.com',
- *   privateKeyPem: process.env.AGENT_PRIVATE_KEY!,
+ *   privateKeyPem: process.env.LUMOAUTH_AGENT_PRIVATE_KEY!,
  *   baseUrl: 'https://app.lumoauth.dev',
  *   orgId: 'acme-corp',
  * });
@@ -175,16 +188,36 @@ export class AAuthClient {
         this.privateKeyPem = options.privateKeyPem;
         // Checks the custom domain now. A custom domain wins over the base URL.
         this.address = new LumoAuthAddress({
-            baseUrl: options.baseUrl ?? envVar('LUMOAUTH_URL') ?? 'https://app.lumoauth.dev',
-            orgId: options.orgId ?? envVar('LUMOAUTH_ORG_ID') ?? '',
-            customDomain: options.customDomain ?? envVar('LUMOAUTH_CUSTOM_DOMAIN'),
+            baseUrl: options.baseUrl ?? readEnv('LUMOAUTH_URL') ?? 'https://app.lumoauth.dev',
+            orgId: options.orgId ?? readEnv('LUMOAUTH_ORG_ID', 'LUMO_ORG_ID') ?? '',
+            customDomain: options.customDomain ?? readEnv('LUMOAUTH_CUSTOM_DOMAIN'),
         });
         this.baseUrl = this.address.baseUrl;
         this.orgId = this.address.orgId;
         this.configuredIssuer = options.issuer || undefined;
         this.kid = options.kid ?? 'key-1';
-        this.fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+        // The one place where this client adds `traceparent`. The header is
+        // added after a request is signed: the signature does not cover it.
+        this.fetchFn = traceFetch(options.fetch, {
+            traceparentProvider: options.traceparentProvider,
+            origin: this.baseUrl,
+        });
         this.timeout = options.timeout ?? 30_000;
+    }
+
+    /** What `JSON.stringify()` and `console.log()` show: public values, and never a secret, a key or a token. */
+    toJSON(): Record<string, unknown> {
+        return {
+            baseUrl: this.baseUrl,
+            orgId: this.orgId,
+            agentIdentifier: this.agentIdentifier,
+            kid: this.kid,
+        };
+    }
+
+    /** @internal */
+    [INSPECT](): string {
+        return debugText('AAuthClient', this.toJSON());
     }
 
     /**

@@ -1,7 +1,21 @@
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-    entry: ['src/index.ts'],
+    entry: [
+        'src/index.ts',
+        // LumoAuth Guard (`@lumoauth/agent/guard`). One line for each entry point;
+        // a framework adapter adds its own line here and in package.json `exports`.
+        'src/guard/index.ts',
+        'src/guard/testing.ts',
+        'src/guard/setup.ts',
+        'src/guard/cli.ts',
+        'src/guard/core/index.ts',
+        'src/guard/adapters/ai-sdk.ts',
+        'src/guard/adapters/langchain.ts',
+        'src/guard/adapters/openai-agents.ts',
+        'src/guard/adapters/mastra.ts',
+        'src/guard/adapters/claude-agent-sdk.ts',
+    ],
     format: ['cjs', 'esm'],
     dts: true,
     clean: true,
@@ -20,6 +34,6 @@ export default defineConfig({
 // Left as-is deliberately: the practical failure is still loud, because no
 // common polyfill implements Ed25519 signing, so a browser build breaks at
 // runtime rather than silently producing invalid signatures. `engines.node`
-// and the package docs both state Node 18+. Revisit if we ever need a hard
+// and the package docs both state Node 20+. Revisit if we ever need a hard
 // build-time error (would require platform: 'neutral', which changes module
 // resolution defaults).

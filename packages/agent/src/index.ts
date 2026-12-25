@@ -8,7 +8,72 @@
 //     (cryptographic agent identity, RFC 9421 HTTP message signing).
 //     Uses `node:crypto`, therefore Node-only (>= 18).
 
-export { LumoAgent, type LumoAgentOptions } from './agent';
+export {
+    LumoAgent,
+    type LumoAgentOptions,
+    type EnrollOptions,
+    type UserAuthorizationRequest,
+    type UserAuthorization,
+    type UserAuthorizationToken,
+    type UserAuthorizationPoll,
+    type RequireUserAuthorizationOptions,
+} from './agent';
+
+// ─── Enrollment by code ───────────────────────────────────────────────
+// `LumoAgent.enroll()` does the whole flow. These are its parts, for a tool
+// that shows the code in its own interface or reads a stored enrollment.
+export {
+    enrollmentPaths,
+    enrollmentHome,
+    enrollmentProfile,
+    readStoredEnrollment,
+    writeStoredEnrollment,
+    findStoredEnrollments,
+    hasStoredEnrollment,
+    newEnrollmentKey,
+    keyFingerprint,
+    type StoredEnrollment,
+    type EnrollmentPaths,
+    type EnrollmentAddress,
+    type LoadedEnrollment,
+} from './enrollment';
+export {
+    type EnrollmentCapability,
+    type EnrollmentCapabilityRisk,
+    type StartEnrollmentRequest,
+    type EnrollmentStart,
+    type EnrollmentCodeInfo,
+    type EnrolledAgent,
+    type EnrollmentPoll,
+} from '@lumoauth/shared';
+
+// ─── W3C Trace Context ────────────────────────────────────────────────
+// Every request of `LumoAgent` and `AAuthClient` carries `traceparent`.
+// Start one trace for several calls with `newTraceparent()`.
+export { newTraceparent, isValidTraceparent, traceIdOf, traceFetch, type TraceparentProvider } from '@lumoauth/shared';
+
+// ─── Tool-call receipts and usage tracking ────────────────────────────
+export {
+    argumentsSha256,
+    callCanonicalJson,
+    callDigest,
+    canonicalArgumentsJson,
+    toolCallReceipt,
+    tokensFromUsage,
+    type ToolCallReceipt,
+    type ToolCallReceiptInput,
+    type ToolCallDecision,
+    type ToolCallOutcome,
+    type TrackedUsage,
+} from '@lumoauth/shared';
+
+// ─── Transaction tokens ───────────────────────────────────────────────
+export { TRANSACTION_TOKEN, type TransactionToken, type RequestTransactionTokenOptions } from '@lumoauth/shared';
+export {
+    verifyTransactionToken,
+    type TransactionTokenClaims,
+    type VerifyTransactionTokenOptions,
+} from './transaction-token';
 export { TokenVault, type VaultConnection, type ConnectionToken, type ConnectionTokenOptions } from './vault';
 
 export {
@@ -103,6 +168,7 @@ export {
     verifyAccessToken,
     createAccessTokenVerifier,
     verifyDpopProof,
+    dpopMaxAgeSeconds,
     parseAuthorizationHeader,
     accessTokenScopes,
     AccessTokenError,
@@ -119,6 +185,20 @@ export {
     type VerifyDpopProofOptions,
     type VerifiedDpopProof,
 } from './access-token';
+
+// ─── Bearer authentication for an API ─────────────────────────────────
+// The core of `requireAccessToken` (@lumoauth/express) and
+// `withAccessToken` (@lumoauth/nextjs), for a framework without a package.
+export {
+    createBearerAuthenticator,
+    resourceMetadataUrl,
+    type AccessTokenAuthOptions,
+    type AccessTokenPrincipal,
+    type BearerAuthenticator,
+    type BearerResult,
+    type BearerRefusal,
+    type IncomingBearerRequest,
+} from './bearer';
 
 // ─── JIT token verification (resource-server side) ────────────────────
 export {
@@ -148,11 +228,22 @@ export {
     LumoAuthApprovalTimeoutError,
     LumoAuthApprovalNotDeliveredError,
     LumoAuthBudgetExceededError,
+    LumoAuthLimitExceededError,
+    LumoAuthTooManyPendingApprovalsError,
     type ApprovalNotDeliveredReason,
     type ApprovalResult,
+    type ApprovedResult,
+    type ApprovalStatus,
     type ApprovalRequestResult,
+    type ApprovalAuthorizationDetails,
+    type RedeemApprovalRequest,
+    type ApprovalRedemption,
     type CreateApprovalRequest,
     type RequireApprovalRequest,
+    type RequestAndWaitApprovalRequest,
+    type CallToApprove,
+    type RedeemJitGrantRequest,
+    type JitRedemption,
     type AgentMcpToolDecision,
     type AgentCallOptions,
     type AgentBudget,

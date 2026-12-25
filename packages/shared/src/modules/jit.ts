@@ -1,5 +1,6 @@
 import type { HttpClient } from '../utils/http';
-import { LumoAuthConfigError } from '../errors';
+import { LumoAuthApprovalDeniedError, LumoAuthConfigError, LumoAuthValidationError } from '../errors';
+import { type CallToApprove, digestOfCall, isCallDigest, isObject, redemptionError } from './redemption';
 
 /**
  * JIT module — Just-in-Time permissions.
@@ -28,10 +29,18 @@ export interface CreateTaskOptions {
     type?: string;
     /** User email when acting on their behalf. */
     onBehalfOf?: string;
+    /**
+     * The task that this task belongs to, for an agent that starts a task
+     * as one step of another task. LumoAuth records the link, so the audit
+     * trail shows the chain of tasks.
+     */
+    parentTaskId?: string;
 }
 
 export interface JitTask {
     taskId: string;
+    /** The parent task, as LumoAuth recorded it; `null` for a task without one. */
+    parentTaskId: string | null;
     caepSessionId: string | null;
     expiresAt: string | null;
     [key: string]: unknown;
@@ -68,6 +77,51 @@ export interface EvaluateTaskOptions {
     notes?: string;
 }
 
+/**
+ * What the caller states at {@link JitModule.redeem}. Give `token` or
+ * `grantId`, and never both. Only the members that are given are sent.
+ */
+export interface RedeemJitGrantRequest {
+    /**
+     * The JIT token of the grant, as your API received it with the call. It
+     * is the credential of this one request: the client's own credential is
+     * not sent with it.
+     */
+    token?: string;
+    /**
+     * The `grant_id` of the token answer, for a call with the agent's own
+     * credential. Required when you give no `token`.
+     */
+    grantId?: string;
+    /** The digest of the call that is about to run: 64 lower-case hex characters (`callDigest(name, args)`). */
+    callSha256?: string;
+    /** The name and the arguments of the call that is about to run. The SDK computes `callSha256` from them. */
+    call?: CallToApprove;
+    /** The amount of this use as a decimal string, for example `'50.00'`. A number is refused. */
+    amount?: string;
+    /** The ISO 4217 code of the amount in upper case, for example `'USD'`. Required with `amount`. */
+    currency?: string;
+    /** Stops the call. The promise rejects with the signal's reason. */
+    signal?: AbortSignal;
+}
+
+/** One redeemed use of a JIT grant. Members that LumoAuth did not answer are absent. */
+export interface JitRedemption {
+    redeemed: true;
+    grantId?: string;
+    agentId?: string;
+    taskId?: string;
+    authorizationDetails?: Record<string, unknown>;
+    callSha256?: string;
+    amount?: string;
+    currency?: string;
+    /** The number of this use, starting at 1. */
+    use?: number;
+    maxUses?: number;
+    usesRemaining?: number;
+    expiresAt?: string;
+}
+
 export class JitModule {
     /** The current ephemeral task id, set by {@link createTask}. */
     taskId: string | null = null;
@@ -90,17 +144,25 @@ export class JitModule {
         if (options.name) body.name = options.name;
         if (options.type) body.type = options.type;
         if (options.onBehalfOf) body.on_behalf_of = options.onBehalfOf;
+        if (options.parentTaskId !== undefined && options.parentTaskId !== null) {
+            if (typeof options.parentTaskId !== 'string' || options.parentTaskId === '') {
+                throw new LumoAuthValidationError('parentTaskId must be the ID of a task.', [{ field: 'parentTaskId' }]);
+            }
+            body.parent_task_id = options.parentTaskId;
+        }
 
-        const data = await this.http.post<Record<string, unknown>>(
+        const answer = await this.http.post<unknown>(
             this.http.path('jit.createTask', { orgId: this.requireOrgId() }),
             body,
         );
+        const data = (typeof answer === 'object' && answer !== null && !Array.isArray(answer) ? answer : {}) as Record<string, unknown>;
         this.taskId = String(data.task_id);
         this.caepSessionId =
             typeof data.caep_session_id === 'string' ? data.caep_session_id : null;
         return {
             ...data,
             taskId: this.taskId,
+            parentTaskId: typeof data.parent_task_id === 'string' && data.parent_task_id !== '' ? data.parent_task_id : null,
             caepSessionId: this.caepSessionId,
             expiresAt: typeof data.expires_at === 'string' ? data.expires_at : null,
         };
@@ -159,8 +221,10 @@ export class JitModule {
      *
      * Low-risk requests are auto-approved. High-risk requests enter a
      * human-in-the-loop flow; with `waitForApproval` (the default) this
-     * polls until the request resolves or `pollTimeoutMs` passes — the
-     * last observed state is returned either way.
+     * polls until the request resolves or `pollTimeoutMs` passes. The last
+     * observed state is returned either way, so check that `status` is
+     * exactly `'approved'` before you ask for the token. A failed status
+     * call throws; it never counts as an answer.
      */
     async requestPermission(
         authorizationDetails: Record<string, unknown>,
@@ -178,9 +242,10 @@ export class JitModule {
         };
         if (options.justification) body.justification = options.justification;
 
-        let result = await this.http.post<JitPermissionResult>(
-            this.http.path('jit.request', { orgId: this.requireOrgId() }),
-            body,
+        // One trace id for the request and every status call.
+        const http = this.http.traced();
+        let result = permissionResult(
+            await http.post<unknown>(http.path('jit.request', { orgId: this.requireOrgId() }), body),
         );
 
         if (result.status === 'pending' && (options.waitForApproval ?? true)) {
@@ -188,6 +253,7 @@ export class JitModule {
                 result,
                 options.pollIntervalMs ?? 5_000,
                 options.pollTimeoutMs ?? 300_000,
+                http,
             );
         }
         return result;
@@ -195,25 +261,167 @@ export class JitModule {
 
     /** Fetch the current status of a permission request. */
     async getRequestStatus(requestId: string): Promise<JitPermissionResult> {
-        return this.http.get<JitPermissionResult>(
-            this.http.path('jit.requestStatus', {
-                orgId: this.requireOrgId(),
-                requestId,
-            }),
-        );
+        return this.readStatus(requestId, this.http);
     }
 
     /**
      * Exchange an approved permission request for a short-lived JIT token.
+     * LumoAuth issues a token only for an approved request and refuses
+     * every other one with an error, which this call throws.
+     *
+     * @throws LumoAuthValidationError when the answer holds no token.
      */
     async getToken(requestId: string): Promise<string> {
-        const data = await this.http.post<{ access_token: string }>(
+        const data = await this.http.post<unknown>(
             this.http.path('jit.token', {
                 orgId: this.requireOrgId(),
                 requestId,
             }),
         );
-        return data.access_token;
+        const token = typeof data === 'object' && data !== null ? (data as Record<string, unknown>).access_token : undefined;
+        if (typeof token !== 'string' || token === '') {
+            // Never returned as a token: `undefined` would be sent as "Bearer undefined".
+            throw new LumoAuthValidationError('The answer to the JIT token request holds no access token.', [
+                { field: 'access_token' },
+            ]);
+        }
+        return token;
+    }
+
+    // ── Redemption ────────────────────────────────────────────────────
+
+    /**
+     * Count one use of a JIT grant, right before the action. A valid JIT
+     * token shows that the action was approved; it does not show whether the
+     * action already ran. LumoAuth counts the use, and it answers yes once
+     * for a grant with one use.
+     *
+     * In an API that received the token with the call:
+     *
+     * ```ts
+     * await lumo.jit.redeem({ token: jitToken, call: { name: 'create_refund', arguments: args } });
+     * await createRefund(args); // runs only after LumoAuth counted the use
+     * ```
+     *
+     * In code that runs beside the agent, with the agent's own credential:
+     *
+     * ```ts
+     * await agent.jit.redeem({ grantId, amount: '50.00', currency: 'USD' });
+     * ```
+     *
+     * It returns only when LumoAuth answered 200 with `redeemed: true`. The
+     * SDK makes one request and never repeats it, also not after a 429 or a
+     * failed connection, because a second request could spend a second use.
+     * When the call throws, do not run the action.
+     *
+     * @throws LumoAuthValidationError before any request: no `token` and no
+     *   `grantId`, or both; a `callSha256` that is not 64 lower-case hex
+     *   characters, or that is not the digest of `call`; an `amount` that is
+     *   not a decimal string; an `amount` without a `currency`.
+     * @throws LumoAuthApiError with the server's reason as `code`:
+     *   `call_required`, `amount_required`, `call_mismatch`,
+     *   `amount_mismatch`, `grant_used`, `grant_not_active`.
+     * @throws LumoAuthLimitExceededError (a LumoAuthRateLimitError) when a
+     *   limit rule refused the use.
+     * @throws LumoAuthApprovalDeniedError for a 2xx answer without
+     *   `redeemed: true`.
+     * @throws LumoAuthNetworkError when the request failed. The use may or
+     *   may not be counted.
+     */
+    async redeem(request: RedeemJitGrantRequest): Promise<JitRedemption> {
+        const given = (isObject(request) ? request : {}) as RedeemJitGrantRequest;
+        const refuse = (field: string, message: string): never => {
+            throw new LumoAuthValidationError(message, [{ field }]);
+        };
+        const present = (value: unknown): boolean => value !== undefined && value !== null;
+
+        const body: Record<string, string> = {};
+        let bearer: string | undefined;
+        if (present(given.token)) {
+            if (typeof given.token !== 'string' || given.token === '') refuse('token', 'token must be the JIT token of the grant.');
+            if (present(given.grantId)) {
+                refuse('grantId', 'Give the JIT token or the grant ID, not both: the token names its own grant.');
+            }
+            bearer = given.token;
+        } else {
+            if (typeof given.grantId !== 'string' || given.grantId === '') {
+                refuse('grantId', 'grantId is required when no JIT token is given: the grant_id of the token answer.');
+            }
+            body.grant_id = given.grantId as string;
+        }
+
+        let digest: string | undefined;
+        if (present(given.callSha256)) {
+            if (!isCallDigest(given.callSha256)) {
+                refuse('callSha256', 'callSha256 must be 64 lower-case hexadecimal characters: the value of callDigest(name, args).');
+            }
+            digest = given.callSha256;
+        }
+        if (present(given.call)) {
+            const computed = digestOfCall(given.call);
+            if (digest !== undefined && digest !== computed) {
+                refuse('callSha256', 'callSha256 is not the digest of `call`. Give one of the two.');
+            }
+            digest = computed;
+        }
+        if (digest !== undefined) body.call_sha256 = digest;
+
+        if (present(given.amount)) {
+            // A binary number can change the amount (0.1 + 0.2), and it has more than one spelling.
+            if (typeof given.amount !== 'string' || !/^[0-9]+(\.[0-9]+)?$/.test(given.amount)) {
+                refuse('amount', "amount must be a decimal string, for example '50.00': a number is not accepted.");
+            }
+            if (!present(given.currency)) refuse('currency', 'currency is required with amount: an ISO 4217 code such as USD.');
+            body.amount = given.amount as string;
+        }
+        if (present(given.currency)) {
+            if (typeof given.currency !== 'string' || !/^[A-Z]{3}$/.test(given.currency)) {
+                refuse('currency', 'currency must be an ISO 4217 code in upper case, for example USD.');
+            }
+            body.currency = given.currency as string;
+        }
+
+        let status: number;
+        let answer: unknown;
+        try {
+            // One request. Nothing here repeats it. With a JIT token, the
+            // token is the only credential of the request.
+            const sent = await this.http.postWithStatus<unknown>(
+                this.http.path('jit.redeem', { orgId: this.requireOrgId() }),
+                body,
+                given.signal,
+                undefined,
+                bearer !== undefined ? { bearer } : undefined,
+            );
+            status = sent.status;
+            answer = sent.data;
+        } catch (error) {
+            if (given.signal?.aborted) throw given.signal.reason;
+            throw redemptionError(error);
+        }
+        if (status !== 200 || !isObject(answer) || answer.redeemed !== true) {
+            throw new LumoAuthApprovalDeniedError(
+                'LumoAuth did not confirm the redemption: the answer holds no `redeemed: true`. Do not run the action.',
+            );
+        }
+        const number = (value: unknown): number | undefined => (typeof value === 'number' ? value : undefined);
+        const string = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
+        const result: JitRedemption = { redeemed: true };
+        const set = <K extends keyof JitRedemption>(key: K, value: JitRedemption[K] | undefined): void => {
+            if (value !== undefined) result[key] = value;
+        };
+        set('grantId', string(answer.grant_id));
+        set('agentId', string(answer.agent_id));
+        set('taskId', string(answer.task_id));
+        set('authorizationDetails', isObject(answer.authorization_details) ? answer.authorization_details : undefined);
+        set('callSha256', string(answer.call_sha256));
+        set('amount', string(answer.amount));
+        set('currency', string(answer.currency));
+        set('use', number(answer.use));
+        set('maxUses', number(answer.max_uses));
+        set('usesRemaining', number(answer.uses_remaining));
+        set('expiresAt', string(answer.expires_at));
+        return result;
     }
 
     // ── Oversight ─────────────────────────────────────────────────────
@@ -241,15 +449,23 @@ export class JitModule {
 
     // ── Internal ──────────────────────────────────────────────────────
 
+    private async readStatus(requestId: string, http: HttpClient): Promise<JitPermissionResult> {
+        return permissionResult(
+            await http.get<unknown>(http.path('jit.requestStatus', { orgId: this.requireOrgId(), requestId })),
+            requestId,
+        );
+    }
+
     private async pollStatus(
         initial: JitPermissionResult,
         intervalMs: number,
         timeoutMs: number,
+        http: HttpClient,
     ): Promise<JitPermissionResult> {
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
             await sleep(intervalMs);
-            const result = await this.getRequestStatus(initial.request_id);
+            const result = await this.readStatus(initial.request_id, http);
             if (result.status !== 'pending') return result;
         }
         return initial; // still pending
@@ -263,6 +479,19 @@ export class JitModule {
         }
         return this.orgId;
     }
+}
+
+/**
+ * A permission answer with a string `status`. An answer without one gets the
+ * status `unknown`, so that no caller reads a missing status as an approval.
+ */
+function permissionResult(answer: unknown, requestId?: string): JitPermissionResult {
+    const data = (typeof answer === 'object' && answer !== null && !Array.isArray(answer) ? answer : {}) as Record<string, unknown>;
+    return {
+        ...data,
+        request_id: typeof data.request_id === 'string' ? data.request_id : requestId ?? '',
+        status: typeof data.status === 'string' ? data.status : 'unknown',
+    } as JitPermissionResult;
 }
 
 function sleep(ms: number): Promise<void> {

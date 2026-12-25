@@ -1,6 +1,9 @@
 // LumoAgent — high-level agent client (Python LumoAuthAgent parity).
 import { test } from 'node:test';
 import assert from 'node:assert';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { LumoAgent, LumoAuthApprovalNotDeliveredError, LumoAuthValidationError } from '../dist/index.mjs';
 
 const BASE = 'https://app.lumoauth.dev';
@@ -12,11 +15,32 @@ function jsonResponse(body, status = 200) {
     });
 }
 
-test('requires client credentials', () => {
-    assert.throws(
-        () => new LumoAgent({ baseUrl: BASE, orgId: 'acme' }),
-        /AGENT_CLIENT_ID/,
-    );
+test('without a credential, the first call that needs a token says what was looked for', async () => {
+    // An empty home directory: no stored enrollment either.
+    const home = mkdtempSync(join(tmpdir(), 'lumo-agent-'));
+    try {
+        let requests = 0;
+        const agent = new LumoAgent({ baseUrl: BASE, orgId: 'acme', home, fetch: async () => { requests++; return jsonResponse({}); } });
+        for (const call of [() => agent.authenticate(), () => agent.isAllowed('x:y'), () => agent.getAccessToken()]) {
+            await assert.rejects(call(), (err) => {
+                assert.equal(err.name, 'LumoAuthConfigError');
+                assert.match(err.message, /LUMOAUTH_AGENT_CLIENT_SECRET/);
+                assert.match(err.message, /LUMOAUTH_AGENT_PRIVATE_KEY/);
+                assert.match(err.message, /LUMOAUTH_AGENT_API_KEY/);
+                assert.match(err.message, /LumoAgent\.enroll\(/);
+                // The message shows the standard names only.
+                assert.doesNotMatch(err.message, /(^|[^_])AGENT_CLIENT_ID/);
+                return true;
+            });
+        }
+        assert.equal(requests, 0, 'no request is made, and no enrollment is started');
+    } finally {
+        rmSync(home, { recursive: true, force: true });
+    }
+});
+
+test('a secret without a client ID is a configuration error at once', () => {
+    assert.throws(() => new LumoAgent({ baseUrl: BASE, orgId: 'acme', clientSecret: 's' }), /LUMOAUTH_AGENT_CLIENT_ID/);
 });
 
 test('reads credentials from the environment', () => {
@@ -216,6 +240,8 @@ test('approvals.require polls the token and maps approved_by {user_id}', async (
         if (u.endsWith('/approvals')) {
             return jsonResponse({ approval_token: 'apr_1', status: 'pending', task_id: 'wire-001', impact: 'high' }, 201);
         }
+        // require() redeems one use after the approval.
+        if (u.endsWith('/approvals/apr_1/redeem')) return jsonResponse({ redeemed: true, use: 1, max_uses: 1, uses_remaining: 0 });
         polls += 1;
         assert.match(u, /\/approvals\/apr_1\/status$/);
         return jsonResponse(polls < 2
@@ -225,6 +251,7 @@ test('approvals.require polls the token and maps approved_by {user_id}', async (
     const res = await agent.approvals.require({ ...APPROVAL, pollIntervalMs: 1 });
     assert.equal(res.status, 'approved');
     assert.deepEqual(res.approvedBy, { userId: 7, email: null });
+    assert.deepEqual(res.redemption, { redeemed: true, use: 1, maxUses: 1, usesRemaining: 0 });
 });
 
 test('agents.authorizeMcpTool and mcp.authorizeTool use the agent token; deny is a result', async () => {

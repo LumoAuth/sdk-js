@@ -36,14 +36,22 @@ export class LumoAuthError extends Error {
  * Thrown when the server returns a 4xx or 5xx response.
  */
 export class LumoAuthApiError extends LumoAuthError {
+    /**
+     * Seconds to wait before the next request, from the `Retry-After` header
+     * of a 429 or 5xx answer. `undefined` when LumoAuth sent none.
+     */
+    public readonly retryAfter?: number;
+
     constructor(
         message: string,
         code: string,
         statusCode: number,
-        public readonly body?: unknown
+        public readonly body?: unknown,
+        retryAfter?: number
     ) {
         super(message, code, statusCode);
         this.name = 'LumoAuthApiError';
+        if (retryAfter !== undefined) this.retryAfter = retryAfter;
     }
 }
 
@@ -244,6 +252,59 @@ export class LumoAuthBudgetExceededError extends LumoAuthRateLimitError {
 }
 
 /**
+ * Thrown when a limit rule of the organization refused the use: the server
+ * answers 429 with the body code `limit_exceeded`. The message is the
+ * server's text, which names the rule and what is used.
+ *
+ * `limit` is the limit object of the answer, unchanged. `retryAfter` is the
+ * number of seconds until the window of the rule ends; it is absent for a
+ * rule that counts per task. The SDK never repeats the request by itself.
+ *
+ * It extends {@link LumoAuthRateLimitError}, so code that catches the
+ * rate-limit error keeps working.
+ */
+export class LumoAuthLimitExceededError extends LumoAuthRateLimitError {
+    constructor(
+        message = 'A limit rule refused this use.',
+        public readonly limit?: Record<string, unknown>,
+        retryAfter?: number,
+        body?: unknown,
+        code = 'LIMIT_EXCEEDED',
+    ) {
+        super(message, retryAfter, body, code);
+        this.name = 'LumoAuthLimitExceededError';
+    }
+}
+
+/**
+ * Thrown when too many approval requests already wait for a person: the
+ * server answers 429 with the body code `too_many_pending_approvals`. The
+ * message is the server's text.
+ *
+ * `scope` says what was counted (`agent`, for example), `maxPending` is the
+ * most that may wait and `pending` is how many wait now. Ask again after a
+ * person answered a waiting request. The SDK never repeats the request by
+ * itself.
+ *
+ * It extends {@link LumoAuthRateLimitError}, so code that catches the
+ * rate-limit error keeps working.
+ */
+export class LumoAuthTooManyPendingApprovalsError extends LumoAuthRateLimitError {
+    constructor(
+        message = 'Too many approval requests already wait for a person.',
+        public readonly scope?: string,
+        public readonly maxPending?: number,
+        public readonly pending?: number,
+        retryAfter?: number,
+        body?: unknown,
+        code = 'TOO_MANY_PENDING_APPROVALS',
+    ) {
+        super(message, retryAfter, body, code);
+        this.name = 'LumoAuthTooManyPendingApprovalsError';
+    }
+}
+
+/**
  * The body code of an error answer: `code`, else `error` (the contract's
  * `api_error_body_fields.code`). `undefined` when the body has neither.
  */
@@ -282,6 +343,8 @@ export function retryAfterSeconds(headers: { get(name: string): string | null } 
  * 400 (RFC 6749 §5.2), and the class must not change with the status:
  *
  * - `budget_exceeded` → {@link LumoAuthBudgetExceededError} (an agent's spent budget);
+ * - `limit_exceeded` → {@link LumoAuthLimitExceededError} (a limit of the agent, in `limit`);
+ * - `too_many_pending_approvals` → {@link LumoAuthTooManyPendingApprovalsError};
  * - `invalid_client` → {@link LumoAuthAuthenticationError} (the client authentication failed);
  * - `unauthorized_client`, `access_denied` → {@link LumoAuthPermissionDeniedError}.
  *
@@ -296,7 +359,35 @@ export function errorFromBodyCode(
     message: string,
     retryAfter?: number,
 ): LumoAuthError | undefined {
+    const answer = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
+    // The two limit errors carry the server's own sentence, and the body's
+    // retry_after wins over the header (the two agree when both are sent).
+    const described = (): string =>
+        typeof answer.error_description === 'string' && answer.error_description !== '' ? answer.error_description : message;
+    const seconds = (): number | undefined =>
+        typeof answer.retry_after === 'number' && Number.isFinite(answer.retry_after) && answer.retry_after >= 0
+            ? answer.retry_after
+            : retryAfter;
+    const whole = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
     switch (errorBodyCode(body)) {
+        case 'limit_exceeded':
+            return new LumoAuthLimitExceededError(
+                described(),
+                typeof answer.limit === 'object' && answer.limit !== null && !Array.isArray(answer.limit)
+                    ? (answer.limit as Record<string, unknown>)
+                    : undefined,
+                seconds(),
+                body,
+            );
+        case 'too_many_pending_approvals':
+            return new LumoAuthTooManyPendingApprovalsError(
+                described(),
+                typeof answer.scope === 'string' ? answer.scope : undefined,
+                whole(answer.max_pending),
+                whole(answer.pending),
+                seconds(),
+                body,
+            );
         case 'budget_exceeded':
             return new LumoAuthBudgetExceededError(message, undefined, retryAfter, body);
         case 'invalid_client':

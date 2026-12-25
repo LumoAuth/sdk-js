@@ -63,7 +63,7 @@ It is part of the [LumoAuth JavaScript SDK](../../README.md).
 
 - Next.js 14 or newer, with the App Router
 - React 18 or newer
-- Node 18 or newer. The cookie code uses Web Crypto, so it also runs in the edge runtime.
+- Node 20 or newer. The cookie code uses Web Crypto, so it also runs in the edge runtime.
 - A LumoAuth organization and an OAuth client. Register the callback URL
   (`<your origin>/api/auth/callback`) as a redirect URI. Register your sign-out landing page
   (by default `<your origin>/`) as a post-logout redirect URI. See
@@ -87,7 +87,7 @@ with this package.
 NEXT_PUBLIC_LUMOAUTH_ORG_ID=acme-corp
 NEXT_PUBLIC_LUMOAUTH_CLIENT_ID=your-client-id
 # Only for an organization in the EU region. The default is https://app.lumoauth.dev (US).
-# NEXT_PUBLIC_LUMOAUTH_DOMAIN=https://eu.app.lumoauth.dev
+# NEXT_PUBLIC_LUMOAUTH_URL=https://eu.app.lumoauth.dev
 
 # Encrypts the session cookie. Server only. At least 32 characters: openssl rand -hex 32
 LUMOAUTH_SECRET=replace-with-64-hex-characters
@@ -183,11 +183,11 @@ environment.
 
 | Option | Environment variable | Required | Default | Description |
 |---|---|---|---|---|
-| `domain` | `NEXT_PUBLIC_LUMOAUTH_DOMAIN` | no | `https://app.lumoauth.dev` | Root URL of the region. EU: `https://eu.app.lumoauth.dev` |
+| `domain` | `NEXT_PUBLIC_LUMOAUTH_URL` | no | `https://app.lumoauth.dev` | Root URL of the region. EU: `https://eu.app.lumoauth.dev` |
 | `customDomain` | `NEXT_PUBLIC_LUMOAUTH_CUSTOM_DOMAIN` | no | none | The organization's own domain, for example `auth.acme.com`. It wins over `domain`. See [Use a custom domain](#use-a-custom-domain). |
 | `orgId` | `NEXT_PUBLIC_LUMOAUTH_ORG_ID` | yes, unless `customDomain` is set | none | Organization slug |
 | `clientId` | `NEXT_PUBLIC_LUMOAUTH_CLIENT_ID` | yes | none | OAuth client ID |
-| `redirectUri` | `NEXT_PUBLIC_REDIRECT_URI` | no | `<origin>/api/auth/callback` of each request | Pins the callback URL, and the origin of every redirect back to the app. See [The callback URL](#the-callback-url). |
+| `redirectUri` | `NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI` | no | `<origin>/api/auth/callback` of each request | Pins the callback URL, and the origin of every redirect back to the app. See [The callback URL](#the-callback-url). |
 | `secret` | `LUMOAUTH_SECRET` | yes | none | Encrypts the session cookie. At least 32 characters. |
 | `clientSecret` | `LUMOAUTH_CLIENT_SECRET` | confidential clients only | none | Never give it a `NEXT_PUBLIC_` prefix. |
 | `afterSignInUrl` | none | no | `'/'` | Where a user goes after sign-in when there is no `return_to` |
@@ -288,11 +288,11 @@ async function Reason({ searchParams }: Props) {
 | `access_denied` | The person declined, or may not use the application |
 | `login_required`, `consent_required`, `interaction_required`, `account_selection_required` | `prompt=none` was asked, and a page is needed |
 | `unmet_authentication_requirements` | The level in `acr_values` was not reached |
-| `temporarily_unavailable` | Try again later |
+| `temporarily_unavailable` | LumoAuth could not answer. Try again later |
 | `sign_in_expired` | No sign-in was started in this browser in the last 10 minutes |
 | `invalid_state` | The callback belongs to another sign-in |
 | `invalid_response` | The signed response did not verify |
-| `exchange_failed` | LumoAuth refused the code |
+| `exchange_failed` | LumoAuth refused the code or your client credential, or its answer could not be read |
 | `sign_in_failed` | Any other reason |
 
 The codes are fixed, and text from the URL is never passed on. Anyone can write an address with
@@ -411,7 +411,7 @@ import { LumoAuthNextProvider } from '@lumoauth/nextjs';
 export function Providers({ children }: { children: React.ReactNode }) {
   return (
     <LumoAuthNextProvider
-      domain={process.env.NEXT_PUBLIC_LUMOAUTH_DOMAIN}
+      domain={process.env.NEXT_PUBLIC_LUMOAUTH_URL}
       orgId={process.env.NEXT_PUBLIC_LUMOAUTH_ORG_ID!}
       clientId={process.env.NEXT_PUBLIC_LUMOAUTH_CLIENT_ID!}
     >
@@ -545,7 +545,7 @@ For each address, register two URLs on the OAuth client:
 LumoAuth compares redirect URIs exactly: scheme, host, port and path. When an address is not
 registered, LumoAuth shows an **Invalid Redirect URL** page that names the URL to add.
 
-To pin the app to one address, set `NEXT_PUBLIC_REDIRECT_URI` to the full callback URL, for
+To pin the app to one address, set `NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI` to the full callback URL, for
 example `https://app.example.com/api/auth/callback`. Its origin then also becomes the origin of
 the redirects after sign-in and sign-out. Pin it when a proxy in front of the app sends neither
 `X-Forwarded-Host` nor the public `Host` header.
@@ -566,7 +566,7 @@ LUMOAUTH_SECRET=replace-with-64-hex-characters
 The server functions read it: `createRouteHandler()`, `lumoAuthMiddleware()`, `auth()`,
 `currentUser()`, `withPoppySession()` and `verifyPoppyRequest()`. Each one also takes
 `customDomain` in its config. The client provider `<LumoAuthNextProvider>` reads the same
-variable (and `NEXT_PUBLIC_LUMOAUTH_DOMAIN` for `domain`), so the browser and the route handler
+variable (and `NEXT_PUBLIC_LUMOAUTH_URL` for `domain`), so the browser and the route handler
 use the same address. A `customDomain` prop wins over the variable:
 
 ```tsx
@@ -587,7 +587,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
   exchange, the token refresh and sign-out use the domain too.
 - No address has the `/orgs/{orgId}` segment, so `NEXT_PUBLIC_LUMOAUTH_ORG_ID` is not needed.
   When it is set too, the package never puts it in an address.
-- The custom domain wins over `NEXT_PUBLIC_LUMOAUTH_DOMAIN`. No request goes to that address,
+- The custom domain wins over `NEXT_PUBLIC_LUMOAUTH_URL`. No request goes to that address,
   and `resolveConfig().domain` holds the custom domain.
 - The issuer is the bare domain, `https://auth.acme.com`.
 - The value is a host name or an `https://` origin. `http://` is accepted only for `localhost`,
@@ -607,7 +607,7 @@ LumoAuth is asked with the client ID and the client secret of a confidential app
 application's allowed scopes must include **`poppy:verify`**. Add the scope under
 **Applications** in the portal. The values come from `NEXT_PUBLIC_LUMOAUTH_ORG_ID`,
 `NEXT_PUBLIC_LUMOAUTH_CLIENT_ID` and `LUMOAUTH_CLIENT_SECRET`, and from
-`NEXT_PUBLIC_LUMOAUTH_DOMAIN` for the EU region. `LUMOAUTH_SECRET` is not needed here.
+`NEXT_PUBLIC_LUMOAUTH_URL` for the EU region. `LUMOAUTH_SECRET` is not needed here.
 
 ```ts
 // app/api/orders/route.ts
@@ -705,37 +705,55 @@ lists every check and every refusal.
 
 ### Protect an API route with a bearer token
 
-An API route that other apps or agents call with an access token (`Authorization: Bearer …`,
-or `DPoP …`) uses `withBearerToken()` or `verifyBearerRequest()`. The token is checked on your
-server, against the organization's keys: issuer, expiry, the DPoP binding when the token has one,
-and the audience. The token must be for this API: its `aud` must contain `resource`, the address
-that clients ask tokens for. A token for another API is refused, also when LumoAuth would still
-answer UserInfo for it.
+An API route that other applications or agents call with an access token
+(`Authorization: Bearer …`, or `DPoP …`) uses `withAccessToken()`. The token is verified in your
+process, against the organization's keys.
 
 ```ts
 // app/api/documents/route.ts
-import { withBearerToken } from '@lumoauth/nextjs/server';
+import { withAccessToken } from '@lumoauth/nextjs/server';
 
-export const GET = withBearerToken(
-  { resource: 'https://api.example.com', requiredScope: 'documents:read' },
-  async (request, { token }) => Response.json({ user: token.sub, client: token.client_id }),
+export const GET = withAccessToken(
+  { audience: 'https://api.example.com', requiredScopes: ['documents:read'] },
+  async (request, { principal }) => Response.json({ user: principal.sub, client: principal.clientId }),
 );
 ```
 
+`audience` is the Resource URI of your API: the value that a client sends as `resource` when it
+asks for a token, and that the token carries in `aud`. You can set it with `LUMOAUTH_AUDIENCE`
+in place of the option. The audience is required: without it, the route module throws
+`LumoAuthConfigError` when it loads. A token that LumoAuth issued for another API is refused.
+
+For each request the handler runs only when the token is a signed JWT of the type `at+jwt`,
+the signature verifies, `iss` is the organization's issuer, `aud` contains your audience, the
+token is not expired and is not a portal test token, and a DPoP-bound token comes with a valid
+proof. UserInfo is not called: it says nothing about the audience of your API.
+
 | Option | Default | Description |
 |---|---|---|
-| `resource` | required | This API's identifier; the token's `aud` must contain it |
-| `requiredScope` | none | Scopes the token must carry, all of them: a string or a list. Compared exactly |
-| `issuer` | from `NEXT_PUBLIC_LUMOAUTH_DOMAIN` and `NEXT_PUBLIC_LUMOAUTH_ORG_ID` | The trusted issuer |
-| `customDomain` | `NEXT_PUBLIC_LUMOAUTH_CUSTOM_DOMAIN` | On a custom domain the issuer is the bare domain |
-| `requireDpop` | `false` | Refuse tokens that are not DPoP-bound |
-| `publicOrigin` | the origin of `request.url` | The public origin behind a proxy, for the `htu` of a DPoP proof |
+| `audience` | `LUMOAUTH_AUDIENCE` | Required. The Resource URI of this API |
+| `requiredScopes` | none | Scopes that every request must carry, all of them: a list or one space-separated string |
+| `orgId` | `LUMOAUTH_ORG_ID`, then `NEXT_PUBLIC_LUMOAUTH_ORG_ID` | The organization slug |
+| `baseUrl` | `LUMOAUTH_URL`, then `NEXT_PUBLIC_LUMOAUTH_URL`, then `https://app.lumoauth.dev` | The LumoAuth address |
+| `customDomain` | `LUMOAUTH_CUSTOM_DOMAIN`, then `NEXT_PUBLIC_LUMOAUTH_CUSTOM_DOMAIN` | On a custom domain the issuer is the bare domain |
+| `requireDpop` | `false` | Refuse every token that is not DPoP-bound |
+| `publicOrigin` | the origin of `request.url` | The address that clients use, for an API behind a proxy |
+| `resourceMetadata` | none | The URL of your protected resource metadata, added to `WWW-Authenticate` |
+| `replayCache` | in memory | A store for used DPoP proofs, for an API that runs in several processes |
+| `dpopMaxAgeSeconds` | `60` | The oldest DPoP proof that is accepted, in seconds. At most 300; a higher value throws `LumoAuthConfigError` |
 
-The answers follow RFC 6750: `401` with `WWW-Authenticate: Bearer` without a token, `401`
-`invalid_token` for a token that is not accepted, `403` `insufficient_scope` (the challenge names
-the scopes), and `503` when the organization's keys cannot be read. `verifyBearerRequest(request,
-options)` returns `{ token, accessToken }` or that `Response`. The check uses `node:crypto`, so
-the route runs on the Node.js runtime (the default), not on the Edge runtime.
+`principal` holds the verified claims: `sub`, `scopes`, `clientId`, `isAgent`, `agentId`, `act`,
+`roles`, `capabilities`, `authorizationDetails`, `claims`, and `token` (the raw token, which
+`JSON.stringify` and `console.log` leave out).
+
+A refused request gets `401` with `WWW-Authenticate` and the error `invalid_token`, `403`
+`insufficient_scope` (the header names the scopes), or `503` when the organization's keys cannot
+be read. The answer does not say which check failed. The check uses `node:crypto`, so the route
+runs on the Node.js runtime (the default), not on the Edge runtime.
+
+`withBearerToken()` and `verifyBearerRequest()` are the earlier form of this check and still
+work. They take the audience as `resource`, do not read `LUMOAUTH_AUDIENCE`, and hand the handler
+the claims as `token`.
 
 The error classes of the SDK are exported from both entry points: from `@lumoauth/nextjs` for
 client components and from `@lumoauth/nextjs/server` for route handlers and server components.
@@ -819,6 +837,12 @@ renders. Install it even when you protect no paths:
 export default lumoAuthMiddleware();   // refresh only
 ```
 
+When LumoAuth refuses the refresh token, the session ends, and a protected page goes to the sign-in.
+Any other failure leaves the session cookie as it is. A protected page and `/api/auth/session` then
+answer `503` `temporarily_unavailable` when LumoAuth could not answer. They answer `502`
+`server_error` when LumoAuth refused your client credential or sent an answer that could not be
+read. The reason is in your server's log. An unprotected page renders, and `isStale` is `true`.
+
 The refresh must happen in middleware for two reasons:
 
 - In Next.js, only middleware, route handlers and server actions can write cookies. A server
@@ -853,7 +877,8 @@ the build)
 | `verifyPoppyRequest(request, options)` | Returns the verification of a verified request, or the `Response` to return for a refused one |
 | `poppyRefusalResponse(refusal)` | Builds the `Response` for a refusal from `poppy.verifyRequest()` |
 | `PoppyModule` | The `poppy` namespace: `verifyRequest`, `getSessionStatus`, `endSession` |
-| `withBearerToken(options, handler)`, `verifyBearerRequest(request, options)` | Bearer tokens in API route handlers, verified locally with the audience. See [Protect an API route with a bearer token](#protect-an-api-route-with-a-bearer-token) |
+| `withAccessToken(options, handler)` | Bearer tokens in API route handlers, verified locally with the audience. See [Protect an API route with a bearer token](#protect-an-api-route-with-a-bearer-token) |
+| `withBearerToken(options, handler)`, `verifyBearerRequest(request, options)` | The earlier form of the same check, with the audience as `resource` |
 | Error classes | `LumoAuthError`, `LumoAuthApiError`, `LumoAuthAuthenticationError`, `LumoAuthPermissionDeniedError`, `LumoAuthNotFoundError`, `LumoAuthRateLimitError`, `LumoAuthBudgetExceededError`, `LumoAuthValidationError`, `LumoAuthConfigError`, `LumoAuthNetworkError`, the approval errors, and `AccessTokenError` (also on the client entry, except `AccessTokenError`) |
 | Types | `AuthObject`, `MiddlewareOptions`, `LumoAuthNextConfig`, `SignInParams`, `LoginLinkParam`, `SignInErrorCode`, `ServerSession`, `PoppyRequestOptions`, `PoppyVerifier`, `PoppyVerification`, `PoppyVerified`, `PoppyRefused`, `PoppySession`, `PoppyAccount`, `PoppySessionStatus`, `PoppyEndSessionResult`, `PoppyModuleConfig` |
 
@@ -887,7 +912,7 @@ the build)
 | `/api/auth/logout` shows "Do you want to sign out?" | The request came from another site, or the browser sent no `Sec-Fetch-Site` header. | Link to `/api/auth/logout` from your own pages, or let the person click the button. |
 | A sign-out POST answers `403 forbidden` | Its `Origin` is not the app's origin. | For another origin of yours, add it to `signOutAllowedOrigins`. |
 | LumoAuth shows **Invalid Redirect URL** | The callback URL of this address is not registered. | Add the URL that the page names under **Configuration → Redirect URIs**. See [The callback URL](#the-callback-url). |
-| After sign-in the browser goes to `http://localhost:3000` instead of the public address | A proxy in front of the app sends neither `X-Forwarded-Host` nor the public `Host`. | Set `NEXT_PUBLIC_REDIRECT_URI` to the public callback URL. |
+| After sign-in the browser goes to `http://localhost:3000` instead of the public address | A proxy in front of the app sends neither `X-Forwarded-Host` nor the public `Host`. | Set `NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI` to the public callback URL. |
 | The login page does not load inside a preview frame | LumoAuth's login page cannot be shown in a frame, and the session cookie is not sent in a frame of another site. | Open the app in its own browser tab. |
 | A `403` with `requiredScopes`, such as `['authz:read']` | The token lacks a scope. | Add the scope to `scope` and sign in again. |
 | Hooks show the user as signed out after `<SignInButton>` | A browser sign-in cannot save tokens into the cookie session. | Link to `/api/auth/login` instead. |

@@ -11,7 +11,9 @@
  * runtimes) and `DpopProofSigner` of `@lumoauth/agent` (`node:crypto`).
  */
 
+import { serverFetch } from './redirect';
 import { LumoAuthConfigError } from '../errors';
+import { pinTrace } from './trace';
 
 /** Input for one DPoP proof. */
 export interface DpopProofRequest {
@@ -137,6 +139,8 @@ export async function fetchWithDpop(
     options: FetchWithDpopOptions = {},
 ): Promise<Response> {
     let nonce: string | undefined;
+    // The retry after `use_dpop_nonce` carries the trace ID of the first attempt.
+    fetchFn = pinTrace(fetchFn);
 
     for (let attempt = 0; ; attempt++) {
         const current = typeof init === 'function' ? await init(attempt) : init;
@@ -189,7 +193,9 @@ export interface AuthorizedFetchOptions {
  * @throws {LumoAuthConfigError} for a `DPoP` token without `dpop`.
  */
 export function authorizedFetch(options: AuthorizedFetchOptions): (input: string | URL, init?: RequestInit) => Promise<Response> {
-    const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+    // The request holds a token: outside a browser page, a redirect to
+    // another origin is an error.
+    const fetchFn = serverFetch(options.fetch);
     const bound = (options.tokenType ?? '').toLowerCase() === DPOP_SCHEME.toLowerCase();
     if (bound && !options.dpop) {
         throw new LumoAuthConfigError('The access token is DPoP-bound: a request needs the DPoP signer of the session.');

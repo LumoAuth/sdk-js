@@ -1,9 +1,19 @@
-import { AuthModule, checkAuthorizationDetails, signOutConfirmationPage, signOutDecision } from '@lumoauth/shared';
+import {
+    AuthModule,
+    LumoAuthValidationError,
+    checkAuthorizationDetails,
+    logLumoAuthFailure,
+    lumoAuthFailureAnswer,
+    refusedByInvalidGrant,
+    signOutConfirmationPage,
+    signOutDecision,
+    tokenRequestFailureAnswer,
+} from '@lumoauth/shared';
 import { clientAuthOf, credentialOf, dpopOf, requestObjectSigningOf } from './client-auth';
 import { addressOf, resolveConfig, type LumoAuthNextConfig } from './config';
 import { signInParams } from './authorization-params';
 import { appOrigin, callbackUrl } from './origin';
-import { refreshServerSession } from './refresh';
+import { failureResponse, renewServerSession } from './refresh';
 import { authorizationErrorCode, signInErrorLocation, type SignInErrorCode } from './sign-in-error';
 import {
     SESSION_COOKIE,
@@ -50,7 +60,25 @@ async function authModule(cfg: LumoAuthNextConfig): Promise<AuthModule> {
         orgId: cfg.orgId,
         clientId: cfg.clientId,
         dpop: await dpopOf(cfg),
+        // Server-side code: the requests carry `traceparent`.
+        traceparent: true,
     });
+}
+
+/**
+ * A request to LumoAuth failed during the sign-in callback. Returns
+ * `temporarily_unavailable` when LumoAuth did not answer (no connection, a
+ * timeout, 5xx, 429, keys that could not be read), else `undefined`. The
+ * reason goes to the log once, without a credential. A refused code and a
+ * signed response that did not verify came from the caller, and are not
+ * logged as a failure of LumoAuth.
+ */
+function signInFailure(cause: unknown, where: 'sign-in callback' | 'sign-in callback (signed response)'): SignInErrorCode | undefined {
+    if (where !== 'sign-in callback' && cause instanceof LumoAuthValidationError) return undefined;
+    if (refusedByInvalidGrant(cause)) return undefined;
+    const answer = tokenRequestFailureAnswer(cause);
+    logLumoAuthFailure(answer, where);
+    return answer.status === 503 ? 'temporarily_unavailable' : undefined;
 }
 
 /** Same-origin relative paths only — never trust a caller-supplied absolute URL. */
@@ -88,18 +116,32 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
                 typeof cfg.authorizationDetails === 'function'
                     ? checkAuthorizationDetails(await cfg.authorizationDetails(request), '@lumoauth/nextjs: authorizationDetails')
                     : cfg.authorizationDetails;
-            const { url: authorizeUrl, codeVerifier, state } = await mod.buildAuthorizationUrl({
-                redirectUri,
-                scope: cfg.scope!,
-                authorizationDetails,
-                usePar: cfg.usePar === true,
-                clientAuth: clientAuthOf(cfg),
-                extraParams: {
-                    ...(await signInParams(cfg, request)),
-                    ...(signedResponse ? { response_mode: cfg.responseMode! } : {}),
-                },
-                ...(signing ? { requestObject: (params: Record<string, string>) => mod.createRequestObject(params, signing) } : {}),
-            });
+            const extraParams = {
+                ...(await signInParams(cfg, request)),
+                ...(signedResponse ? { response_mode: cfg.responseMode! } : {}),
+            };
+            let built: Awaited<ReturnType<AuthModule['buildAuthorizationUrl']>>;
+            try {
+                built = await mod.buildAuthorizationUrl({
+                    redirectUri,
+                    scope: cfg.scope!,
+                    authorizationDetails,
+                    usePar: cfg.usePar === true,
+                    clientAuth: clientAuthOf(cfg),
+                    extraParams,
+                    ...(signing ? { requestObject: (params: Record<string, string>) => mod.createRequestObject(params, signing) } : {}),
+                });
+            } catch (cause) {
+                // A pushed request that LumoAuth refused or did not answer:
+                // no sign-in starts, and the visitor gets 502 or 503, never
+                // LumoAuth's status or message. An option that the SDK
+                // refused before any request is thrown as before.
+                if (cause instanceof LumoAuthValidationError || lumoAuthFailureAnswer(cause) === null) throw cause;
+                const failure = tokenRequestFailureAnswer(cause);
+                logLumoAuthFailure(failure, 'sign-in');
+                return failureResponse(failure);
+            }
+            const { url: authorizeUrl, codeVerifier, state } = built;
 
             const pkce: PkceState = {
                 codeVerifier,
@@ -142,10 +184,17 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
             // whose signature was stripped.
             if (pkce.responseMode) {
                 const signed = url.searchParams.get('response');
+                let keysOutOfReach = false;
                 const verified = signed
-                    ? await (await authModule(cfg)).verifyAuthorizationResponse(signed).catch(() => null)
+                    ? await (await authModule(cfg)).verifyAuthorizationResponse(signed).catch((cause: unknown) => {
+                          // The organization's keys could not be read: nothing was
+                          // verified, and the person may try again. Every other
+                          // failure is a response that did not verify.
+                          keysOutOfReach = signInFailure(cause, 'sign-in callback (signed response)') === 'temporarily_unavailable';
+                          return null;
+                      })
                     : null;
-                if (!verified) return failed('invalid_response');
+                if (!verified) return failed(keysOutOfReach ? 'temporarily_unavailable' : 'invalid_response');
                 code = typeof verified.code === 'string' ? verified.code : null;
                 returnedState = typeof verified.state === 'string' ? verified.state : null;
                 error = verified.error;
@@ -179,8 +228,11 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
                     `${SESSION_COOKIE}=${await seal(session, cfg.secret)}; ${serialize(cookieOptions(cfg.sessionMaxAge!, secure))}`,
                     clearCookie(PKCE_COOKIE, secure),
                 ]);
-            } catch {
-                return failed('exchange_failed');
+            } catch (cause) {
+                // The person lands on the application's own page with a fixed
+                // code: never LumoAuth's status or message. An outage is
+                // `temporarily_unavailable`; everything else is `exchange_failed`.
+                return failed(signInFailure(cause, 'sign-in callback') ?? 'exchange_failed');
             }
         }
 
@@ -200,7 +252,13 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
             // A stale token is refreshed here, so that the browser never gets
             // a token that has run out (it has no refresh token of its own).
             if (isTokenStale(session) && session.refreshToken) {
-                const fresh = await refreshServerSession(cfg, session);
+                const renewal = await renewServerSession(cfg, session);
+                if ('failure' in renewal) {
+                    // LumoAuth did not answer (503) or refused the client
+                    // secret (502): the session cookie stays.
+                    return failureResponse(renewal.failure);
+                }
+                const fresh = 'session' in renewal ? renewal.session : null;
                 if (!fresh) {
                     // The refresh token was refused: the session has ended.
                     const headers = new Headers({ 'Cache-Control': 'no-store' });

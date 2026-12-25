@@ -50,7 +50,7 @@ It is part of the [LumoAuth JavaScript SDK](../../README.md), and it is built on
 ## Requirements
 
 - React and React DOM 18 or newer (peer dependencies)
-- Node 18 or newer for your build
+- Node 20 or newer for your build
 - A LumoAuth organization and a **public** OAuth client with PKCE. Register your callback URL as a
   redirect URI, and add your app's origin to the client's allowed origins.
 

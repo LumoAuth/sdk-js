@@ -222,7 +222,8 @@ test('request returns the grant', async () => {
         subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
     });
     assert.equal(calls[0].headers['Content-Type'], 'application/x-www-form-urlencoded');
-    assert.equal(calls[0].init.redirect, undefined, "the organization's token endpoint is called as every token request");
+    // As every token request: the SDK follows only a redirect of the same origin itself.
+    assert.equal(calls[0].init.redirect, 'manual', "the organization's token endpoint is called as every token request");
     // A grant is a credential: not in a log line.
     assert.equal(inspect(grant).includes('GRANT.JWT.VALUE'), false);
     assert.equal(inspect({ result: grant }, { depth: 5 }).includes('GRANT.JWT.VALUE'), false);
@@ -416,7 +417,7 @@ test('redeem on a custom domain uses its token endpoint', async () => {
     await mod.redeemWorkloadGrant('GRANT.JWT.VALUE', RESOURCE);
 
     assert.equal(calls[0].url, 'https://auth.acme.com/api/v1/oauth/token');
-    assert.equal(calls[0].init.redirect, undefined);
+    assert.equal(calls[0].init.redirect, 'manual');
 });
 
 test('a token endpoint that could carry the grant elsewhere is refused before any request', async () => {

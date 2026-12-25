@@ -108,10 +108,21 @@ export interface VerifyAccessTokenOptions {
     requireDpop?: boolean;
     /** The incoming request's proof. Required when the token has `cnf.jkt`. */
     dpop?: IncomingDpopProof;
-    /** Replay cache for proof `jti`s. Default: in-memory, 300 s. */
+    /**
+     * Replay cache for proof `jti`s. Default: in memory. A proof is kept for
+     * `dpopMaxAgeSeconds` plus 60 seconds (120 seconds with the default).
+     */
     replayCache?: DpopReplayCache;
     /** JWKS cache. Default: one shared per process, keyed by issuer. */
     jwksCache?: JwksCache;
+    /**
+     * The oldest DPoP proof that is accepted, in whole seconds since its
+     * `iat`. Default 60. You may raise it up to 300, the window of
+     * LumoAuth's own endpoints, for callers whose clocks run behind. A value
+     * above 300 is a `LumoAuthConfigError`. A proof whose `iat` is more than
+     * 60 seconds ahead is always refused.
+     */
+    dpopMaxAgeSeconds?: number;
 }
 
 /** Thrown when an access token or its DPoP binding is refused. */
@@ -131,11 +142,31 @@ export class AccessTokenError extends LumoAuthError {
 
 const AT_JWT_TYPES = new Set(['at+jwt', 'application/at+jwt']);
 const DPOP_PROOF_TYP = 'dpop+jwt';
-/** Server window for a proof's `iat`: 60 s ahead, 300 s behind. */
-const DPOP_IAT_FUTURE_SECONDS = 60;
-const DPOP_IAT_PAST_SECONDS = 300;
-const DPOP_JTI_TTL_SECONDS = 300;
+// The rules of a DPoP proof (sdk-contract/vectors/dpop-proof.json).
+/** A proof's `iat` may be this far ahead of the verifier's clock. No option raises it. */
+const DPOP_FUTURE_SKEW_SECONDS = 60;
+/** The oldest proof that is accepted, when no option says otherwise. */
+const DPOP_MAX_AGE_DEFAULT_SECONDS = 60;
+/** The most that the option may ask for: the window of LumoAuth's own endpoints. */
+const DPOP_MAX_AGE_LIMIT_SECONDS = 300;
+/** A `jti` has 16 to 512 characters. */
 const DPOP_JTI_MIN_LENGTH = 16;
+const DPOP_JTI_MAX_LENGTH = 512;
+
+/**
+ * The oldest proof that a verifier accepts, from its option. A value that
+ * is not a whole number from 1 to 300 is refused: an option never widens
+ * the window beyond LumoAuth's own.
+ */
+export function dpopMaxAgeSeconds(option: number | undefined | null): number {
+    if (option === undefined || option === null) return DPOP_MAX_AGE_DEFAULT_SECONDS;
+    if (typeof option !== 'number' || !Number.isInteger(option) || option < 1 || option > DPOP_MAX_AGE_LIMIT_SECONDS) {
+        throw new LumoAuthConfigError(
+            `dpopMaxAgeSeconds must be a whole number from 1 to ${DPOP_MAX_AGE_LIMIT_SECONDS}. The default is ${DPOP_MAX_AGE_DEFAULT_SECONDS}.`,
+        );
+    }
+    return option;
+}
 /** Do not hammer the JWKS endpoint on a stream of unknown kids. */
 const JWKS_REFETCH_INTERVAL_MS = 30_000;
 
@@ -280,13 +311,27 @@ const sharedJwksCache = new JwksCache();
 export class InMemoryDpopReplayCache implements DpopReplayCache {
     private readonly seen = new Map<string, number>();
 
-    constructor(private readonly now: () => number = () => Date.now()) {}
+    /**
+     * @param now The clock, in milliseconds.
+     * @param maxEntries The most proofs that are remembered at one time.
+     *   When the cache is full of proofs that are still valid, a new proof
+     *   is refused, so the memory of the process stays bounded.
+     */
+    constructor(
+        private readonly now: () => number = () => Date.now(),
+        private readonly maxEntries = 100_000,
+    ) {}
 
     add(key: string, ttlSeconds: number): boolean {
         const now = this.now();
         if (this.seen.size > 0 && this.seen.size % 256 === 0) this.prune(now);
         const expiresAt = this.seen.get(key);
         if (expiresAt !== undefined && expiresAt > now) return false;
+        if (expiresAt === undefined && this.seen.size >= this.maxEntries) {
+            this.prune(now);
+            // Full of valid proofs: refuse, and never forget one to make room.
+            if (this.seen.size >= this.maxEntries) return false;
+        }
         this.seen.set(key, now + ttlSeconds * 1000);
         return true;
     }
@@ -331,23 +376,20 @@ export function accessTokenScopes(claims: AccessTokenClaims): string[] {
 // ─── Access token verification ────────────────────────────────────────
 
 /**
- * Verify a LumoAuth `at+jwt` access token. Returns the claims or throws
- * `AccessTokenError`.
+ * The checks that every LumoAuth JWT gets before its claims are read: the
+ * compact form has three parts, `typ` is one of `types`, `alg` is an
+ * asymmetric algorithm of the allow-list (never `none`, never HS*), `iss` is
+ * the trusted issuer, and the signature verifies with the organization's key
+ * of that `kid`.
  *
- * @example
- * ```ts
- * const claims = await verifyAccessToken(token, {
- *   issuer: 'https://app.lumoauth.dev/orgs/acme-corp/api/v1',
- *   resource: 'https://mcp.example.com/mcp',
- *   dpop: { method: req.method, url, proof: req.headers.dpop, authorizationScheme: 'DPoP' },
- * });
- * ```
+ * @internal
  */
-export async function verifyAccessToken(
+export async function verifySignedJwt(
     token: string,
-    options: VerifyAccessTokenOptions,
-): Promise<AccessTokenClaims> {
-    const issuer = trustedIssuer(options);
+    issuer: string,
+    types: ReadonlySet<string>,
+    options: { jwks?: { keys: AAuthJwk[] }; jwksCache?: JwksCache; fetch?: typeof globalThis.fetch },
+): Promise<{ header: Record<string, unknown>; claims: Record<string, unknown> }> {
     if (typeof token !== 'string' || token === '') {
         throw new AccessTokenError('Missing access token', 'invalid_token');
     }
@@ -361,7 +403,7 @@ export async function verifyAccessToken(
         throw new AccessTokenError('Invalid JWT format', 'invalid_token');
     }
 
-    if (typeof header.typ !== 'string' || !AT_JWT_TYPES.has(header.typ)) {
+    if (typeof header.typ !== 'string' || !types.has(header.typ)) {
         throw new AccessTokenError(`Unexpected token type: ${String(header.typ)}`, 'invalid_token');
     }
     const alg = typeof header.alg === 'string' ? header.alg : '';
@@ -397,6 +439,30 @@ export async function verifyAccessToken(
     if (!verifier(data, publicKey, signature)) {
         throw new AccessTokenError('Signature verification failed', 'invalid_token');
     }
+    return { header, claims };
+}
+
+/**
+ * Verify a LumoAuth `at+jwt` access token. Returns the claims or throws
+ * `AccessTokenError`.
+ *
+ * @example
+ * ```ts
+ * const claims = await verifyAccessToken(token, {
+ *   issuer: 'https://app.lumoauth.dev/orgs/acme-corp/api/v1',
+ *   resource: 'https://mcp.example.com/mcp',
+ *   dpop: { method: req.method, url, proof: req.headers.dpop, authorizationScheme: 'DPoP' },
+ * });
+ * ```
+ */
+export async function verifyAccessToken(
+    token: string,
+    options: VerifyAccessTokenOptions,
+): Promise<AccessTokenClaims> {
+    const issuer = trustedIssuer(options);
+    // A wrong option is refused for every token, bound or not.
+    dpopMaxAgeSeconds(options.dpopMaxAgeSeconds);
+    const { claims } = await verifySignedJwt(token, issuer, AT_JWT_TYPES, options);
 
     // Temporal and audience checks.
     const now = Math.floor(Date.now() / 1000);
@@ -453,6 +519,7 @@ async function verifyDpopBinding(token: string, jkt: string, options: VerifyAcce
         accessToken: token,
         nonce: incoming.nonce,
         replayCache: options.replayCache,
+        maxAgeSeconds: options.dpopMaxAgeSeconds,
     });
     if (proof.thumbprint !== jkt) {
         throw new AccessTokenError('DPoP key does not match token binding', 'invalid_dpop_proof');
@@ -483,10 +550,15 @@ export interface VerifyDpopProofOptions {
     accessToken?: string;
     /** Expected `nonce`, when this server issues nonces. */
     nonce?: string;
-    /** Replay cache for `jti`. Default: in-memory, 300 s. */
+    /** Replay cache for `jti`. Default: in memory. A proof is kept for `maxAgeSeconds` plus 60 seconds. */
     replayCache?: DpopReplayCache;
     /** Clock override in epoch seconds (tests only). */
     now?: () => number;
+    /**
+     * The oldest proof that is accepted, in whole seconds since its `iat`.
+     * Default 60; at most 300. A value above 300 is a `LumoAuthConfigError`.
+     */
+    maxAgeSeconds?: number;
 }
 
 export interface VerifiedDpopProof {
@@ -505,6 +577,8 @@ export interface VerifiedDpopProof {
  * an access token is given, `nonce` when one is expected.
  */
 export async function verifyDpopProof(proof: string, options: VerifyDpopProofOptions): Promise<VerifiedDpopProof> {
+    // Checked first: a wrong option is an error of the application, not of the proof.
+    const maxAge = dpopMaxAgeSeconds(options.maxAgeSeconds);
     const parts = proof.split('.');
     if (parts.length !== 3) {
         throw new AccessTokenError('Invalid DPoP proof format', 'invalid_dpop_proof');
@@ -567,11 +641,18 @@ export async function verifyDpopProof(proof: string, options: VerifyDpopProofOpt
         throw new AccessTokenError('DPoP proof htu does not match the request URL', 'invalid_dpop_proof');
     }
     const now = options.now ? options.now() : Math.floor(Date.now() / 1000);
-    if (typeof claims.iat !== 'number' || claims.iat > now + DPOP_IAT_FUTURE_SECONDS || claims.iat < now - DPOP_IAT_PAST_SECONDS) {
+    if (
+        typeof claims.iat !== 'number' ||
+        !Number.isFinite(claims.iat) ||
+        claims.iat > now + DPOP_FUTURE_SKEW_SECONDS ||
+        claims.iat < now - maxAge
+    ) {
         throw new AccessTokenError('DPoP proof iat is outside the accepted window', 'invalid_dpop_proof');
     }
-    if (typeof claims.jti !== 'string' || claims.jti.length < DPOP_JTI_MIN_LENGTH) {
-        throw new AccessTokenError('DPoP proof jti is missing or too short', 'invalid_dpop_proof');
+    // Counted in characters of the claim, as LumoAuth counts them.
+    const jtiLength = typeof claims.jti === 'string' ? [...claims.jti].length : 0;
+    if (typeof claims.jti !== 'string' || jtiLength < DPOP_JTI_MIN_LENGTH || jtiLength > DPOP_JTI_MAX_LENGTH) {
+        throw new AccessTokenError('DPoP proof jti must be a string of 16 to 512 characters', 'invalid_dpop_proof');
     }
     if (options.nonce !== undefined && claims.nonce !== options.nonce) {
         throw new AccessTokenError('DPoP proof nonce does not match', 'invalid_dpop_proof');
@@ -585,7 +666,17 @@ export async function verifyDpopProof(proof: string, options: VerifyDpopProofOpt
 
     const thumbprint = jwkThumbprint(jwk as AAuthJwk);
     const cache = options.replayCache ?? sharedReplayCache;
-    if (!(await cache.add(`${thumbprint}:${claims.jti}`, DPOP_JTI_TTL_SECONDS))) {
+    // The record outlives every proof that this verifier accepts: the oldest
+    // accepted age plus the skew ahead. A shorter record would leave a time
+    // in which an accepted proof passes a second time.
+    let firstUse: boolean;
+    try {
+        firstUse = (await cache.add(`${thumbprint}:${claims.jti}`, maxAge + DPOP_FUTURE_SKEW_SECONDS)) === true;
+    } catch {
+        // A record that cannot be written is a refusal, never an acceptance.
+        throw new AccessTokenError('DPoP proof could not be recorded', 'invalid_dpop_proof');
+    }
+    if (!firstUse) {
         throw new AccessTokenError('DPoP proof jti was already used', 'invalid_dpop_proof');
     }
 
@@ -641,8 +732,10 @@ export interface AccessTokenVerifier {
  * ```
  */
 export function createAccessTokenVerifier(options: AccessTokenVerifierOptions): AccessTokenVerifier {
-    // A missing issuer or a malformed custom domain is an error now.
+    // A missing issuer, a malformed custom domain or a proof age above 300
+    // seconds is an error now, when the verifier is created.
     trustedIssuer(options);
+    dpopMaxAgeSeconds(options.dpopMaxAgeSeconds);
     const jwksCache = new JwksCache(options.fetch);
     const replayCache = options.replayCache ?? new InMemoryDpopReplayCache();
     const base: VerifyAccessTokenOptions = { ...options, jwksCache, replayCache };

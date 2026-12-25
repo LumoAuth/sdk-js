@@ -1,5 +1,6 @@
-import { HttpClient } from '../utils/http';
-import { PermissionCache, type CacheOptions } from '../utils/cache';
+import { HttpClient, type ResolvedCredential } from '../utils/http';
+import { PermissionCache, permissionCacheOptions, type CacheOptions } from '../utils/cache';
+import { sha256HexOfText } from '../utils/tool-calls';
 import { LumoAuthValidationError } from '../errors';
 import type { CheckSubject } from '../schemas';
 import { ROUTES } from '../routes';
@@ -21,8 +22,16 @@ import {
 // ─── Options ──────────────────────────────────────────────────────────
 
 export interface PermissionsModuleOptions {
-    /** Enable client-side caching of check results. Default: `true`. */
-    cache?: boolean | CacheOptions;
+    /**
+     * Keep the boolean answers of `check()` in the memory of this process
+     * for a stated lifetime: `{ ttl: 30_000 }`, in milliseconds, at most
+     * 60000. Default: no cache, and every check is a request to LumoAuth.
+     *
+     * With a cache, a permission that was revoked can keep passing for up
+     * to the lifetime, in each process. `true`, an object without `ttl` and
+     * a lifetime above 60000 throw `LumoAuthConfigError`.
+     */
+    cache?: false | CacheOptions;
 }
 
 /**
@@ -31,7 +40,7 @@ export interface PermissionsModuleOptions {
  * for an agent credential).
  *
  * Checking someone else needs the `authz:check` scope (organization API keys
- * can hold it) or the `authz.check` permission; otherwise LumoAuth answers
+ * can hold it); otherwise LumoAuth answers
  * 403 with code `INSUFFICIENT_PERMISSIONS`. An id that is not in the
  * organization gets 404 `SUBJECT_NOT_FOUND`.
  */
@@ -74,17 +83,17 @@ function toSubject(options?: CheckSubjectOptions): CheckSubject | undefined {
  */
 export class PermissionsModule {
     private cache: PermissionCache | null;
+    /** Raised by `clearCache()`: an answer to a request from before the call is not kept. */
+    private generation = 0;
 
     constructor(
         private http: HttpClient,
         options: PermissionsModuleOptions = {}
     ) {
-        if (options.cache === false) {
-            this.cache = null;
-        } else {
-            const cacheOpts = typeof options.cache === 'object' ? options.cache : {};
-            this.cache = new PermissionCache(cacheOpts);
-        }
+        // No cache unless the option states a lifetime. A value that states
+        // none, or one above 60 seconds, throws here, when the client is created.
+        const cacheOptions = permissionCacheOptions((options ?? {}).cache);
+        this.cache = cacheOptions ? new PermissionCache(cacheOptions) : null;
     }
 
     // ── Single check ──────────────────────────────────────────────────
@@ -123,18 +132,31 @@ export class PermissionsModule {
         context?: Record<string, unknown>,
         options?: CheckSubjectOptions
     ): Promise<boolean> {
-        // Check cache first
-        const cacheKey = this.buildCacheKey('check', permission, context, options);
-        if (this.cache) {
+        const body = CheckPermissionRequestSchema.parse({ permission, context, subject: toSubject(options) });
+        if (!this.cache) {
+            // The default: nothing is kept, and every check asks LumoAuth.
+            const raw = await this.http.post<unknown>(ROUTES['permissions.check'].path, body);
+            return this.validate(CheckPermissionResponseSchema, raw).allowed;
+        }
+
+        // The credential is read once: its digest is part of the key, and
+        // the request carries this very credential. A client whose
+        // credential is a function (a user's token per request) therefore
+        // never gives one user the answer of another.
+        const generation = this.generation;
+        const credential = await this.http.resolveCredential();
+        const cacheKey = this.cacheKey(credential, body.permission, body.context, body.subject);
+        if (cacheKey !== null) {
             const cached = this.cache.get(cacheKey);
             if (cached !== undefined) return cached;
         }
 
-        const body = CheckPermissionRequestSchema.parse({ permission, context, subject: toSubject(options) });
-        const raw = await this.http.post<unknown>(ROUTES['permissions.check'].path, body);
+        const raw = await this.http.post<unknown>(ROUTES['permissions.check'].path, body, undefined, undefined, { credential });
         const result = this.validate(CheckPermissionResponseSchema, raw);
 
-        if (this.cache) {
+        // Written only from a complete answer that was read. An error left
+        // this function above, so it is never kept.
+        if (cacheKey !== null && generation === this.generation) {
             this.cache.set(cacheKey, result.allowed);
         }
 
@@ -181,13 +203,25 @@ export class PermissionsModule {
         options?: CheckSubjectOptions
     ): Promise<CheckBulkResponse> {
         const body = CheckBulkRequestSchema.parse({ permissions, context, subject: toSubject(options) });
-        const raw = await this.http.post<unknown>(ROUTES['permissions.checkBulk'].path, body);
+        if (!this.cache) {
+            const raw = await this.http.post<unknown>(ROUTES['permissions.checkBulk'].path, body);
+            return this.validate(CheckBulkResponseSchema, raw);
+        }
+
+        // A bulk check always asks LumoAuth. With a cache, each answer is
+        // kept for a later `check()` of the same question.
+        const generation = this.generation;
+        const credential = await this.http.resolveCredential();
+        const raw = await this.http.post<unknown>(ROUTES['permissions.checkBulk'].path, body, undefined, undefined, { credential });
         const result = this.validate(CheckBulkResponseSchema, raw);
 
-        // Populate cache from bulk results
-        if (this.cache) {
-            for (const [perm, allowed] of Object.entries(result.results)) {
-                this.cache.set(this.buildCacheKey('check', perm, context, options), allowed);
+        if (generation === this.generation) {
+            for (const asked of body.permissions) {
+                // Only a permission that was asked, with a boolean answer of its own.
+                if (!Object.prototype.hasOwnProperty.call(result.results, asked)) continue;
+                const allowed = result.results[asked];
+                const cacheKey = typeof allowed === 'boolean' ? this.cacheKey(credential, asked, body.context, body.subject) : null;
+                if (cacheKey !== null) this.cache.set(cacheKey, allowed);
             }
         }
 
@@ -301,23 +335,47 @@ export class PermissionsModule {
 
     // ── Cache management ──────────────────────────────────────────────
 
-    /** Clear the permission cache. Call after role/group changes. */
+    /**
+     * Remove every kept answer at once. Call it after roles, groups or
+     * grants change. An answer to a request that was sent before this call
+     * is not kept either. Without the `cache` option this does nothing.
+     */
     clearCache(): void {
+        this.generation += 1;
         this.cache?.clear();
     }
 
     // ── Helpers ───────────────────────────────────────────────────────
 
-    private buildCacheKey(
-        op: string,
+    /**
+     * The key of one question. It covers every input: the address of
+     * LumoAuth and the organization, the SHA-256 of the credential that the
+     * request carries, the subject, the permission and the whole context.
+     * The parts go into a JSON array, so no two different questions give
+     * the same key, and the key is stored as its SHA-256.
+     *
+     * @returns `null` for a context that has no JSON form: that question is not cached.
+     */
+    private cacheKey(
+        credential: ResolvedCredential,
         permission: string,
-        context?: Record<string, unknown>,
-        options?: CheckSubjectOptions
-    ): string {
-        const subject = toSubject(options);
-        const base = subject ? `${op}:${subject.type}:${subject.id}:${permission}` : `${op}:${permission}`;
-        if (!context || Object.keys(context).length === 0) return base;
-        return `${base}:${JSON.stringify(context)}`;
+        context: Record<string, unknown> | undefined,
+        subject: CheckSubject | undefined,
+    ): string | null {
+        try {
+            return sha256HexOfText(
+                JSON.stringify([
+                    'permissions.check',
+                    credential.scope,
+                    credential.digest,
+                    subject ? [subject.type, subject.id] : null,
+                    permission,
+                    context ?? null,
+                ]),
+            );
+        } catch {
+            return null;
+        }
     }
 
     private validate<T>(schema: { parse: (data: unknown) => T }, data: unknown): T {

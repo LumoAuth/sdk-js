@@ -1,0 +1,21 @@
+{
+    "name": "lumoauth-guard-tests-langchain",
+    "version": "0.0.0",
+    "private": true,
+    "description": "Tests of @lumoauth/agent/guard/langchain against the real LangChain.js and LangGraph.js. Not a workspace: it has its own lock file, so the workspace lock file holds no framework.",
+    "type": "module",
+    "scripts": {
+        "test": "node --test *.test.mjs",
+        "typecheck": "node ../../../../node_modules/typescript/bin/tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --skipLibCheck types.check.ts"
+    },
+    "dependencies": {
+        "@langchain/core": "1.5.7",
+        "@langchain/langgraph": "1.8.2",
+        "@langchain/mcp-adapters": "2.0.3",
+        "langchain": "1.6.14",
+        "zod": "4.6.6"
+    },
+    "engines": {
+        "node": ">=22.15.0"
+    }
+}

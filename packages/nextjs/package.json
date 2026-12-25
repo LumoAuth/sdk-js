@@ -38,7 +38,7 @@
     "dev": "tsup --watch",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build",
-    "test": "npm run build && tsup src/session-cookie.ts src/config.ts src/origin.ts src/route-handler.ts src/poppy.ts src/provider.tsx src/bearer.ts src/refresh.ts src/session-fetch.ts --format esm -d tests/.build --silent && node --test tests/*.test.mjs"
+    "test": "npm run build && tsup src/session-cookie.ts src/config.ts src/origin.ts src/route-handler.ts src/poppy.ts src/provider.tsx src/bearer.ts src/refresh.ts src/session-fetch.ts src/middleware.ts --format esm -d tests/.build --silent && node --test tests/*.test.mjs"
   },
   "keywords": [
     "lumoauth",
@@ -69,7 +69,7 @@
     "typescript": "^5.5.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "sideEffects": false
 }

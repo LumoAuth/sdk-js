@@ -29,7 +29,7 @@ concurrency:
 env:
   # Publish order: every package after the ones it depends on.
   PACKAGES: >-
-    @lumoauth/shared @lumoauth/client @lumoauth/backend @lumoauth/agent
+    @lumoauth/shared @lumoauth/client @lumoauth/agent @lumoauth/backend
     @lumoauth/express @lumoauth/react @lumoauth/nextjs create-lumo-agent
 
 jobs:
@@ -130,9 +130,28 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # A separate job, so that nothing the agent frameworks install can change the files that are published.
+  guard:
+    name: Test the Guard with the agent frameworks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run the framework suites
+        run: npm run test:guard
+
   publish:
     name: Publish to npm
-    needs: build
+    needs: [build, guard]
     runs-on: ubuntu-24.04
     environment:
       name: npm

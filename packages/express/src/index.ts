@@ -25,8 +25,6 @@ import {
     AuthModule,
     type TokenResponse,
     type UserInfo,
-    LumoAuthError,
-    LumoAuthApiError,
     LumoAuthConfigError,
     LumoAuthValidationError,
     authorizedFetch,
@@ -35,12 +33,40 @@ import {
     signOutAllowedOrigins,
     signOutConfirmationPage,
     signOutDecision,
+    logLumoAuthFailure,
+    lumoAuthFailureAnswer,
+    refusedByInvalidGrant,
+    tokenRequestFailureAnswer,
     type AuthorizationDetail,
     type ClientAuthentication,
     type DpopProofProvider,
     type JwsAlgorithm,
+    type LumoAuthCredentialOwner,
+    type LumoAuthFailureAnswer,
+    type LumoAuthFailureLogger,
 } from '@lumoauth/shared';
 import { BackendAuthModule, type ServerSigningKey } from '@lumoauth/backend';
+import { pathOf, recordLumoAuthFailure, recordedLumoAuthFailure, sendLumoAuthFailure } from './failure';
+
+// What the caller gets when LumoAuth gave no decision: the error handler
+// for the application, and the table behind it.
+export { lumoAuthErrorHandler, type LumoAuthErrorHandlerOptions } from './failure';
+export {
+    lumoAuthFailureAnswer,
+    type LumoAuthFailureAnswer,
+    type LumoAuthFailureOptions,
+    type LumoAuthFailureLogger,
+    type LumoAuthCredentialOwner,
+} from '@lumoauth/shared';
+
+// Bearer authentication for an API: access tokens verified in this process.
+export { requireAccessToken, type RequireAccessTokenOptions } from './access-token';
+export {
+    AccessTokenError,
+    type AccessTokenAuthOptions,
+    type AccessTokenPrincipal,
+    type AccessTokenClaims,
+} from '@lumoauth/agent';
 
 // Re-exported so an Express app needs only this one install: the server
 // client for imperative checks inside handlers, and the shared error
@@ -62,6 +88,8 @@ export {
     LumoAuthApprovalTimeoutError,
     LumoAuthApprovalNotDeliveredError,
     LumoAuthBudgetExceededError,
+    LumoAuthLimitExceededError,
+    LumoAuthTooManyPendingApprovalsError,
     // FAPI 2: the DPoP signer for the `dpop` option (Web Crypto) and the
     // client authentication type of `clientAuth`.
     WebCryptoDpopSigner,
@@ -233,7 +261,7 @@ export interface LumoAuthMiddlewareOptions {
   requestObject?: boolean | RequestObjectSigning;
   /**
    * DPoP proof signer (RFC 9449), for example
-   * `await WebCryptoDpopSigner.create(process.env.DPOP_PRIVATE_KEY)` (from
+   * `await WebCryptoDpopSigner.create(process.env.LUMOAUTH_DPOP_PRIVATE_KEY)` (from
    * this package) or `DpopProofSigner` of `@lumoauth/agent`. The pushed
    * request, the code exchange and the refresh carry a proof (a
    * `use_dpop_nonce` answer is retried with a new assertion), the session's
@@ -265,10 +293,21 @@ export interface LumoAuthMiddlewareOptions {
   postLogoutRedirect?: string;
   /**
    * Refresh the session's access token when it expires in less than 60
-   * seconds and a refresh token is stored. When the refresh fails, the
-   * request is treated as signed out. Default: `true`.
+   * seconds and a refresh token is stored. When LumoAuth refuses the
+   * refresh token, the session ends and the request is treated as signed
+   * out. When LumoAuth does not answer, the session stays: the request
+   * goes on while the access token is valid, and after that `requireAuth`
+   * answers 503 until LumoAuth answers again. When LumoAuth refuses the
+   * application's own credential (a wrong client secret), the session stays
+   * too, and `requireAuth` answers 502. Default: `true`.
    */
   autoRefresh?: boolean;
+  /**
+   * Where the reason of a LumoAuth failure is written, one line each and
+   * without a credential (sign-in callback, session renewal). Default:
+   * `console.warn`.
+   */
+  logger?: LumoAuthFailureLogger;
   /**
    * On sign-out, redirect through the OIDC end-session endpoint, so the
    * LumoAuth session ends too. This step needs an absolute
@@ -429,7 +468,9 @@ export interface RequireAuthOptions {
   scopes?: string[];
   /**
    * Hook for programmatic checks (e.g. role / permission lookup against the
-   * AuthorizationModule). Return false to deny.
+   * AuthorizationModule). Return the boolean `true` to let the request
+   * through. Every other value denies it, and an error goes to the app's
+   * error handler.
    */
   authorize?: (user: SessionUser, req: Req) => boolean | Promise<boolean>;
   /**
@@ -437,6 +478,17 @@ export interface RequireAuthOptions {
    * 403 for an `authorize` hook that returns false.
    */
   unauthorizedStatus?: number;
+  /**
+   * Whose credential the `authorize` hook sends to LumoAuth. It decides the
+   * answer when the hook throws a LumoAuth error with status 401 or 403.
+   * `'application'` (default): an API key or a client secret; the caller
+   * gets 502, because the application is at fault. `'caller'`: the signed-in
+   * person's own access token; 401 stays 401 and 403 stays 403. An outage
+   * is 503 in both cases.
+   */
+  credential?: LumoAuthCredentialOwner;
+  /** Where the reason of a LumoAuth failure is written, one line each. Default: `console.warn`. */
+  logger?: LumoAuthFailureLogger;
 }
 
 /**
@@ -526,15 +578,19 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
       path === `${prefix}/login` || path === `${prefix}/callback` || path === `${prefix}/logout`;
 
     // Refresh a token that is about to expire before anything reads it.
+    // `true` when LumoAuth gave no new token and did not refuse the refresh
+    // token, and the access token has expired: the session stays, and this
+    // one request has no user. `requireAuth` then answers 503 or 502, not 401.
+    let renewalOutage = false;
     if (autoRefresh && !isAuthRoute) {
-      await refreshIfNeeded(req, sessionState, refresh);
+      renewalOutage = await refreshIfNeeded(req, sessionState, refresh, opts.logger);
     }
 
     // Restore `req.user` from session so downstream handlers always see it.
-    if (sessionState.user) {
+    if (sessionState.user && !renewalOutage) {
       req.user = sessionState.user;
     }
-    const tokens = sessionState.tokens;
+    const tokens = renewalOutage ? undefined : sessionState.tokens;
     if (tokens?.access_token) {
       req.lumoAuth = {
         tokenType: tokens.token_type ?? 'Bearer',
@@ -558,13 +614,14 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
         await handleLogin(req, res, auth, prefix, scope, sessionState, postLoginRedirect, extraParams, usePar, responseMode, clientAuth, requestObjectSigning, details);
       } catch (err) {
         // A refused pushed request (or LumoAuth out of reach): no flow is
-        // stored, and the app's error handler answers.
-        next(err);
+        // stored. The caller gets 503 or 502, not LumoAuth's status; an
+        // error that is not LumoAuth's goes to the app's error handler.
+        if (!answerFailure(req, res, err, 'sign-in', opts.logger)) next(err);
       }
       return;
     }
     if (req.method === 'GET' && path === `${prefix}/callback`) {
-      await handleCallback(req, res, next, auth, sessionState, credential, opts.clientId);
+      await handleCallback(req, res, next, auth, sessionState, credential, opts.clientId, opts.logger);
       return;
     }
     if (
@@ -654,6 +711,7 @@ async function handleCallback(
   sessionState: LumoAuthSessionState,
   credential: { clientAuth: ClientAuthentication } | { clientSecret?: string },
   clientId: string,
+  logger?: LumoAuthFailureLogger,
 ): Promise<void> {
   const flow = sessionState.flow;
   let code = stringQuery(req.query.code);
@@ -678,11 +736,11 @@ async function handleCallback(
       errorDescription = typeof verified.error_description === 'string' ? verified.error_description : undefined;
     } catch (err) {
       if (err instanceof LumoAuthValidationError) {
+        // The SDK's own sentence about the response that the caller sent.
         res.status(400).json({ error: 'invalid_response', error_description: err.message });
-      } else if (err instanceof LumoAuthError) {
-        // The organization's keys could not be read: nothing was verified.
-        res.status(502).json({ error: 'temporarily_unavailable', error_description: err.message });
-      } else {
+      } else if (!answerFailure(req, res, err, 'sign-in callback', logger)) {
+        // The organization's keys could not be read (503 above), or an
+        // error of this process: nothing was verified.
         next(err);
       }
       return;
@@ -733,10 +791,29 @@ async function handleCallback(
       user,
     };
   } catch (err) {
-    const message = err instanceof LumoAuthError ? err.message : 'Token exchange failed';
-    const status =
-      err instanceof LumoAuthApiError ? err.statusCode ?? 502 : 502;
-    res.status(status).json({ error: 'token_exchange_failed', error_description: message });
+    // The answer never copies LumoAuth's status or message. A refused code
+    // (`invalid_grant`) came from the caller: 400. Every other failure is
+    // 503 (LumoAuth did not answer) or 502 (the application is at fault,
+    // for example a wrong client secret). Nobody is signed in.
+    if (err instanceof LumoAuthConfigError) {
+      next(err);
+      return;
+    }
+    if (refusedByInvalidGrant(err)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(400).json({
+        error: 'invalid_grant',
+        error_description: 'This sign-in could not be completed. Start the sign-in again.',
+      });
+      return;
+    }
+    if (!answerFailure(req, res, err, 'sign-in callback', logger)) {
+      // Not an error of the SDK (an answer that could not be read as JSON,
+      // for example): still no sign-in, and still not LumoAuth's status.
+      const failure: LumoAuthFailureAnswer = tokenRequestFailureAnswer(err);
+      logLumoAuthFailure(failure, `sign-in callback ${pathOf(req)}`, logger);
+      sendLumoAuthFailure(res, failure);
+    }
     return;
   }
 
@@ -824,10 +901,11 @@ async function refreshIfNeeded(
   req: Req,
   sessionState: LumoAuthSessionState,
   refresh: (refreshToken: string) => Promise<TokenResponse>,
-): Promise<void> {
+  logger: LumoAuthFailureLogger | undefined,
+): Promise<boolean> {
   const tokens = sessionState.tokens;
-  if (!tokens?.refresh_token) return;
-  if (tokens.expires_at - nowSeconds() >= REFRESH_LEEWAY_SECONDS) return;
+  if (!tokens?.refresh_token) return false;
+  if (tokens.expires_at - nowSeconds() >= REFRESH_LEEWAY_SECONDS) return false;
 
   try {
     const fresh = await refresh(tokens.refresh_token);
@@ -844,13 +922,27 @@ async function refreshIfNeeded(
         ? { authorization_details: fresh.authorization_details ?? tokens.authorization_details }
         : {}),
     };
-  } catch {
+  } catch (err) {
+    if (!refusedByInvalidGrant(err)) {
+      // LumoAuth did not answer (503), or it refused the application's own
+      // credential or request (502: a wrong client secret, for example). The
+      // refresh token was not refused, so the session stays. While the
+      // access token is still valid the request goes on with it. After
+      // that, this request has no user, and a guard answers 503 or 502.
+      const failure = tokenRequestFailureAnswer(err);
+      logLumoAuthFailure(failure, `session renewal ${req.method ?? ''} ${pathOf(req)}`, logger);
+      if (tokens.expires_at > nowSeconds()) return false;
+      recordLumoAuthFailure(req, failure);
+      req.user = undefined;
+      return true;
+    }
     // The refresh token is no longer good: treat the request as signed out.
     delete sessionState.user;
     delete sessionState.tokens;
     req.user = undefined;
   }
   saveSession(req, sessionState);
+  return false;
 }
 
 /**
@@ -912,6 +1004,13 @@ export function requireAuth(options: RequireAuthOptions = {}): LumoAuthRequestHa
   return async function requireAuthHandler(req: Req, res: Res, next: Next): Promise<void> {
     const user = req.user;
     if (!user) {
+      // The session's tokens could not be renewed, and the refresh token was
+      // not refused: the person is still signed in, and this is not their 401.
+      const outage = recordedLumoAuthFailure(req);
+      if (outage) {
+        sendLumoAuthFailure(res, outage);
+        return;
+      }
       res.status(options.unauthorizedStatus ?? 401).json({ error: 'unauthenticated' });
       return;
     }
@@ -929,8 +1028,26 @@ export function requireAuth(options: RequireAuthOptions = {}): LumoAuthRequestHa
     }
 
     if (options.authorize) {
-      const ok = await options.authorize(user, req);
-      if (!ok) {
+      // Only the boolean `true` lets the request through. Another value (a
+      // string, an object, a promise that was not awaited) is a denial.
+      let ok: unknown;
+      try {
+        ok = await options.authorize(user, req);
+      } catch (err) {
+        // A hook that asked LumoAuth and got no decision: the caller gets
+        // 503 or 502, never LumoAuth's own status (Express would copy
+        // `err.statusCode`). Every other error, and a configuration error,
+        // goes to the app's error handler. The request does not pass.
+        const answer = lumoAuthFailureAnswer(err, { credential: options.credential });
+        if (answer === null) {
+          next(err);
+          return;
+        }
+        logLumoAuthFailure(answer, `requireAuth ${req.method ?? ''} ${pathOf(req)}`, options.logger);
+        sendLumoAuthFailure(res, answer);
+        return;
+      }
+      if (ok !== true) {
         res.status(options.unauthorizedStatus ?? 403).json({ error: 'forbidden' });
         return;
       }
@@ -942,10 +1059,27 @@ export function requireAuth(options: RequireAuthOptions = {}): LumoAuthRequestHa
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
+/**
+ * Answer a failed request to LumoAuth by the table (503 or 502), and write
+ * the reason to the log once. Returns `false`, and sends nothing, for an
+ * error that is not LumoAuth's and for a configuration error.
+ */
+function answerFailure(req: Req, res: Res, err: unknown, where: string, logger: LumoAuthFailureLogger | undefined): boolean {
+  if (lumoAuthFailureAnswer(err) === null) return false;
+  const answer = tokenRequestFailureAnswer(err);
+  logLumoAuthFailure(answer, `${where} ${pathOf(req)}`, logger);
+  sendLumoAuthFailure(res, answer);
+  return true;
+}
+
 async function fetchUserInfo(auth: AuthModule, accessToken: string, tokenType: string | undefined): Promise<SessionUser> {
   // We hit the OIDC `/userinfo` endpoint. AuthModule exposes `getUserInfo`
   // which is the canonical wrapper; a DPoP-bound token gets a proof.
   const info: UserInfo = await auth.getUserInfo(accessToken, { tokenType });
+  if (typeof info?.sub !== 'string' || info.sub === '') {
+    // Nobody is signed in without a user.
+    throw new LumoAuthValidationError('The UserInfo answer names no user.', []);
+  }
   return { ...info } as SessionUser;
 }
 

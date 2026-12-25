@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import { JwksCache } from '@lumoauth/agent';
-import { verifyBearerRequest, withBearerToken } from './.build/bearer.mjs';
+import { verifyBearerRequest, withBearerToken, withAccessToken } from './.build/bearer.mjs';
 
 const ISSUER = 'https://app.lumoauth.dev/orgs/acme-corp/api/v1';
 const RESOURCE = 'https://api.example.com';
@@ -109,4 +109,91 @@ test('the error classes are exported from both entry points', async () => {
             assert.ok(new RegExp(`\\b${name},`).test(source), `${entry} exports ${name}`);
         }
     }
+});
+
+// ── withAccessToken: the strict form, on the core of @lumoauth/express ──
+
+function strict(extra = {}) {
+    const { fetch, jwksCache } = options();
+    return { audience: RESOURCE, baseUrl: 'https://app.lumoauth.dev', orgId: 'acme-corp', fetch, jwksCache, ...extra };
+}
+
+test('withAccessToken: a valid token reaches the handler with the principal', async () => {
+    let seen;
+    const GET = withAccessToken(strict({ requiredScopes: ['documents:read'] }), (req, ctx) => { seen = ctx; return Response.json({ sub: ctx.principal.sub }); });
+    const token = mint();
+    const res = await GET(request(token), { params: {} });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { sub: 'user-1' });
+    assert.equal(seen.principal.token, token);
+    assert.equal(seen.principal.clientId, 'client_app');
+    assert.deepEqual(seen.principal.scopes, ['documents:read']);
+    assert.ok(!JSON.stringify(seen.principal).includes(token.split('.')[2]), 'the raw token is not in the JSON form');
+    assert.deepEqual(seen.params, {}, 'the route context is kept');
+});
+
+test('withAccessToken: no audience is a configuration error when the route module loads', () => {
+    const before = process.env.LUMOAUTH_AUDIENCE;
+    delete process.env.LUMOAUTH_AUDIENCE;
+    try {
+        for (const audience of [undefined, '']) {
+            assert.throws(
+                () => withAccessToken(strict({ audience }), () => new Response()),
+                (err) => err.name === 'LumoAuthConfigError' && /LUMOAUTH_AUDIENCE/.test(err.message) && /Resource URI/.test(err.message),
+            );
+        }
+        process.env.LUMOAUTH_AUDIENCE = RESOURCE;
+        assert.equal(typeof withAccessToken(strict({ audience: undefined }), () => new Response()), 'function');
+    } finally {
+        if (before === undefined) delete process.env.LUMOAUTH_AUDIENCE;
+        else process.env.LUMOAUTH_AUDIENCE = before;
+    }
+});
+
+test('withAccessToken: the audience comes from LUMOAUTH_AUDIENCE, and the option wins', async () => {
+    const before = process.env.LUMOAUTH_AUDIENCE;
+    process.env.LUMOAUTH_AUDIENCE = 'https://other.example';
+    try {
+        const fromEnv = withAccessToken(strict({ audience: undefined }), () => Response.json({ ok: true }));
+        assert.equal((await fromEnv(request(mint({ aud: 'https://other.example' })), {})).status, 200);
+        assert.equal((await fromEnv(request(mint()), {})).status, 401);
+        const fromOption = withAccessToken(strict(), () => Response.json({ ok: true }));
+        assert.equal((await fromOption(request(mint()), {})).status, 200);
+        assert.equal((await fromOption(request(mint({ aud: 'https://other.example' })), {})).status, 401);
+    } finally {
+        if (before === undefined) delete process.env.LUMOAUTH_AUDIENCE;
+        else process.env.LUMOAUTH_AUDIENCE = before;
+    }
+});
+
+test('withAccessToken: refusals are 401, 403 and 503, and the handler does not run', async () => {
+    let ran = 0;
+    const handler = () => { ran++; return Response.json({}); };
+    const GET = withAccessToken(strict(), handler);
+    for (const token of [
+        mint({ aud: 'https://app.lumoauth.dev/orgs/acme-corp/api/v1' }),
+        mint({ exp: now() - 120 }),
+        mint({ token_use: 'test' }),
+        mint({}, { typ: 'JWT' }),
+        mint({}, { typ: 'txn_token+jwt' }),
+        mint({}, { typ: 'application/at+jwt' }),
+        'opaque-token-value',
+    ]) {
+        const res = await GET(request(token), {});
+        assert.equal(res.status, 401, token.slice(0, 24));
+        assert.equal(res.headers.get('www-authenticate'), 'Bearer error="invalid_token"');
+        assert.deepEqual(await res.json(), { error: 'invalid_token', error_description: 'The access token is not accepted.' });
+    }
+    const none = await GET(request(null), {});
+    assert.equal(none.status, 401);
+    assert.equal(none.headers.get('www-authenticate'), 'Bearer');
+
+    const scoped = withAccessToken(strict({ requiredScopes: 'documents:write' }), handler);
+    const forbidden = await scoped(request(mint()), {});
+    assert.equal(forbidden.status, 403);
+    assert.equal(forbidden.headers.get('www-authenticate'), 'Bearer error="insufficient_scope", scope="documents:write"');
+
+    const down = withAccessToken(strict({ fetch: async () => { throw new TypeError('fetch failed'); } }), handler);
+    assert.equal((await down(request(mint()), {})).status, 503);
+    assert.equal(ran, 0);
 });

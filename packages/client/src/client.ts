@@ -85,8 +85,16 @@ export interface LumoAuthConfig {
     /** Additional headers sent with every request. */
     headers?: Record<string, string>;
 
-    /** Options for the permissions module cache. */
-    cache?: boolean | PermissionsModuleOptions['cache'];
+    /**
+     * Keep the answers of `permissions.check()` in memory for a stated
+     * lifetime: `{ ttl: 30_000 }`, in milliseconds, at most 60000.
+     * Default: no cache, and every check is a request to LumoAuth.
+     *
+     * With a cache, a permission that was revoked can keep passing for up
+     * to the lifetime. `true`, an object without `ttl` and a lifetime above
+     * 60000 throw `LumoAuthConfigError` when the client is created.
+     */
+    cache?: PermissionsModuleOptions['cache'];
 }
 
 /**

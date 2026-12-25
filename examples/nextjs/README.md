@@ -24,7 +24,7 @@ not a published package. The SDK's browser tests drive this app, which is why th
 
 ## Requirements
 
-- Node 18 or newer
+- Node 20 or newer
 - A LumoAuth organization and a public OAuth client with PKCE (see
   [Configure the OAuth client](#configure-the-oauth-client))
 
@@ -41,12 +41,12 @@ npm run build
 Create `examples/nextjs/.env.local`:
 
 ```bash
-NEXT_PUBLIC_LUMOAUTH_DOMAIN=https://app.lumoauth.dev     # EU region: https://eu.app.lumoauth.dev
+NEXT_PUBLIC_LUMOAUTH_URL=https://app.lumoauth.dev     # EU region: https://eu.app.lumoauth.dev
 NEXT_PUBLIC_LUMOAUTH_ORG_ID=acme-corp
 NEXT_PUBLIC_LUMOAUTH_CLIENT_ID=your-public-pkce-client-id
 
 # Callback for the browser sign-in flow
-NEXT_PUBLIC_REDIRECT_URI=http://localhost:3100/auth/callback
+NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI=http://localhost:3100/auth/callback
 
 # Server sign-in flow (@lumoauth/nextjs). The middleware runs on every page, so the secret is required.
 LUMOAUTH_SECRET=replace-with-64-hex-characters               # openssl rand -hex 32

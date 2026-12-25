@@ -41,6 +41,24 @@ export {
 export { IdTokenError, type IdTokenErrorCode, type IdTokenClaims, type VerifyIdTokenOptions } from './id-token';
 export { type ServerSigningKey } from './keys';
 
+// Access token verification for an API (a resource server). There is one
+// implementation, in @lumoauth/agent; it is exported here too, because an
+// API that verifies tokens usually holds this package already.
+export {
+    verifyAccessToken,
+    createAccessTokenVerifier,
+    AccessTokenError,
+    JwksCache,
+    InMemoryDpopReplayCache,
+    type AccessTokenClaims,
+    type AccessTokenVerifier,
+    type AccessTokenVerifierOptions,
+    type VerifyAccessTokenOptions,
+    type IncomingDpopProof,
+    type IncomingRequest,
+    type DpopReplayCache,
+} from '@lumoauth/agent';
+
 // The full isomorphic surface: authorization modules, OAuth/PKCE helpers,
 // schemas, errors, and the HTTP client.
 export * from '@lumoauth/shared';

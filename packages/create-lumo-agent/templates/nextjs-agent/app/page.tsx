@@ -3,7 +3,7 @@ import { currentUser } from '@lumoauth/nextjs/server';
 import { AgentDemo } from './agent-demo';
 
 // The sign-up page of the organization, hosted by LumoAuth.
-const signUpUrl = `${process.env.NEXT_PUBLIC_LUMOAUTH_DOMAIN}/orgs/${process.env.NEXT_PUBLIC_LUMOAUTH_ORG_ID}/register`;
+const signUpUrl = `${process.env.NEXT_PUBLIC_LUMOAUTH_URL}/orgs/${process.env.NEXT_PUBLIC_LUMOAUTH_ORG_ID}/register`;
 
 const link: CSSProperties = {
   padding: '0.6rem 1.1rem',

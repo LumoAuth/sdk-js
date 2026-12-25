@@ -23,6 +23,7 @@ It is part of the [LumoAuth JavaScript SDK](../../README.md).
   - [How sign-in works](#how-sign-in-works)
   - [Guard routes with requireAuth()](#guard-routes-with-requireauth)
   - [Check access inside a handler](#check-access-inside-a-handler)
+  - [Accept access tokens in an API](#accept-access-tokens-in-an-api)
   - [Run behind a proxy](#run-behind-a-proxy)
   - [Use a custom domain](#use-a-custom-domain)
   - [Verify requests from personal agents](#verify-requests-from-personal-agents)
@@ -45,7 +46,7 @@ It is part of the [LumoAuth JavaScript SDK](../../README.md).
 
 ## Requirements
 
-- Node 18 or newer
+- Node 20 or newer
 - `express` 4.18 or newer and `express-session` 1.17 or newer (peer dependencies)
 - A LumoAuth organization and an OAuth client. Register `<your origin>/auth/callback` as a
   redirect URI. A confidential client also needs its client secret.
@@ -276,7 +277,7 @@ app.use(lumoAuthMiddleware({ ...options, usePar: true, responseMode: 'jwt' }));
 | A verified `response` with an `error` | `400` with that `error` and `error_description` |
 | A `code` without `response` (the signature was stripped), or no `response` | `400` `invalid_request`, nothing is exchanged |
 | A `response` that does not verify | `400` `invalid_response`, nothing is exchanged |
-| The organization's keys cannot be read | `502` `temporarily_unavailable` |
+| The organization's keys cannot be read | `503` `temporarily_unavailable` |
 
 `'form_post.jwt'` and `'fragment.jwt'` are refused when the middleware is created: a form post
 from LumoAuth carries no `SameSite=Lax` session cookie, and a fragment never reaches the server.
@@ -289,7 +290,7 @@ answers. The middleware does all of it:
 ```ts
 import { lumoAuthMiddleware, WebCryptoDpopSigner } from '@lumoauth/express';
 
-const dpop = await WebCryptoDpopSigner.create(process.env.DPOP_PRIVATE_KEY!);
+const dpop = await WebCryptoDpopSigner.create(process.env.LUMOAUTH_DPOP_PRIVATE_KEY!);
 
 app.use(lumoAuthMiddleware({
   baseUrl: 'https://app.lumoauth.dev',
@@ -343,7 +344,7 @@ app.get('/profile', requireAuth(), handler);
 // Scopes that the user's token must have
 app.get('/billing', requireAuth({ scopes: ['billing:read'] }), handler);
 
-// Your own check; return false to answer 403
+// Your own check; only the boolean true lets the request through
 app.get(
   '/admin',
   requireAuth({ authorize: (user) => user.email?.endsWith('@acme.com') ?? false }),
@@ -354,7 +355,7 @@ app.get(
 | Option | Type | Description |
 |---|---|---|
 | `scopes` | `string[]` | Every scope must be in the token's granted `scope`. A missing scope answers `403` with `insufficient_scope`. |
-| `authorize` | `(user, req) => boolean \| Promise<boolean>` | Your own check. `false` answers `403` with `forbidden`. |
+| `authorize` | `(user, req) => boolean \| Promise<boolean>` | Your own check. Only the boolean `true` lets the request through. Every other value answers `403` with `forbidden`. When the check asks LumoAuth and gets no decision, the answer is `503` or `502` ([When LumoAuth gives no decision](#when-lumoauth-gives-no-decision)). Any other error goes to your error handler. |
 | `unauthorizedStatus` | `number` | Replaces the status code. The defaults are `401` without a user and `403` for a failed check. |
 
 Without a signed-in user, `requireAuth()` answers `401` with `{ "error": "unauthenticated" }`.
@@ -365,7 +366,7 @@ Without a signed-in user, `requireAuth()` answers `401` with `{ "error": "unauth
 LumoAuth with a server credential.
 
 ```ts
-import { LumoAuthBackend } from '@lumoauth/express';
+import { LumoAuthBackend, lumoAuthErrorHandler } from '@lumoauth/express';
 
 const lumo = new LumoAuthBackend({
   baseUrl: 'https://app.lumoauth.dev',
@@ -390,13 +391,129 @@ app.get('/documents/:id', requireAuth(), async (req, res) => {
   if (!allowed) return res.status(403).json({ error: 'forbidden' });
   res.json(await loadDocument(req.params.id));
 });
+
+// After the routes: answers 503 or 502 when LumoAuth gave no decision.
+app.use(lumoAuthErrorHandler());
 ```
+
+A check that fails throws, so the handler stops before it reads or saves the document. Express 5
+passes the error of an `async` handler to the error handler. In Express 4, call `next(err)` in a
+`catch`, because Express 4 does not see a rejected promise.
 
 `LumoAuthBackend` sends an organization API key (`lmk_…`) in the `X-API-Key` header. Checks run
 as the credential's owner unless you name a subject. To ask about the signed-in user, pass
 `{ userId: req.user.sub }` to a permission check, or `user:<sub>` as the subject of a Zanzibar
 check. The `sub` claim is the user's LumoAuth id. A check about another subject needs the
-`authz:check` scope on the key, or the `authz.check` permission.
+`authz:check` scope on the key.
+
+### When LumoAuth gives no decision
+
+An SDK error has a `statusCode`, and Express copies the `statusCode` of an error into its answer.
+Without an error handler, a refused API key would reach your user as a `401` of your app.
+Install `lumoAuthErrorHandler()` after your routes and before your own error handler. It answers
+every LumoAuth error by this table:
+
+| What happened at LumoAuth | The caller gets |
+|---|---|
+| No connection, a timeout, a status 5xx or 429 | `503` `temporarily_unavailable`, with LumoAuth's `Retry-After` when it is a whole number of seconds |
+| LumoAuth refused your API key or request, or its answer could not be read | `502` `server_error` |
+| LumoAuth does not know the named subject (404), or an approval was refused | `403` `forbidden` |
+
+Each answer carries `Cache-Control: no-store` and one error code. It never holds LumoAuth's text or
+status. The reason goes to `console.warn` once, without a credential, or to the `logger` option.
+A `LumoAuthConfigError`, and every error that is not LumoAuth's, goes on to the next error handler.
+
+When your checks send the caller's own access token, pass `{ credential: 'caller' }`. A `401` from
+LumoAuth then stays a `401`, and a `403` stays a `403`.
+
+### Accept access tokens in an API
+
+`requireAccessToken()` is for an API that other applications and agents call with a LumoAuth
+access token. It needs no session and no cookie. Each token is verified in your process, against
+the organization's keys.
+
+```ts
+import express from 'express';
+import { requireAccessToken } from '@lumoauth/express';
+
+const app = express();
+app.use('/api', requireAccessToken({ audience: 'https://api.acme.com' }));
+
+app.get('/api/orders', (req, res) => {
+  res.json({ caller: req.principal!.sub, scopes: req.principal!.scopes });
+});
+```
+
+`audience` is the Resource URI of your API: the value that a client sends as `resource` when it
+asks for a token, and that the token carries in `aud`. You can set it with `LUMOAUTH_AUDIENCE`
+in place of the option. The organization comes from `LUMOAUTH_ORG_ID` and `LUMOAUTH_URL`, or
+from `LUMOAUTH_CUSTOM_DOMAIN`.
+
+```bash
+LUMOAUTH_ORG_ID=acme
+LUMOAUTH_AUDIENCE=https://api.acme.com
+```
+
+The audience is required. Without it, `requireAccessToken()` throws `LumoAuthConfigError` when
+the application starts. There is no default audience, and no option switches the check off: a
+token that LumoAuth issued for another API is refused.
+
+For each request the middleware checks that:
+
+- the token is a signed JWT with the type `at+jwt` and an asymmetric algorithm, so an ID token
+  and a transaction token are refused;
+- the signature verifies with a key of the organization;
+- `iss` is the organization's issuer and `aud` contains your audience;
+- the token is not expired and is not a portal test token;
+- a DPoP-bound token (`cnf.jkt`) comes with the `DPoP` scheme and a valid proof for this method
+  and URL, not older than 60 seconds and not used before.
+
+The middleware does not call UserInfo. UserInfo answers for a token of LumoAuth's own API and
+says nothing about the audience of your API.
+
+| Option | Default | Description |
+|---|---|---|
+| `audience` | `LUMOAUTH_AUDIENCE` | Required. The Resource URI of this API |
+| `requiredScopes` | none | Scopes that every request must carry, all of them: a list or one space-separated string |
+| `orgId` | `LUMOAUTH_ORG_ID` | The organization slug |
+| `baseUrl` | `LUMOAUTH_URL`, then `https://app.lumoauth.dev` | The LumoAuth address |
+| `customDomain` | `LUMOAUTH_CUSTOM_DOMAIN` | The organization's custom domain; the issuer is then the bare domain |
+| `requireDpop` | `false` | Refuse every token that is not DPoP-bound |
+| `publicOrigin` | the origin of the request | The address that clients use, for an API behind a proxy. The URL of a DPoP proof is compared with it |
+| `resourceMetadata` | none | The URL of your protected resource metadata (RFC 9728), added to `WWW-Authenticate` |
+| `replayCache` | in memory | A store for used DPoP proofs, for an API that runs in several processes |
+| `dpopMaxAgeSeconds` | `60` | The oldest DPoP proof that is accepted, in seconds. At most 300; a higher value throws `LumoAuthConfigError` |
+
+A request that passes has `req.principal`, built from the verified claims only:
+
+| Member | Description |
+|---|---|
+| `sub` | The user's ID, or `agent_<agent id>` for an agent |
+| `scopes`, `scope`, `hasScope(name)` | The scopes of the token |
+| `clientId` | The client that the token was issued to |
+| `isAgent`, `agentId` | Whether an agent calls, and its ID |
+| `act` | The actor chain of a delegated token |
+| `roles`, `capabilities`, `authorizationDetails` | Present when the token carries them |
+| `dpopBound` | `true` when the token is bound to a key and the proof was verified |
+| `claims` | Every verified claim |
+| `token` | The raw access token, for calls that your API makes as the caller. `JSON.stringify` and `console.log` leave it out |
+
+A refused request gets one of three answers. The body and the header name the error code and
+nothing else, so a caller cannot learn which check failed.
+
+| Status | When | Header |
+|---|---|---|
+| 401 | No token, or a token that is not accepted | `WWW-Authenticate: Bearer error="invalid_token"` (`DPoP` for a bound token) |
+| 403 | The token lacks a required scope | `WWW-Authenticate: Bearer error="insufficient_scope", scope="…"` |
+| 503 | The organization's keys cannot be read | none; the body has `error: "temporarily_unavailable"` |
+
+To require a scope on one route, add a second middleware for that route:
+
+```ts
+app.post('/api/orders', requireAccessToken({ audience: 'https://api.acme.com', requiredScopes: ['orders:write'] }), createOrder);
+```
+
+An opaque token is refused. The middleware has no token introspection.
 
 ### Run behind a proxy
 
@@ -541,7 +658,7 @@ import { LumoAuthBackend, relayPoppyRefusal } from '@lumoauth/express';
 
 const lumo = new LumoAuthBackend({
   baseUrl: 'https://app.lumoauth.dev',
-  secretKey: process.env.LUMOAUTH_SECRET_KEY!,
+  secretKey: process.env.LUMOAUTH_API_KEY!,
   orgId: 'acme-corp',
   clientId: process.env.SHOP_API_CLIENT_ID,
   clientSecret: process.env.SHOP_API_CLIENT_SECRET,
@@ -599,7 +716,9 @@ The sign-in routes answer with JSON errors:
 | 400 | `invalid_request` | The callback has no `code` or `state`, or no sign-in is in progress. |
 | 400 | `invalid_state` | The `state` does not match the saved value. |
 | 400 | the provider's error | LumoAuth returned an error to the callback, such as `access_denied`. |
-| 502, or LumoAuth's status | `token_exchange_failed` | The code exchange failed. |
+| 400 | `invalid_grant` | LumoAuth refused the code. The person starts the sign-in again. |
+| 502 | `server_error` | LumoAuth refused your client credential or request, or its answer could not be read. |
+| 503 | `temporarily_unavailable` | LumoAuth could not answer. |
 
 `LumoAuthBackend` throws the SDK error classes, which this package re-exports:
 `LumoAuthError`, `LumoAuthApiError`, `LumoAuthAuthenticationError`,
@@ -608,16 +727,9 @@ The sign-in routes answer with JSON errors:
 `LumoAuthNetworkError`, `LumoAuthApprovalDeniedError`, `LumoAuthApprovalTimeoutError` and
 `LumoAuthBudgetExceededError`. The [client README](../client/README.md#errors) describes them.
 
-```ts
-import { LumoAuthApiError } from '@lumoauth/express';
-
-app.use((err, req, res, next) => {
-  if (err instanceof LumoAuthApiError) {
-    return res.status(err.statusCode ?? 502).json({ error: err.code });
-  }
-  next(err);
-});
-```
+Do not copy `err.statusCode` into your answer: it is LumoAuth's answer to your application, not to
+your user. `lumoAuthErrorHandler()` writes the right one
+([When LumoAuth gives no decision](#when-lumoauth-gives-no-decision)).
 
 ## API reference
 
@@ -625,6 +737,8 @@ app.use((err, req, res, next) => {
 |---|---|
 | `lumoAuthMiddleware(options)` | Adds the sign-in routes and restores `req.user` |
 | `requireAuth(options?)` | Guard that needs a signed-in user, with optional scope and custom checks |
+| `lumoAuthErrorHandler(options?)` | Error handler that answers LumoAuth errors with `503`, `502` or `403`. See [When LumoAuth gives no decision](#when-lumoauth-gives-no-decision) |
+| `requireAccessToken(options?)` | Bearer authentication for an API: verifies LumoAuth access tokens locally and sets `req.principal`. See [Accept access tokens in an API](#accept-access-tokens-in-an-api) |
 | `poppySession(options)` | Guard for routes that personal agents call. Sets `req.poppy` on a verified request and relays a refusal |
 | `relayPoppyRefusal(res, refusal)` | Writes the status, headers and body of a refusal to an Express or `node:http` response |
 | `LumoAuthBackend` | The server client from `@lumoauth/backend` |
@@ -656,9 +770,15 @@ expires in less than 60 seconds and a refresh token is stored, the middleware ge
 with the `refresh_token` grant. It saves the new tokens in the session. If the server sends no
 new refresh token, the old one is kept. Parallel requests on one session share a single refresh.
 
-If the refresh fails, the middleware removes `user` and the tokens from the session. The request
-then counts as signed out, so `requireAuth()` answers `401`. Set `autoRefresh: false` to turn
-this off.
+When LumoAuth refuses the refresh token, the middleware removes `user` and the tokens from the
+session. The request then counts as signed out, so `requireAuth()` answers `401`.
+
+Any other failure leaves the session as it is. A request goes on while the stored access token is
+valid. After that, `requireAuth()` answers `503` when LumoAuth could not answer. It answers `502`
+when LumoAuth refused your client secret or sent an answer that could not be read. The reason is in
+the log.
+
+Set `autoRefresh: false` to turn the refresh off.
 
 ### Sign-out
 

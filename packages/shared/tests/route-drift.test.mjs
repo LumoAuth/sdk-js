@@ -26,7 +26,8 @@ const SPEC_CANDIDATES = [
  * Routes that intentionally do NOT appear in openapi.json. Each entry needs a
  * reason; anything else missing from the spec fails the suite.
  */
-const KNOWN_DRIFT = {};
+const KNOWN_DRIFT = {
+};
 
 function loadSpec() {
     for (const candidate of SPEC_CANDIDATES) {

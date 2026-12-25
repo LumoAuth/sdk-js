@@ -12,6 +12,7 @@ const ENV_KEYS = [
     'NEXT_PUBLIC_LUMOAUTH_ORG_ID',
     'NEXT_PUBLIC_LUMOAUTH_CLIENT_ID',
     'NEXT_PUBLIC_REDIRECT_URI',
+    'NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI',
     'LUMOAUTH_SECRET',
     'LUMOAUTH_CLIENT_SECRET',
 ];
@@ -193,4 +194,33 @@ test('NEXT_PUBLIC_REDIRECT_URI still overrides the derived URL', async () => {
     const res = await GET(req('http://localhost:3000/api/auth/login', PROXY_HEADERS), ctx('login'));
     const location = new URL(res.headers.get('location'));
     assert.equal(location.searchParams.get('redirect_uri'), 'https://app.example.com/api/auth/callback');
+});
+
+// ── The name of the variable ─────────────────────────────────────────
+
+test('NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI is read first, and NEXT_PUBLIC_REDIRECT_URI is the earlier name', () => {
+    process.env.NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI = 'https://new.example.com/api/auth/callback';
+    process.env.NEXT_PUBLIC_REDIRECT_URI = 'https://old.example.com/api/auth/callback';
+    assert.equal(resolveConfig().redirectUri, 'https://new.example.com/api/auth/callback');
+
+    // The earlier name alone still works.
+    delete process.env.NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI;
+    assert.equal(resolveConfig().redirectUri, 'https://old.example.com/api/auth/callback');
+
+    // An empty value counts as not set.
+    process.env.NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI = '';
+    assert.equal(resolveConfig().redirectUri, 'https://old.example.com/api/auth/callback');
+
+    // An option wins over both.
+    process.env.NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI = 'https://new.example.com/api/auth/callback';
+    assert.equal(resolveConfig({ redirectUri: 'https://option.example.com/cb' }).redirectUri, 'https://option.example.com/cb');
+});
+
+test('the error for a relative redirect URI names the standard variable only', () => {
+    process.env.NEXT_PUBLIC_REDIRECT_URI = '/api/auth/callback';
+    assert.throws(() => resolveConfig(), (e) => {
+        assert.match(e.message, /NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI must be an absolute URL/);
+        assert.doesNotMatch(e.message, /NEXT_PUBLIC_REDIRECT_URI/);
+        return true;
+    });
 });

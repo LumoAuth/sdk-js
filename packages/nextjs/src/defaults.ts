@@ -1,7 +1,7 @@
 // Shared by the client and the server entry, so it must not import anything
 // server-only.
 
-/** US region. EU organizations set NEXT_PUBLIC_LUMOAUTH_DOMAIN=https://eu.app.lumoauth.dev. */
+/** US region. EU organizations set NEXT_PUBLIC_LUMOAUTH_URL=https://eu.app.lumoauth.dev. */
 export const DEFAULT_DOMAIN = 'https://app.lumoauth.dev';
 
 /**

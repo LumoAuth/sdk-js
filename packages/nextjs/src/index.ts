@@ -25,6 +25,8 @@ export {
     LumoAuthNotFoundError,
     LumoAuthRateLimitError,
     LumoAuthBudgetExceededError,
+    LumoAuthLimitExceededError,
+    LumoAuthTooManyPendingApprovalsError,
     LumoAuthValidationError,
     LumoAuthConfigError,
     LumoAuthNetworkError,

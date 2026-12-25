@@ -143,15 +143,16 @@ test('without responseMode, the callback reads code and state as before', async 
     }
 });
 
-test("the organization's keys out of reach: 502, nothing exchanged", async () => {
+test("the organization's keys out of reach: 503, nothing exchanged", async () => {
     const app = await startApp({
+        logger: false,
         fetch: async (url) => (String(url).includes('/.well-known/') ? Promise.reject(new Error('connect ECONNREFUSED')) : json({}, 404)),
     });
     try {
         const { location, cookie } = await login(app);
         const cb = await fetch(`${app.origin}/auth/callback?response=${await response({ code: 'c', state: location.searchParams.get('state') })}`, { redirect: 'manual', headers: { cookie } });
-        assert.equal(cb.status, 502);
-        assert.equal((await cb.json()).error, 'temporarily_unavailable');
+        assert.equal(cb.status, 503);
+        assert.deepEqual(await cb.json(), { error: 'temporarily_unavailable' });
     } finally {
         await app.close();
     }

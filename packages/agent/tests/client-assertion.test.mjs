@@ -128,6 +128,6 @@ test('a custom issuer is the audience', () => {
 test('a secret together with a private key is refused', () => {
     assert.throws(
         () => new LumoAgent({ baseUrl: BASE, orgId: ORG, clientId: AGENT_ID, clientSecret: 's', privateKey: ClientAssertionSigner.generate() }),
-        /not both/,
+        /one method/,
     );
 });

@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import { LumoAuth } from '@lumoauth/client';
 import type { ZanzibarCheckRequest, AbacCheckRequest, EmailCheckResult } from '@lumoauth/client';
 import { resolveZanzibarSubject } from './utils/zanzibar';
+import { currentDecision, decisionAnswer, type DecisionAnswer } from './utils/decision';
 import { useLumoAuthContext } from './provider';
 import type { LumoAuthContextValue, LumoAuthUser, UseMagicLinkReturn, UseEmailFirstReturn } from './types';
 
@@ -105,10 +106,54 @@ export function useLumoAuth(): LumoAuth {
     return client;
 }
 
+// ─── Authorization checks ─────────────────────────────────────────────
+
+/**
+ * Run one check and keep its answer with the question that it belongs to.
+ * `key` names the question; `null` means that there is nothing to ask. While
+ * the answer for the current question is missing, nothing is allowed. A
+ * failed check counts as a denial.
+ */
+function useDecision(
+    key: string | null,
+    client: LumoAuth,
+    check: () => Promise<unknown>,
+): { allowed: boolean; pending: boolean } {
+    const [answer, setAnswer] = useState<DecisionAnswer | null>(null);
+
+    useEffect(() => {
+        if (key === null) {
+            // Signed out: an earlier answer must not count for the next person.
+            setAnswer(null);
+            return;
+        }
+        let cancelled = false;
+        Promise.resolve()
+            .then(check)
+            .then(
+                (result) => {
+                    if (!cancelled) setAnswer(decisionAnswer(key, client, result));
+                },
+                () => {
+                    if (!cancelled) setAnswer(decisionAnswer(key, client, false));
+                },
+            );
+        return () => {
+            cancelled = true;
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [client, key]);
+
+    return currentDecision(answer, key, client);
+}
+
 // ─── usePermission ────────────────────────────────────────────────────
 
 /**
- * Check an RBAC permission. Returns loading and allowed states.
+ * Check an RBAC permission. Returns loading and allowed states. `allowed`
+ * is `true` only after LumoAuth answered yes for this permission: while the
+ * check runs, after a failed check and right after `slug` changed it is
+ * `false`.
  *
  * @example
  * ```tsx
@@ -120,40 +165,9 @@ export function useLumoAuth(): LumoAuth {
 export function usePermission(slug: string): { allowed: boolean; isLoading: boolean } {
     const client = useLumoAuth();
     const { isSignedIn, isLoaded } = useLumoAuthContext();
-    const [allowed, setAllowed] = useState(false);
-    const [isLoading, setIsLoading] = useState(true);
-
-    useEffect(() => {
-        if (!isLoaded || !isSignedIn) {
-            setAllowed(false);
-            setIsLoading(!isLoaded);
-            return;
-        }
-
-        let cancelled = false;
-        setIsLoading(true);
-
-        client.permissions
-            .check(slug)
-            .then((result) => {
-                if (!cancelled) {
-                    setAllowed(result);
-                    setIsLoading(false);
-                }
-            })
-            .catch(() => {
-                if (!cancelled) {
-                    setAllowed(false);
-                    setIsLoading(false);
-                }
-            });
-
-        return () => {
-            cancelled = true;
-        };
-    }, [client, slug, isSignedIn, isLoaded]);
-
-    return { allowed, isLoading };
+    const key = isLoaded && isSignedIn ? `permission:${slug}` : null;
+    const { allowed, pending } = useDecision(key, client, () => client.permissions.check(slug));
+    return { allowed, isLoading: !isLoaded || pending };
 }
 
 // ─── useZanzibar ──────────────────────────────────────────────────────
@@ -178,8 +192,6 @@ export function useZanzibar(
 ): { allowed: boolean; isLoading: boolean } {
     const client = useLumoAuth();
     const { isSignedIn, isLoaded, user, userFailed } = useLumoAuthContext();
-    const [allowed, setAllowed] = useState(false);
-    const [isLoading, setIsLoading] = useState(true);
 
     const { object, relation } = request;
     // An empty string is a mistake of the caller, not "the signed-in person".
@@ -188,37 +200,11 @@ export function useZanzibar(
     // count a profile that could not be loaded as denied.
     const waiting = subject === null && !userFailed;
 
-    useEffect(() => {
-        if (!isLoaded || !isSignedIn || subject === null) {
-            setAllowed(false);
-            setIsLoading(!isLoaded || (isSignedIn && waiting));
-            return;
-        }
-
-        let cancelled = false;
-        setIsLoading(true);
-
-        client.zanzibar
-            .check({ object, relation, subject })
-            .then((result) => {
-                if (!cancelled) {
-                    setAllowed(result);
-                    setIsLoading(false);
-                }
-            })
-            .catch(() => {
-                if (!cancelled) {
-                    setAllowed(false);
-                    setIsLoading(false);
-                }
-            });
-
-        return () => {
-            cancelled = true;
-        };
-    }, [client, object, relation, subject, waiting, isSignedIn, isLoaded]);
-
-    return { allowed, isLoading };
+    const key = isLoaded && isSignedIn && subject !== null ? `zanzibar:${JSON.stringify([object, relation, subject])}` : null;
+    const { allowed, pending } = useDecision(key, client, () =>
+        client.zanzibar.check({ object, relation, subject: subject as string }),
+    );
+    return { allowed, isLoading: !isLoaded || (isSignedIn && waiting) || pending };
 }
 
 // ─── useAbac ──────────────────────────────────────────────────────────
@@ -238,43 +224,11 @@ export function useZanzibar(
 export function useAbac(request: AbacCheckRequest): { allowed: boolean; isLoading: boolean } {
     const client = useLumoAuth();
     const { isSignedIn, isLoaded } = useLumoAuthContext();
-    const [allowed, setAllowed] = useState(false);
-    const [isLoading, setIsLoading] = useState(true);
 
     const requestKey = `${request.resourceType}:${request.action}:${request.resourceId || ''}`;
-
-    useEffect(() => {
-        if (!isLoaded || !isSignedIn) {
-            setAllowed(false);
-            setIsLoading(!isLoaded);
-            return;
-        }
-
-        let cancelled = false;
-        setIsLoading(true);
-
-        client.abac
-            .check(request)
-            .then((res) => {
-                if (!cancelled) {
-                    setAllowed(res.allowed);
-                    setIsLoading(false);
-                }
-            })
-            .catch(() => {
-                if (!cancelled) {
-                    setAllowed(false);
-                    setIsLoading(false);
-                }
-            });
-
-        return () => {
-            cancelled = true;
-        };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [client, requestKey, isSignedIn, isLoaded]);
-
-    return { allowed, isLoading };
+    const key = isLoaded && isSignedIn ? `abac:${requestKey}` : null;
+    const { allowed, pending } = useDecision(key, client, () => client.abac.check(request).then((res) => res?.allowed));
+    return { allowed, isLoading: !isLoaded || pending };
 }
 
 // ─── useMagicLink ─────────────────────────────────────────────────────

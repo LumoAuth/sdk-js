@@ -35,6 +35,24 @@ test('401 → LumoAuthAuthenticationError (an ApiError subclass)', async () => {
     });
 });
 
+test('401: the message is the description that LumoAuth sent, and the default without one', async () => {
+    const why = 'The access token was issued for another resource: its audience names another API.';
+    await assert.rejects(clientReturning(401, { error: 'invalid_token', error_description: why }).get('/x'), (err) => {
+        assert.ok(err instanceof LumoAuthAuthenticationError);
+        assert.equal(err.message, why);
+        assert.equal(err.code, 'AUTHENTICATION_ERROR');
+        assert.equal(err.body.error, 'invalid_token');
+        return true;
+    });
+    for (const body of [{ error: 'invalid_token' }, { error: 'invalid_token', error_description: '' }, { error: 'invalid_token', error_description: 7 }]) {
+        await assert.rejects(clientReturning(401, body).get('/x'), (err) => {
+            assert.ok(err instanceof LumoAuthAuthenticationError);
+            assert.match(err.message, /^Authentication failed/);
+            return true;
+        });
+    }
+});
+
 test('403 → LumoAuthPermissionDeniedError', async () => {
     await assert.rejects(clientReturning(403).get('/x'), (err) => {
         assert.ok(err instanceof LumoAuthPermissionDeniedError);

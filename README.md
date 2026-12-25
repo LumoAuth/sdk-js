@@ -4,7 +4,7 @@
 [![@lumoauth/react on npm](https://img.shields.io/npm/v/@lumoauth/react.svg?label=%40lumoauth%2Freact)](https://www.npmjs.com/package/@lumoauth/react)
 [![@lumoauth/nextjs on npm](https://img.shields.io/npm/v/@lumoauth/nextjs.svg?label=%40lumoauth%2Fnextjs)](https://www.npmjs.com/package/@lumoauth/nextjs)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Node >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](#requirements)
+[![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](#requirements)
 
 These are the official JavaScript and TypeScript packages for
 [LumoAuth](https://lumoauth.dev). Use them to sign users in, to check what a
@@ -14,7 +14,7 @@ checks (RBAC, Zanzibar-style relationships and ABAC), human approvals,
 just-in-time permissions and the AAuth agent protocol.
 
 This repository is one npm workspace with eight packages. Every package is
-typed, ships ESM and CommonJS builds, and runs on Node 18 or newer.
+typed, ships ESM and CommonJS builds, and runs on Node 20 or newer.
 
 ## Contents
 
@@ -70,7 +70,7 @@ framework package that is built on it. Code that runs on a server uses
 | [`@lumoauth/client`](./packages/client/README.md) | [![npm](https://img.shields.io/npm/v/@lumoauth/client.svg?label=)](https://www.npmjs.com/package/@lumoauth/client) | Browser (any framework) | The `LumoAuth` browser client for permission, Zanzibar and ABAC checks, OAuth 2.0 with PKCE, and a session runtime with pluggable token storage. |
 | [`@lumoauth/backend`](./packages/backend/README.md) | [![npm](https://img.shields.io/npm/v/@lumoauth/backend.svg?label=)](https://www.npmjs.com/package/@lumoauth/backend) | Node (server only) | `LumoAuthBackend`, a server client with every namespace, including `poppy` for requests from personal agents, and the `api` escape hatch to the generated REST client. |
 | [`@lumoauth/express`](./packages/express/README.md) | [![npm](https://img.shields.io/npm/v/@lumoauth/express.svg?label=)](https://www.npmjs.com/package/@lumoauth/express) | Node + Express | Login, callback and logout routes, `req.user` from the session, `requireAuth()` guards, and `poppySession()` for routes that personal agents call. Re-exports `@lumoauth/backend`. |
-| [`@lumoauth/agent`](./packages/agent/README.md) | [![npm](https://img.shields.io/npm/v/@lumoauth/agent.svg?label=)](https://www.npmjs.com/package/@lumoauth/agent) | Node 18+ | `LumoAgent` for client-credentials sign-in, preflight checks, approvals, JIT and MCP tokens. `AAuthClient` for cryptographic agent identity with RFC 9421 signing. |
+| [`@lumoauth/agent`](./packages/agent/README.md) | [![npm](https://img.shields.io/npm/v/@lumoauth/agent.svg?label=)](https://www.npmjs.com/package/@lumoauth/agent) | Node 20+ | `LumoAgent` for client-credentials sign-in, preflight checks, approvals, JIT and MCP tokens. `AAuthClient` for cryptographic agent identity with RFC 9421 signing. |
 | [`@lumoauth/react`](./packages/react/README.md) | [![npm](https://img.shields.io/npm/v/@lumoauth/react.svg?label=)](https://www.npmjs.com/package/@lumoauth/react) | React 18+ | `<LumoAuthProvider>`, `<SignIn>`, `<UserButton>`, `<Protect>`, `useAuth()` and related hooks. Re-exports `@lumoauth/client`. |
 | [`@lumoauth/nextjs`](./packages/nextjs/README.md) | [![npm](https://img.shields.io/npm/v/@lumoauth/nextjs.svg?label=)](https://www.npmjs.com/package/@lumoauth/nextjs) | Next.js 14+ App Router | Server-side `auth()`, middleware that protects routes, a backend-for-frontend that keeps tokens in an httpOnly cookie, and `withPoppySession()` for route handlers that personal agents call. Re-exports `@lumoauth/react`. |
 | [`create-lumo-agent`](./packages/create-lumo-agent/README.md) | [![npm](https://img.shields.io/npm/v/create-lumo-agent.svg?label=)](https://www.npmjs.com/package/create-lumo-agent) | CLI (`npx`) | Creates a working Next.js agent app with sign-in, an API route that the agent authenticates to, and a push-approval demo. |
@@ -115,8 +115,8 @@ Two rules keep the layers safe:
 
 | Package | Needs |
 |---|---|
-| All packages | Node 18 or newer for server code and tests; a browser with `fetch` and Web Crypto for browser code |
-| `@lumoauth/agent` | Node 18 or newer. It uses `node:crypto`, so it never runs in a browser |
+| All packages | Node 20 or newer for server code and tests; a browser with `fetch` and Web Crypto for browser code |
+| `@lumoauth/agent` | Node 20 or newer. It uses `node:crypto`, so it never runs in a browser |
 | `@lumoauth/react` | React 18 or newer |
 | `@lumoauth/nextjs` | Next.js 14 or newer with the App Router |
 | `@lumoauth/express` | Express with `express-session` |
@@ -162,18 +162,21 @@ export async function canEdit(userAccessToken: string): Promise<boolean> {
 }
 ```
 
-`check()` returns `true` or `false`. Results are cached in memory for five
-minutes, so repeat checks are cheap.
+`check()` returns `true` or `false`. Every check is a request to LumoAuth,
+so a permission that you revoke stops working at once. The
+[`cache` option](#check-permissions) keeps an answer for up to 60 seconds.
 
 ### Run an agent
 
-An agent signs in with its own client credentials and asks before it acts.
+An agent signs in as itself and asks before it acts. `LumoAgent.enroll()` gives the machine
+its identity: the first run prints a link, a code and a key fingerprint, and a person approves
+them in the portal. No secret goes into an environment file.
 
 ```ts
 import { LumoAgent } from '@lumoauth/agent';
 
-// Reads LUMOAUTH_URL, LUMOAUTH_ORG_ID, AGENT_CLIENT_ID and AGENT_CLIENT_SECRET.
-const agent = new LumoAgent();
+// Reads LUMOAUTH_ORG_ID. Later runs load the stored enrollment and make no request.
+const agent = await LumoAgent.enroll({ capabilities: ['document:read'] });
 
 if (await agent.isAllowed('document:read', { id: 'doc_99' })) {
   // Read the document.
@@ -273,7 +276,7 @@ import { LumoAuthBackend } from '@lumoauth/backend';
 
 const lumo = new LumoAuthBackend({
   customDomain: 'auth.acme.com',
-  secretKey: process.env.LUMOAUTH_SECRET_KEY!,
+  secretKey: process.env.LUMOAUTH_API_KEY!,
 });
 
 const allowed = await lumo.abac.isAllowed('document', 'read');
@@ -323,6 +326,16 @@ the segment of that organization from a path. It leaves the segment of another
 organization as it is. `lumo.api` needs `orgId` on a custom domain, because
 the generated client writes the segment into every path.
 
+A path that you write must start with `/`. `delegation.request()` also takes a
+full `https://` URL of the API that the delegated token is for. Every other
+text throws `LumoAuthValidationError` before a token is read, so that a
+credential never goes to a host that you did not name.
+
+Outside a browser page, no request follows a redirect to another origin. The
+SDK follows a redirect of the same origin, at most 5 times. A redirect to
+another origin throws `LumoAuthNetworkError`, and the other host receives no
+request. Set `baseUrl` to the address that answers, with `https`.
+
 ### Credentials
 
 LumoAuth accepts three kinds of credential on the namespace calls. What you
@@ -355,7 +368,7 @@ extra scope, but some do:
 
 The blanket `admin` scope covers all of them. Asking about a different
 subject than the caller (for example `zanzibar.expand()`, which lists other
-subjects) needs the `authz:check` scope or the `authz.check` permission.
+subjects) needs the `authz:check` scope.
 Agent credentials use the agent's capabilities instead of scopes.
 
 Request the scopes that you need when the user signs in. For example, an app
@@ -381,20 +394,21 @@ client only. A JavaScript call such as
 
 | Option | Type | Required | Description |
 |---|---|---|---|
-| `baseUrl` | `string` | yes, unless `customDomain` is set | The LumoAuth host, for example `https://app.lumoauth.dev` |
-| `customDomain` | `string` | no | The organization's own domain, for example `auth.acme.com`. Every request then goes to it, without the `/orgs/{orgId}` segment. See [Use a custom domain](#use-a-custom-domain) |
-| `secretKey` | `string \| () => string \| Promise<string>` | yes | The credential for every namespace call except `poppy`. An organization API key (`lmk_…`) is sent in `X-API-Key`. Any other value, such as an access token or an agent key, is sent as `Authorization: Bearer` |
-| `orgId` | `string` | for org-scoped calls, unless `customDomain` is set | The organization slug. `abac`, `agents`, `approvals`, `jit`, `mcp`, `delegation` and `poppy` need it |
-| `clientId` | `string` | for `auth`, `delegation` and `poppy` | The OAuth client ID |
-| `clientSecret` | `string` | for `delegation` and `poppy` | The OAuth client secret. `delegation` uses it for the consent-code exchange and for revocation. `poppy` authenticates with the client ID and this secret, and the application needs the `poppy:verify` scope |
+| `baseUrl` | `string` | yes, unless `customDomain` is set | The LumoAuth host, for example `https://app.lumoauth.dev`. Default: `LUMOAUTH_URL` |
+| `customDomain` | `string` | no | The organization's own domain, for example `auth.acme.com`. Every request then goes to it, without the `/orgs/{orgId}` segment. Default: `LUMOAUTH_CUSTOM_DOMAIN`. See [Use a custom domain](#use-a-custom-domain) |
+| `secretKey` | `string \| () => string \| Promise<string>` | yes | The credential for every namespace call except `poppy`. An organization API key (`lmk_…`) is sent in `X-API-Key`. Any other value, such as an access token or an agent key, is sent as `Authorization: Bearer`. Default: `LUMOAUTH_API_KEY` |
+| `orgId` | `string` | for org-scoped calls, unless `customDomain` is set | The organization slug. `abac`, `agents`, `approvals`, `jit`, `mcp`, `delegation` and `poppy` need it. Default: `LUMOAUTH_ORG_ID` |
+| `clientId` | `string` | for `auth`, `delegation` and `poppy` | The OAuth client ID. Default: `LUMOAUTH_CLIENT_ID` |
+| `clientSecret` | `string` | for `delegation` and `poppy` | The OAuth client secret. `delegation` uses it for the consent-code exchange and for revocation. `poppy` authenticates with the client ID and this secret, and the application needs the `poppy:verify` scope. Default: `LUMOAUTH_CLIENT_SECRET`, only when the client ID also comes from the environment |
 | `redirectUri` | `string` | for `delegation` | The callback URL of the delegation consent flow |
 | `timeout` | `number` | no | Request timeout in milliseconds. Default 30 000 |
 | `fetch` | `typeof fetch` | no | A custom `fetch` |
 | `headers` | `Record<string, string>` | no | Extra headers on every request |
-| `cache` | `boolean \| { ttl?: number; maxSize?: number }` | no | The cache for permission checks. Default: on, 5 minutes, 1 000 entries. `false` turns it off |
+| `cache` | `false \| { ttl: number; maxSize?: number }` | no | Keeps the answers of `permissions.check()` in memory. `ttl` is the lifetime in milliseconds, at most 60 000. `maxSize` is at most 1 000 entries, which is also the default. Default: no cache. See [Check permissions](#check-permissions) |
 
-`LumoAuthBackend` reads nothing from the environment. Load the values
-yourself.
+Every default is read when the option is not set, so `new LumoAuthBackend()` works with the
+variables alone. An option always wins over the environment. A client ID that you pass as an
+option never gets its secret from the environment: pass `clientSecret` with it.
 
 ### `LumoAgent` (agents)
 
@@ -405,34 +419,51 @@ Every option falls back to an environment variable.
 | `baseUrl` | `LUMOAUTH_URL` | `https://app.lumoauth.dev` | The LumoAuth host |
 | `customDomain` | `LUMOAUTH_CUSTOM_DOMAIN` | none | The organization's own domain. It wins over `baseUrl` |
 | `orgId` | `LUMOAUTH_ORG_ID` | none | The organization slug. Not needed with `customDomain` |
-| `clientId` | `AGENT_CLIENT_ID` | required | The agent's OAuth client ID |
-| `clientSecret` | `AGENT_CLIENT_SECRET` | required | The agent's OAuth client secret |
+| `clientId` | `LUMOAUTH_AGENT_CLIENT_ID` | the enrolled agent | The agent's OAuth client ID |
+| `clientSecret` | `LUMOAUTH_AGENT_CLIENT_SECRET` | none | The agent's OAuth client secret |
+| `privateKey`, `keyId` | `LUMOAUTH_AGENT_PRIVATE_KEY`, `LUMOAUTH_AGENT_KEY_ID` | none | The PEM private key of a private key JWT agent, and the `kid` of its registered public key |
+| `apiKey` | `LUMOAUTH_AGENT_API_KEY` | none | An agent API key (`agk_…`), sent as the bearer credential to LumoAuth only. It cannot be combined with `dpop` |
+| `profile`, `home` | `LUMOAUTH_AGENT_PROFILE`, `LUMOAUTH_HOME` | `default`, `~/.lumoauth` | The name and the directory of the stored enrollment |
 | `scopes` | none | the agent's defaults | Scopes to request |
 | `redirectUri` | none | none | The callback URL of the delegation consent flow |
 | `timeout` | none | 30 000 ms | Request timeout |
 | `fetch` | none | global `fetch` | A custom `fetch` |
-| `dpop` | none | none | A `DpopProofSigner` (RFC 9449). Every token the agent obtains is then bound to its key and presented with the `DPoP` scheme |
+| `dpop` | none | a new key for an enrolled agent, otherwise none | A `DpopProofSigner` (RFC 9449). Every token the agent obtains is then bound to its key and presented with the `DPoP` scheme |
+| `traceparentProvider` | none | none | A function that returns the `traceparent` of the current trace |
+| `reportUsage` | `LUMOAUTH_REPORT_USAGE` | off | Report the usage that `trackUsage()` collects |
 
-The constructor throws `LumoAuthConfigError` when the client ID or the client
-secret is missing.
+An agent authenticates with one method: a client secret, a private key, an API key, or the
+enrollment that `LumoAgent.enroll()` stored on the machine. A credential that you configure
+wins over a stored enrollment. When the SDK finds none, the first call that needs a token
+throws `LumoAuthConfigError`; the message lists what the SDK looked for.
 
 ### Environment variables
 
-`@lumoauth/agent` and `@lumoauth/nextjs` read these variables when the
-matching option is not set. `@lumoauth/backend` and `@lumoauth/express` take
-every value explicitly; the names below are the convention to load them from.
+Each package reads these variables when the matching option is not set. An option always wins.
+Every name starts with `LUMOAUTH_`; Next.js needs its `NEXT_PUBLIC_` prefix in front of a
+value that reaches the browser.
 
-| Variable | Used by | Meaning |
+| Variable | Read by | Meaning |
 |---|---|---|
-| `LUMOAUTH_URL` | `agent` (fallback), `backend` (by convention) | The LumoAuth host. Agents default to `https://app.lumoauth.dev` |
-| `LUMOAUTH_ORG_ID` | `agent` (fallback) | The organization slug |
-| `LUMOAUTH_CUSTOM_DOMAIN` | `agent` (fallback) | The organization's custom domain, for example `auth.acme.com`. It wins over `LUMOAUTH_URL`, and `LUMOAUTH_ORG_ID` is then not needed |
-| `LUMOAUTH_SECRET_KEY` | `backend` (by convention) | The server credential. Never make it public. The Python, Go, PHP, Java and .NET SDKs call this `LUMOAUTH_API_KEY` |
-| `AGENT_CLIENT_ID`, `AGENT_CLIENT_SECRET` | `agent` (fallback) | The agent's OAuth client credentials |
-| `AGENT_PRIVATE_KEY` | AAuth (by convention) | The PEM private key for RFC 9421 signing |
-| `NEXT_PUBLIC_LUMOAUTH_DOMAIN`, `NEXT_PUBLIC_LUMOAUTH_ORG_ID`, `NEXT_PUBLIC_LUMOAUTH_CLIENT_ID`, `NEXT_PUBLIC_REDIRECT_URI` | `nextjs` (fallback) | Public OAuth settings. They are safe in the browser bundle. The domain defaults to `https://app.lumoauth.dev`. The redirect URI is optional: by default each request uses `<origin>/api/auth/callback` |
-| `NEXT_PUBLIC_LUMOAUTH_CUSTOM_DOMAIN` | `nextjs` (fallback) | The organization's custom domain. It wins over `NEXT_PUBLIC_LUMOAUTH_DOMAIN`, and `NEXT_PUBLIC_LUMOAUTH_ORG_ID` is then not needed |
-| `LUMOAUTH_SECRET`, `LUMOAUTH_CLIENT_SECRET` | `nextjs` (fallback) | The secret that seals the session cookie, and the secret of a confidential client. Server only. `withPoppySession()` reads the client ID and `LUMOAUTH_CLIENT_SECRET`, and does not need `LUMOAUTH_SECRET` |
+| `LUMOAUTH_URL` | `agent`, `backend`, `express` and `nextjs` (`requireAccessToken`, `withAccessToken`) | The LumoAuth host. Default `https://app.lumoauth.dev` |
+| `LUMOAUTH_ORG_ID` | `agent`, `backend`, `express`, `nextjs` (as above) | The organization slug |
+| `LUMOAUTH_CUSTOM_DOMAIN` | `agent`, `backend`, `express`, `nextjs` (as above) | The organization's custom domain, for example `auth.acme.com`. It wins over `LUMOAUTH_URL`, and `LUMOAUTH_ORG_ID` is then not needed |
+| `LUMOAUTH_API_KEY` | `backend` | The organization API key (`lmk_…`) of your back end. Never make it public |
+| `LUMOAUTH_CLIENT_ID`, `LUMOAUTH_CLIENT_SECRET` | `backend`; `nextjs` reads the secret | The client ID and the secret of a confidential application |
+| `LUMOAUTH_AUDIENCE` | `express`, `nextjs` | The Resource URI of your API, for `requireAccessToken()` and `withAccessToken()` |
+| `LUMOAUTH_AGENT_CLIENT_ID`, `LUMOAUTH_AGENT_CLIENT_SECRET` | `agent` | The agent's OAuth client credentials. An enrolled agent needs neither |
+| `LUMOAUTH_AGENT_PRIVATE_KEY`, `LUMOAUTH_AGENT_KEY_ID` | `agent` | The PEM private key of a private key JWT agent, and its `kid` |
+| `LUMOAUTH_AGENT_API_KEY` | `agent` | An agent API key (`agk_…`) |
+| `LUMOAUTH_AGENT_ID` | `agent` (`attestWorkload`) | The agent's registry ID (`agt_…`) |
+| `LUMOAUTH_AGENT_PROFILE`, `LUMOAUTH_HOME` | `agent` | The name of the stored enrollment (default `default`) and the directory of LumoAuth's files (default `~/.lumoauth`) |
+| `LUMOAUTH_REPORT_USAGE` | `agent` | `1` or `true` switches usage tracking on |
+| `NEXT_PUBLIC_LUMOAUTH_URL`, `NEXT_PUBLIC_LUMOAUTH_ORG_ID`, `NEXT_PUBLIC_LUMOAUTH_CLIENT_ID`, `NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI` | `nextjs` | Public OAuth settings. They are safe in the browser bundle. The URL defaults to `https://app.lumoauth.dev`. The redirect URI is optional: by default each request uses `<origin>/api/auth/callback` |
+| `NEXT_PUBLIC_LUMOAUTH_CUSTOM_DOMAIN` | `nextjs` | The organization's custom domain. It wins over `NEXT_PUBLIC_LUMOAUTH_URL`, and `NEXT_PUBLIC_LUMOAUTH_ORG_ID` is then not needed |
+| `LUMOAUTH_SECRET` | `nextjs` | The secret that seals the session cookie. Server only |
+| `LUMOAUTH_CLIENT_PRIVATE_KEY`, `LUMOAUTH_CLIENT_KEY_ID`, `LUMOAUTH_DPOP_PRIVATE_KEY` | `nextjs` | The private key of an application that authenticates with a key, the `kid` of that key, and the key of the DPoP proofs. Server only |
+
+A secret never has a `NEXT_PUBLIC_` name. `@lumoauth/express` takes the settings of the session
+middleware in code; only `requireAccessToken()` reads the environment.
 
 The browser packages take their options in code; see
 [packages/client](./packages/client/README.md) and
@@ -473,8 +504,7 @@ const agentMay = await lumo.permissions.checkAll(['tickets.read'], undefined, { 
 ```
 
 The caller needs the `authz:check` scope for this. An organization API key can
-hold that scope. A caller with the `authz.check` permission may also check
-others. Without either, the server answers 403 with code
+hold that scope. Without it, the server answers 403 with code
 `INSUFFICIENT_PERMISSIONS`. An id that is not in the organization gets 404
 `SUBJECT_NOT_FOUND`. Without a subject, every check answers for the caller.
 
@@ -486,9 +516,24 @@ const { permissions } = await lumo.permissions.list();   // [{ slug, … }, …]
 const slugs = await lumo.permissions.listSlugs();        // Set<string>
 ```
 
-`check()` and `checkBulk()` fill an in-memory cache. The cache keeps the
-answers for each subject apart. After you change a user's roles, call
-`lumo.permissions.clearCache()`.
+By default the SDK keeps no answer, and every check is a request to LumoAuth.
+The `cache` option keeps the answers of `check()` in the memory of one
+process, for a lifetime that you state:
+
+```ts
+const lumo = new LumoAuthBackend({ cache: { ttl: 30_000 } });   // 30 seconds; at most 60_000
+```
+
+With a cache, a permission that you revoked can keep passing for up to the
+stated lifetime, at most 60 seconds, in each process. Leave the option out
+where a revocation must count at once. An entry is used only for the same
+question from the same credential: the same organization, subject,
+permission and context. Errors are never kept. `checkBulk()` always asks
+LumoAuth, and its answers fill the cache. After you change a user's roles,
+call `lumo.permissions.clearCache()`.
+
+`cache: true`, an object without `ttl` and a lifetime above 60 000 throw
+`LumoAuthConfigError` when the client is created.
 
 ### Check relationships (Zanzibar)
 
@@ -510,8 +555,7 @@ await lumo.zanzibar.isOwner('folder:projects', 'user:alice');   // also isViewer
 ```
 
 `expand()` returns the tree of every subject that holds a relation. It
-reveals other subjects, so the caller needs the `authz:check` scope or the
-`authz.check` permission:
+reveals other subjects, so the caller needs the `authz:check` scope:
 
 ```ts
 const tree = await lumo.zanzibar.expand({ object: 'document:q4-report', relation: 'viewer' });
@@ -603,13 +647,16 @@ needs it.
 
 ### Run an agent
 
-`LumoAgent` signs in with the OAuth 2.0 client credentials grant on the first
-call. It refreshes its token 60 seconds before the token expires.
+`LumoAgent.enroll()` gives a machine its agent identity without a secret in an environment
+file. The first run creates a key pair, prints a link, a code and the fingerprint of the key,
+and waits until a person approves them in the portal. Later runs load the stored enrollment.
+An agent that already has a client ID and a secret is created with `new LumoAgent()`. Both
+forms sign in on the first call and refresh the token 60 seconds before it expires.
 
 ```ts
 import { LumoAgent } from '@lumoauth/agent';
 
-const agent = new LumoAgent({ orgId: 'acme-corp' });
+const agent = await LumoAgent.enroll({ orgId: 'acme-corp', capabilities: ['tickets:read'] });
 
 const decision = await agent.ask('tickets:read', { ticket: 'T-42' });
 // decision.allowed, decision.action, decision.reason, decision.audit_id
@@ -623,6 +670,13 @@ const budget = await agent.budget();             // {} when no budget is set
 const report = await agent.reportUsage({ tokens: resp.usage.total_tokens, costUsd: 0.0042 });
 ```
 
+With `reportUsage: true` (or `LUMOAUTH_REPORT_USAGE=1`), `agent.trackUsage(answer)` adds up the
+usage of each model answer and reports the total in the background. `agent.reportToolCalls()`
+sends one receipt for each tool call to the audit log. Every request of the agent carries a
+W3C `traceparent` header, and LumoAuth stores the trace ID with each audit event. The guides
+are in the [`@lumoauth/agent` README](./packages/agent/README.md#guides): enrollment, trace
+context, usage tracking, tool-call receipts, user authorization and transaction tokens.
+
 The server always sets `ip`, `userAgent`, `requestMethod` and `requestPath`
 in the `ask()` context. Values that you send under those names move to `pep`,
 which is the same rule as ABAC.
@@ -630,32 +684,63 @@ which is the same rule as ABAC.
 ### Ask a human before acting
 
 Before an agent does something that cannot be undone, it can ask the user to
-approve on their phone. `approvals.require()` sends the request and then
-waits until the user approves, denies, or the request times out.
+approve on their phone. `approvals.require()` sends the request and waits. It
+returns only when the user approved. Every other outcome throws, so the code
+after `require()` never runs for a denial or a timeout.
 
 ```ts
-const approval = await agent.approvals.require({
-  taskId: 'wire-001',
-  reason: 'Wire $4,500 to vendor INV-7741',
-  impact: 'high',                 // 'low' | 'medium' | 'high' | 'critical'
-  onBehalfOf: 'ada@acme.com',     // email or user ID
-  meta: { vendor: 'INV-7741', amount: 4500 },
-});
+import { LumoAuthApprovalDeniedError, LumoAuthApprovalTimeoutError } from '@lumoauth/agent';
 
-if (approval.status !== 'approved') {
-  throw new Error(`Not approved: ${approval.status}`);
+try {
+  await agent.approvals.require({
+    taskId: 'wire-001',
+    reason: 'Wire $4,500 to vendor INV-7741',
+    impact: 'high',                 // 'low' | 'medium' | 'high' | 'critical'
+    onBehalfOf: 'ada@acme.com',     // email or user ID
+    meta: { vendor: 'INV-7741', amount: 4500 },
+  });
+} catch (err) {
+  if (err instanceof LumoAuthApprovalDeniedError) return 'The user denied the wire.';
+  if (err instanceof LumoAuthApprovalTimeoutError) return 'Nobody answered in time.';
+  throw err;
 }
+
+await sendWire(); // runs only after an approval
 ```
 
-`status` is `approved`, `denied`, `expired` or `pending`. `pending` means that
-the wait timed out first. By default the SDK polls every 1.5 seconds for up to
-90 seconds; set `pollIntervalMs` and `timeoutMs` to change that. To poll
-yourself later, call `approvals.getStatus(token)` or `approvals.wait(token)`.
+| Outcome | What `require()` does |
+|---|---|
+| The user approved | Returns the result: `token`, `taskId`, `impact`, `respondedAt`, `approvedBy` |
+| The user denied | Throws `LumoAuthApprovalDeniedError` |
+| The request expired, or the wait ended first | Throws `LumoAuthApprovalTimeoutError`; `err.approval.status` is `expired` or `pending` |
+| LumoAuth answered a status that the SDK does not know | Throws `LumoAuthApprovalDeniedError`, and the message names the status |
+| No prompt reached a device | Throws `LumoAuthApprovalNotDeliveredError` |
+| A call failed | Throws the usual error (`LumoAuthApiError`, `LumoAuthNetworkError`) |
+
+By default the SDK polls every 1.5 seconds for up to 90 seconds; set
+`pollIntervalMs` and `timeoutMs` to change that. Pass `signal` (an
+`AbortSignal`) to stop the wait.
+
+When your code handles a denial as a normal case, call
+`approvals.requestAndWait()`. It makes the same two steps and returns the
+outcome as a value. `status` is `approved`, `denied`, `expired`, or `pending`
+when the wait ended first. Check `approved` before you act:
+
+```ts
+const result = await agent.approvals.requestAndWait({
+  taskId: 'wire-001',
+  reason: 'Wire $4,500 to vendor INV-7741',
+  onBehalfOf: 'ada@acme.com',
+});
+if (!result.approved) return `Not sent: ${result.status}`;
+```
+
+To poll yourself later, call `approvals.getStatus(token)` or
+`approvals.wait(token)`. Both return the last status as a value.
 
 The user may have no enrolled push device. Then no prompt is sent, and
-nobody can approve in this call. `require()` throws
-`LumoAuthApprovalNotDeliveredError` and never returns `approved`. Its
-`reason` tells you what happened:
+nobody can approve in this call. `require()` and `requestAndWait()` throw
+`LumoAuthApprovalNotDeliveredError`. Its `reason` tells you what happened:
 
 - `email_fallback_sent`: the server emailed the user a notice. The email has
   no approval link. The server gives the same answer for an unknown user, so
@@ -685,6 +770,90 @@ does not throw.
 
 Only agent credentials can create or read approvals. A portal test token gets
 403 `test_token_not_accepted`.
+
+#### Ask the agent's owner
+
+Leave `onBehalfOf` out, and LumoAuth asks the user who is set as the owner of the agent. The
+agent does not need **May act on behalf of users** for this form.
+
+```ts
+const approval = await agent.approvals.require({
+  taskId: 'email-summary-doc-001',
+  reason: 'Email the summary of doc-001 to the finance team',
+});
+```
+
+`approvals.create()` returns `approvalUrl` for such a request: the page where the owner answers.
+Show the address to the owner only. `require()` and `requestAndWait()` pass the same result to
+`onCreated` before they wait:
+
+```ts
+await agent.approvals.require({
+  taskId: 'email-summary-doc-001',
+  reason: 'Email the summary of doc-001 to the finance team',
+  onCreated: (created) => console.log(`Approve at ${created.approvalUrl}`),
+});
+```
+
+#### One approval, one action
+
+An approval keeps the status `approved`, so code that only reads the status can run the action a
+second time. For that reason `require()` redeems one use of the approval before it returns.
+LumoAuth counts the use, and the result carries the answer in `redemption`.
+
+Pass the call that the approval is for as `call`: the name of the tool and its arguments. The SDK
+sends the SHA-256 digest of the call, and LumoAuth binds the approval to it. The arguments
+themselves stay in your process.
+
+```ts
+import { callDigest } from '@lumoauth/agent';
+
+const call = { name: 'refund_order', arguments: { order: 'order_8841', amount: '50.00', currency: 'USD' } };
+
+const approval = await agent.approvals.require({
+  taskId: 'refund-order-8841',
+  reason: 'The customer reported a damaged item in order 8841',
+  onBehalfOf: 'ada@acme.com',
+  call,
+});
+// approval.redemption: { redeemed: true, use: 1, maxUses: 1, usesRemaining: 0 }
+await refundOrder(call.arguments); // runs only after LumoAuth recorded the use
+```
+
+`require()` returns only when the person approved and LumoAuth answered the redemption with
+`redeemed: true`. Every other answer throws, and the action must not run. A refused redemption
+keeps the server's code in `error.code`, for example `grant_used`, `call_mismatch` or
+`amount_mismatch`. The SDK sends one redemption request and never repeats it, because a second
+request spends a second use.
+
+`callDigest(name, args)` returns the digest that the SDK sends, as 64 hexadecimal characters. It
+is the SHA-256 of the RFC 8785 canonical JSON of `{"arguments": args, "name": name}`. A call
+whose arguments are not JSON, such as a `bigint` or a non-finite number, throws
+`LumoAuthValidationError` before any request. A name has 1 to 128 characters.
+
+When the action runs later, or in another process, pass `redeem: false` and redeem right before
+the action yourself:
+
+```ts
+const approval = await agent.approvals.require({ taskId: 'refund-order-8841', reason: '…', call, redeem: false });
+// Later, right before the action:
+await agent.approvals.redeem(approval.token, { callSha256: callDigest(call.name, call.arguments) });
+await refundOrder(call.arguments);
+```
+
+`requestAndWait()` takes `call` too, and it never redeems. An approval with an amount in
+`authorizationDetails` works as before: `require()` redeems it with the `amount` and `currency`
+that you stated. Write `amount` as a string such as `'50.00'`: a number is refused.
+
+LumoAuth limits how many approvals an agent may have open, and how often an agent may ask. Both
+refusals are status 429 and children of `LumoAuthRateLimitError`:
+
+| Class | Server code | Members |
+| --- | --- | --- |
+| `LumoAuthLimitExceededError` | `limit_exceeded` | `limit`, `retryAfter` |
+| `LumoAuthTooManyPendingApprovalsError` | `too_many_pending_approvals` | `scope`, `maxPending`, `pending`, `retryAfter` |
+
+The message is the description that the server sent. The SDK does not send the request again.
 
 ### Request just-in-time permissions
 
@@ -719,6 +888,23 @@ pending until a person answers it. By default `requestPermission()` polls
 every 5 seconds for up to 5 minutes; pass `waitForApproval: false` to return
 at once. A token expires after at most 900 seconds (`JIT_MAX_TTL`). To close a task with an outcome, call
 `evaluateTask(taskId, { result: 'failed', notes })`.
+
+A valid JIT token shows that the action was approved. It does not show whether the action was
+done already. The API or MCP server that is about to act calls `jit.redeem()` first, and it acts
+only when the call returns:
+
+```ts
+// In the API that received the JIT token: the token alone is the credential.
+const redemption = await lumo.jit.redeem({ token: jitToken, call: { name: 'refund_order', arguments: args } });
+
+// In the agent, with the agent's own credential and the ID of the grant.
+await agent.jit.redeem({ grantId: 'grant_01J…', amount: '50.00', currency: 'USD' });
+```
+
+`redeem()` returns only for an answer with `redeemed: true`, and it throws in every other case.
+A refusal keeps the server's code in `error.code`, such as `grant_used` or `call_mismatch`. The
+SDK sends one request and never repeats it. With `token`, the request carries the JIT token and
+no credential of the client.
 
 The reviewer side, `jit.listPendingRequests()`, needs a user access token
 with the `jit:approve` scope. The server rejects an agent token there.
@@ -937,7 +1123,7 @@ usual classes. For example, a token without `mcp:authorize` gets
 `LumoAuthPermissionDeniedError`, and an unknown server gets
 `LumoAuthNotFoundError`. Both methods check their input before the request.
 A tool name or server ID must not be empty or contain `/`, `:`, `#` or `*`.
-A tool name has at most 80 characters.
+Each has at most 80 bytes of UTF-8 text, which is the limit that LumoAuth applies to this check.
 
 ### Verify requests from personal agents
 
@@ -1039,7 +1225,7 @@ import { LumoAuthBackend, buildPoppyRelay } from '@lumoauth/backend';
 
 const lumo = new LumoAuthBackend({
   baseUrl: 'https://app.lumoauth.dev',
-  secretKey: process.env.LUMOAUTH_SECRET_KEY!,
+  secretKey: process.env.LUMOAUTH_API_KEY!,
   orgId: 'acme-corp',
   clientId: process.env.SHOP_API_CLIENT_ID,
   clientSecret: process.env.SHOP_API_CLIENT_SECRET,
@@ -1128,7 +1314,7 @@ const { privateKeyPem, jwks } = generateKeypair();
 
 const aauth = new AAuthClient({
   agentIdentifier: 'https://my-agent.example.com',
-  privateKeyPem: process.env.AGENT_PRIVATE_KEY!,
+  privateKeyPem: process.env.LUMOAUTH_AGENT_PRIVATE_KEY!,
   orgId: 'acme-corp',
 });
 
@@ -1147,7 +1333,28 @@ covers consent, multi-hop exchange, refresh, revocation and discovery.
 
 ### Verify tokens on a resource server
 
-An MCP server or another resource server can check a LumoAuth access token
+An API that other applications and agents call with a LumoAuth access token uses the bearer
+middleware of its framework. The audience is the Resource URI of your API, and it is required:
+
+```ts
+// Express
+import { requireAccessToken } from '@lumoauth/express';
+app.use('/api', requireAccessToken({ audience: 'https://api.acme.com' }));   // sets req.principal
+
+// Next.js route handler
+import { withAccessToken } from '@lumoauth/nextjs/server';
+export const GET = withAccessToken({ audience: 'https://api.acme.com' }, async (request, { principal }) =>
+  Response.json({ caller: principal.sub }),
+);
+```
+
+Both verify each token in your process: the type `at+jwt`, the signature, the issuer, the
+audience, the expiry and the DPoP binding. Neither calls UserInfo. A refused request gets
+`401` with `WWW-Authenticate`, `403` for a missing scope, or `503` when the keys cannot be
+read. See [Accept access tokens in an API](./packages/express/README.md#accept-access-tokens-in-an-api)
+and [Protect an API route with a bearer token](./packages/nextjs/README.md#protect-an-api-route-with-a-bearer-token).
+
+Without a framework, an MCP server or another resource server can check a LumoAuth access token
 (`at+jwt`) without calling LumoAuth for each request. The verifier fetches
 the organization's keys through discovery and checks the signature, `typ`,
 the issuer, the audience, the expiry, that the token is not a test token,
@@ -1162,6 +1369,16 @@ const verifier = createAccessTokenVerifier({
 });
 const claims = await verifier.verifyRequest({ method: req.method, url, headers: req.headers });
 ```
+
+`@lumoauth/backend` exports the same `createAccessTokenVerifier` and `verifyAccessToken`, so an
+API that already uses the backend package needs no second import.
+
+Every verifier and bearer middleware applies the same rules to a DPoP proof. A proof is accepted
+when its `iat` is at most 60 seconds old and at most 60 seconds ahead, and when its `jti` has 16
+to 512 characters. Each proof passes once. The option `dpopMaxAgeSeconds` raises the accepted age
+up to 300 seconds for callers whose clocks run behind, and a higher value is a
+`LumoAuthConfigError`. The option `resourceMetadata` of a bearer middleware adds the address of
+your API's protected resource metadata (RFC 9728) to every 401 challenge.
 
 See [Verify LumoAuth access tokens on an MCP server](./packages/agent/README.md#verify-lumoauth-access-tokens-on-an-mcp-server).
 
@@ -1190,7 +1407,9 @@ LumoAuthError
 │   ├── LumoAuthPermissionDeniedError  403, unauthorized_client or access_denied: the caller is not allowed; see requiredScopes
 │   ├── LumoAuthNotFoundError          404
 │   └── LumoAuthRateLimitError         429; see retryAfter (the SDK does not retry by itself)
-│       └── LumoAuthBudgetExceededError 429 with the body code budget_exceeded: the agent's budget is spent
+│       ├── LumoAuthBudgetExceededError 429 with the body code budget_exceeded: the agent's budget is spent
+│       ├── LumoAuthLimitExceededError  429 with the body code limit_exceeded: a limit of the agent; see limit
+│       └── LumoAuthTooManyPendingApprovalsError  429 with too_many_pending_approvals; see scope, maxPending, pending
 ├── LumoAuthValidationError            a response did not match its schema; see issues
 ├── LumoAuthConfigError                a required option is missing or invalid
 ├── LumoAuthNetworkError               the request failed or timed out before a response
@@ -1199,12 +1418,14 @@ LumoAuthError
 └── LumoAuthApprovalNotDeliveredError  the approval prompt reached no device; see reason
 ```
 
-API errors also carry `statusCode` and the parsed response `body`. Four
-body codes decide the class whatever the status (OAuth endpoints answer them
-with 401 or 400): `invalid_client` raises `LumoAuthAuthenticationError`,
+API errors also carry `statusCode` and the parsed response `body`. Six
+body codes decide the class whatever the status (OAuth endpoints answer some
+of them with 401 or 400): `invalid_client` raises `LumoAuthAuthenticationError`,
 `unauthorized_client` and `access_denied` raise
-`LumoAuthPermissionDeniedError`, and `budget_exceeded` raises
-`LumoAuthBudgetExceededError`. `statusCode` keeps the real status. Any other
+`LumoAuthPermissionDeniedError`, `budget_exceeded` raises
+`LumoAuthBudgetExceededError`, `limit_exceeded` raises
+`LumoAuthLimitExceededError`, and `too_many_pending_approvals` raises
+`LumoAuthTooManyPendingApprovalsError`. `statusCode` keeps the real status. Any other
 OAuth refusal is a `LumoAuthApiError` with the server's `error` as `code`.
 The device and CIBA polls raise `LumoAuthApprovalDeniedError` for
 `access_denied` instead. Handle them by class:
@@ -1260,7 +1481,7 @@ says which credential the server accepts; see [Credentials](#credentials).
 |---|---|---|
 | `check({ object, relation, subject })` | `boolean` | user token |
 | `checkDetailed({ object, relation, subject })` | the full response | user token |
-| `expand({ object, relation })` | the userset tree | `authz:check` scope or `authz.check` permission |
+| `expand({ object, relation })` | the userset tree | `authz:check` scope |
 | `isViewer`, `isEditor`, `isOwner`, `isMember`, `isAdmin` `(object, subject)` | `boolean` | user token |
 
 ### `abac` (needs `orgId`)
@@ -1299,6 +1520,9 @@ says which credential the server accepts; see [Credentials](#credentials).
 | `pollDeviceToken(deviceCode, { interval?, expiresIn?, signal?, clientAuth? })` | `TokenResponse` | waits `interval` s, +5 s on `slow_down`; `LumoAuthApprovalDeniedError` / `LumoAuthApprovalTimeoutError` |
 | `requestWorkloadGrant(subjectToken, audience, { scopes?, subjectTokenType?, dpop? })` | `WorkloadGrant`: `{ grant, expiresIn, scope, audience }` | asks LumoAuth for a grant with the agent's access token; no client authentication. See [Workload Authorization Grant](#workload-authorization-grant-tokens-at-another-authorization-server) |
 | `redeemWorkloadGrant(grant, resource, { scopes?, dpop?, tokenEndpoint? })` | `TokenResponse` | presents a grant; no client authentication; `tokenEndpoint` names another authorization server |
+| `requestTransactionToken(subjectToken, { purpose?, scopes?, subjectTokenType?, clientAuth?, dpop? })` | `TransactionToken`: `{ token, expiresIn, issuedTokenType }` | exchanges the token of an incoming request for a transaction token (300 seconds) for internal services; client authentication. See [`@lumoauth/backend`](./packages/backend/README.md#pass-a-transaction-token-to-internal-services) |
+| `requestIdentityAssertion(idToken, audience, { scopes?, resource?, clientAuth? })` | `IdentityAssertion`: `{ assertion, expiresIn, scope, audience }` | exchanges the user's ID token for an identity assertion (ID-JAG) for another authorization server; a client credential is required |
+| `redeemIdentityAssertion(assertion, { scopes?, clientAuth?, dpop? })` | `TokenResponse` | presents an identity assertion for an access token; a client credential is required; no refresh token |
 | `revokeToken(token, accessToken?, { clientSecret?, clientAuth?, tokenTypeHint?, timeoutMs?, keepalive? })` | `void` | best effort; revoking the refresh token also ends its access tokens; gives up after `timeoutMs` (5000) |
 | `getUserInfo(accessToken, { tokenType? })` | `UserInfo` | `tokenType: 'DPoP'` sends a proof (with `dpop` in the configuration) |
 | `passwordGrant(username, password, scope?, redirectUri?)` | `TokenResponse` | only for a client that allows the password grant |
@@ -1314,10 +1538,16 @@ says which credential the server accepts; see [Credentials](#credentials).
 | `budget()` | `AgentBudget` | the agent's client-credentials token (read from userinfo) |
 | `register({ name, clientId?, description?, capabilities?, jwksUri? })` | the registration response | user token with `admin:agents:write` |
 | `authorizeMcpTool(serverId, tool)` | `AgentMcpToolDecision`: `{ allowed, agentId, resource }`. A deny returns `allowed: false` | agent credential |
+| `reportToolCalls(receipts, { signal? })` | `number`: the receipts that LumoAuth recorded | agent credential. A receipt holds a digest of the arguments, never the arguments. See [Report tool calls](./packages/agent/README.md#report-tool-calls) |
+| `startEnrollment({ name, publicJwk, capabilities, host?, hostLabel?, delegation? })` | `EnrollmentStart`: `{ userCode, verificationUri, verificationUriComplete, keyFingerprint, expiresIn, interval, enrollmentCode }` | none: the request carries no credential |
+| `pollEnrollment(enrollmentCode, { signal? })` | `{ status: 'pending', slowDown }` or `{ status: 'approved', agent }` | none. A refusal throws `LumoAuthApprovalDeniedError`, an expired code `LumoAuthApprovalTimeoutError` |
 
 `LumoAgent` also has `ask`, `isAllowed`, `getCurrentAgent`, `capabilities`,
 `budget` and `authorizeMcpTool` at the top level, plus `authenticate(scopes?)`,
-`getAccessToken()` and the `tokenScopes` getter, and the token vault:
+`getAccessToken()`, `ensureAuthenticated()` and the `tokenScopes` getter, `LumoAgent.enroll()`,
+`trackUsage()` and `flushUsage()`, `reportToolCalls()`, the user authorization
+calls (`startUserAuthorization`, `pollUserAuthorization`,
+`requireUserAuthorization`), `requestTransactionToken()`, and the token vault:
 `listConnections()` (the connections the agent may use) and
 `getConnectionToken(connectionId, { userId? })` (a live third-party token;
 the server's reason for a refusal, such as `grant_not_found`, is in
@@ -1327,19 +1557,22 @@ the server's reason for a refusal, such as `grant_not_found`, is in
 
 | Method | Returns |
 |---|---|
-| `require({ taskId, reason, onBehalfOf, impact?, meta?, pollIntervalMs?, timeoutMs? })` | `ApprovalResult`. Throws `LumoAuthApprovalNotDeliveredError` when no prompt was sent |
-| `create({ taskId, reason, onBehalfOf, impact?, meta? })` | `{ status: 'pending' \| 'email_fallback_sent', token, taskId, impact, expiresAt, message, delivery }`. `token` is `null` when no prompt was sent; `delivery` lists `push`, `slack`, `discord` |
-| `getStatus(approvalToken)` | `ApprovalResult` |
-| `wait(approvalToken, { pollIntervalMs?, timeoutMs? })` | `ApprovalResult` |
+| `require({ taskId, reason, onBehalfOf?, impact?, meta?, authorizationDetails?, call?, redeem?, expiresIn?, pollIntervalMs?, timeoutMs?, signal?, onCreated? })` | `ApprovedResult`, only for an approval of which one use was redeemed: the result has `redemption`, and `callSha256` when `call` was given. `redeem: false` leaves the redemption to you. Throws `LumoAuthApprovalDeniedError` for a denial and an unknown status, `LumoAuthApprovalTimeoutError` for an expired request and a wait that ended first, `LumoAuthApprovalNotDeliveredError` when no prompt was sent, and the error of `redeem()` for a refused redemption |
+| `requestAndWait(...)` with the same options except `redeem` | `ApprovalResult` with `status` `approved`, `denied`, `expired` or `pending`, and the boolean `approved`. It never redeems. Throws `LumoAuthApprovalNotDeliveredError` when no prompt was sent, and `LumoAuthValidationError` for an unknown status |
+| `create({ taskId, reason, onBehalfOf?, impact?, meta?, authorizationDetails?, call?, expiresIn? })` | `{ status: 'pending' \| 'email_fallback_sent', token, taskId, impact, expiresAt, message, delivery, approvalUrl?, maxUses?, authorizationDetails? }`. `token` is `null` when no prompt was sent; `delivery` lists `push`, `slack`, `discord` |
+| `getStatus(approvalToken)` | `ApprovalResult`. `approved` is `true` only for the status `approved`. `maxUses`, `usesRemaining` and `redeemableUntil` are present when LumoAuth states them |
+| `redeem(approvalToken, { callSha256?, amount?, currency?, signal? })` | `ApprovalRedemption` (`redeemed: true`, `use`, `maxUses`, `usesRemaining`, `expiresAt`), only for `200` with `redeemed: true`. Throws in every other case, and is never repeated by the SDK |
+| `wait(approvalToken, { pollIntervalMs?, timeoutMs?, signal? })` | `ApprovalResult`, the last status when the wait ended |
 
 ### `jit` (needs `orgId`)
 
 | Method | Returns | Credential |
 |---|---|---|
-| `createTask({ name?, type?, onBehalfOf? })` | `JitTask` | agent |
+| `createTask({ name?, type?, onBehalfOf?, parentTaskId? })` | `JitTask`. `parentTaskId` names the task of the agent that handed this work over; the result has `parentTaskId` | agent |
 | `requestPermission(authorizationDetails, { justification?, ttl?, waitForApproval?, pollIntervalMs?, pollTimeoutMs?, taskId? })` | `JitPermissionResult` | agent |
 | `getRequestStatus(requestId)` | `JitPermissionResult` | agent |
 | `getToken(requestId)` | `string` | agent |
+| `redeem({ token } \| { grantId }, plus callSha256? or call?, amount?, currency?, signal?)` | `JitRedemption` (`redeemed: true`, `grantId`, `use`, `maxUses`, `usesRemaining`, `expiresAt`), only for `200` with `redeemed: true`. Throws in every other case, and is never repeated by the SDK | `token`: the JIT token alone, with no credential of the agent. `grantId`: agent |
 | `evaluateTask(taskId?, { result?, notes? })` | the server response | agent |
 | `completeTask(taskId?)` | `boolean` | agent |
 | `listPendingRequests()` | pending requests | user token with `jit:approve` |
@@ -1428,7 +1661,7 @@ classes and token types come from the shared
 [SDK contract](https://github.com/LumoAuth/sdk-contract), so they match the
 Python, Go, PHP, Java and .NET SDKs. Deprecated names (`LumoAuthAuthError`,
 `AgentModule`, `lumo.agent`, `agents.requireApproval()`) still work and will
-be removed in the next major version.
+be removed in a later major version.
 
 ## Beyond these packages
 
@@ -1460,7 +1693,7 @@ fixture for the browser test suite. Start it with `npm run example`.
 
 ## Development
 
-You need Node 18 or newer and npm 7 or newer, for workspaces. The repository
+You need Node 20 or newer and npm 7 or newer, for workspaces. The repository
 has one lockfile at the root.
 
 ```bash
@@ -1468,6 +1701,7 @@ npm install          # installs every workspace; local packages link to each oth
 npm run build        # builds all packages in dependency order
 npm run typecheck    # tsc --noEmit in every package
 npm test             # node --test in the packages that have suites
+npm run test:guard   # the LumoAuth Guard against the real agent frameworks (downloads them)
 npm run lint         # where a package defines one
 npm run clean        # removes dist/ and node_modules everywhere
 npm run example      # builds, then starts examples/nextjs on http://localhost:3100
@@ -1489,6 +1723,11 @@ any package being published.
 **Tests.** `shared`, `client`, `backend`, `express`, `agent`, `react` and
 `nextjs` have `node --test` suites, which run against the built `dist/`. The
 `react` and `nextjs` suites also build one source file into `tests/.build`.
+The adapters of the LumoAuth Guard have one more suite for each framework, in
+`packages/agent/guard-tests`. `npm test` does not run them, because each suite installs a framework.
+`npm run test:guard` installs each framework from its own lock file, then runs the suite and the
+type check. `npm run test:guard -- langchain mastra` runs only the suites that you name. The
+`langchain` and `mastra` suites need Node 22.15 or newer.
 `create-lumo-agent` has a `node --test` suite that runs its CLI and the API routes of its template.
 The browser test suite also covers `react`. Two suites in `packages/shared/tests` compare the
 SDK with its sources of truth. Each one skips with a message when its source

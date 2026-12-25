@@ -156,6 +156,8 @@ export async function currentUser(
             orgId: cfg.orgId,
             clientId: cfg.clientId,
             dpop: await dpopOf(cfg),
+            // Server-side code: the request carries `traceparent`.
+            traceparent: true,
         });
         return await mod.getUserInfo(token, { tokenType });
     } catch {

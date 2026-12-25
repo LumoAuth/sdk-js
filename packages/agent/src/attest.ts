@@ -6,7 +6,10 @@ import {
     errorFromBodyCode,
     retryAfterSeconds,
     fetchWithDpop,
+    traceFetch,
     type DpopProofProvider,
+    type TraceparentProvider,
+    readEnv,
 } from '@lumoauth/shared';
 
 /**
@@ -38,7 +41,7 @@ export interface AttestWorkloadOptions {
     /** Organization slug. Defaults to `LUMOAUTH_ORG_ID`. Not needed with `customDomain`. */
     orgId?: string;
     /** The agent id (`agt_…`). */
-    agentId: string;
+    agentId?: string;
     /**
      * The workload's OIDC token, or a function that returns a new one. The
      * server uses the token up when it checks it. With a function, a retry
@@ -58,6 +61,8 @@ export interface AttestWorkloadOptions {
     dpop?: DpopProofProvider;
     /** Custom fetch implementation. */
     fetch?: typeof globalThis.fetch;
+    /** Returns the W3C `traceparent` of the caller's current work, for the header of the request. */
+    traceparentProvider?: TraceparentProvider;
 }
 
 export interface AttestWorkloadResult {
@@ -71,24 +76,21 @@ export interface AttestWorkloadResult {
     identity: Record<string, unknown>;
 }
 
-function envVar(name: string): string | undefined {
-    return typeof process !== 'undefined' && process.env ? process.env[name] : undefined;
-}
-
 export async function attestWorkload(options: AttestWorkloadOptions): Promise<AttestWorkloadResult> {
     const address = new LumoAuthAddress({
-        baseUrl: options.baseUrl ?? envVar('LUMOAUTH_URL') ?? 'https://app.lumoauth.dev',
-        orgId: options.orgId ?? envVar('LUMOAUTH_ORG_ID') ?? '',
-        customDomain: options.customDomain ?? envVar('LUMOAUTH_CUSTOM_DOMAIN'),
+        baseUrl: options.baseUrl ?? readEnv('LUMOAUTH_URL') ?? 'https://app.lumoauth.dev',
+        orgId: options.orgId ?? readEnv('LUMOAUTH_ORG_ID', 'LUMO_ORG_ID') ?? '',
+        customDomain: options.customDomain ?? readEnv('LUMOAUTH_CUSTOM_DOMAIN'),
     });
+    const agentId = options.agentId || readEnv('LUMOAUTH_AGENT_ID');
     if (!address.hasOrganization) {
         throw new LumoAuthConfigError('attestWorkload requires orgId (or LUMOAUTH_ORG_ID).');
     }
-    if (!options.agentId || !options.attestationToken) {
-        throw new LumoAuthConfigError('attestWorkload requires agentId and attestationToken.');
+    if (!agentId || !options.attestationToken) {
+        throw new LumoAuthConfigError('attestWorkload requires agentId (or LUMOAUTH_AGENT_ID) and attestationToken.');
     }
-    const url = address.url('agents.attest', { agentId: options.agentId });
-    const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+    const url = address.url('agents.attest', { agentId });
+    const fetchFn = traceFetch(options.fetch, { traceparentProvider: options.traceparentProvider, origin: address.baseUrl });
     const scope = Array.isArray(options.scope) ? options.scope.filter(Boolean).join(' ') : options.scope?.trim();
     // Built for every attempt, so a token function is asked again for the
     // retry after `use_dpop_nonce`.

@@ -16,6 +16,7 @@ import {
     LumoAuthApprovalTimeoutError,
     LumoAuthConfigError,
     LumoAuthNetworkError,
+    LumoAuthValidationError,
     errorFromBodyCode,
     retryAfterSeconds,
     type LumoAuthError,
@@ -266,7 +267,7 @@ export function oauthErrorFromResponse(
         case 429:
             return new LumoAuthRateLimitError(message, retryAfter, body);
         default:
-            return new LumoAuthApiError(message, error ?? defaultCode, status, body);
+            return new LumoAuthApiError(message, error ?? defaultCode, status, body, status >= 500 ? retryAfter : undefined);
     }
 }
 
@@ -317,6 +318,12 @@ export interface TokenPollingOptions {
     expiresIn?: number;
     /** Stops the loop; the promise rejects with the signal's reason. */
     signal?: AbortSignal;
+    /**
+     * Called after each answer that says "not yet", with the server's
+     * `error_description` when it sent one: for example whether the request
+     * waits for the user or for a reviewer. An error that it throws is ignored.
+     */
+    onPending?: (state: { slowDown: boolean; description?: string }) => void;
     /** Clock in epoch milliseconds. For tests. */
     now?: () => number;
     /** Wait for `ms` milliseconds. For tests. */
@@ -350,6 +357,7 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
  * @throws {LumoAuthApprovalDeniedError} on `access_denied`.
  * @throws {LumoAuthApprovalTimeoutError} on `expired_token`, or when the deadline passes.
  * @throws {LumoAuthApiError} for any other error answer, with the server's code.
+ * @throws {LumoAuthValidationError} for a 2xx answer without an access token.
  */
 export async function pollTokenEndpoint<T>(
     send: (signal?: AbortSignal) => Promise<Response>,
@@ -375,14 +383,24 @@ export async function pollTokenEndpoint<T>(
         const res = await send(signal);
         const body = await readJsonBody(res);
         if (signal?.aborted) throw signal.reason;
-        if (res.ok) return body as T;
+        if (res.ok) {
+            // A 2xx answer without a token is not an approval.
+            if (typeof body.access_token !== 'string' || body.access_token === '') {
+                throw new LumoAuthValidationError(`${what}: the answer holds no access token.`, [{ field: 'access_token' }]);
+            }
+            return body as T;
+        }
 
         const description = typeof body.error_description === 'string' ? body.error_description : undefined;
         switch (body.error) {
             case 'authorization_pending':
-                continue;
             case 'slow_down':
-                interval += SLOW_DOWN_SECONDS;
+                if (body.error === 'slow_down') interval += SLOW_DOWN_SECONDS;
+                try {
+                    options.onPending?.({ slowDown: body.error === 'slow_down', description });
+                } catch {
+                    // A progress callback never ends the wait.
+                }
                 continue;
             case 'access_denied':
                 throw new LumoAuthApprovalDeniedError(description ?? 'The user denied the request.', body);

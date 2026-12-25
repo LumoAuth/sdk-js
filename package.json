@@ -7,9 +7,9 @@
     "workspaces": [
         "packages/shared",
         "packages/client",
+        "packages/agent",
         "packages/backend",
         "packages/express",
-        "packages/agent",
         "packages/react",
         "packages/nextjs",
         "packages/create-lumo-agent",
@@ -19,11 +19,12 @@
         "build": "npm run build --workspaces --if-present",
         "typecheck": "npm run typecheck --workspaces --if-present",
         "test": "npm run test --workspaces --if-present",
+        "test:guard": "npm run build -w @lumoauth/shared && npm run test:guard -w @lumoauth/agent --",
         "lint": "npm run lint --workspaces --if-present",
         "clean": "rm -rf packages/*/dist node_modules packages/*/node_modules",
         "example": "npm run build && npm run dev -w @lumoauth/example-nextjs"
     },
     "engines": {
-        "node": ">=18.0.0"
+        "node": ">=20.0.0"
     }
 }

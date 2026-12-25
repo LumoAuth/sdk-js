@@ -8,7 +8,7 @@ import { DEFAULT_DOMAIN } from './defaults';
 export type LumoAuthNextProviderProps = Omit<LumoAuthProviderProps, 'storage' | 'domain'> & {
     /**
      * Base URL of the LumoAuth region of the organization. Defaults to
-     * `NEXT_PUBLIC_LUMOAUTH_DOMAIN`, then `https://app.lumoauth.dev` (US).
+     * `NEXT_PUBLIC_LUMOAUTH_URL`, then `https://app.lumoauth.dev` (US).
      * EU: 'https://eu.app.lumoauth.dev'.
      *
      * Not used with a custom domain: `customDomain` defaults to
@@ -50,7 +50,9 @@ export function LumoAuthNextProvider({
     ...rest
 }: LumoAuthNextProviderProps) {
     // Written out in full so that Next.js can inline each value.
-    const envDomain = publicEnv(() => process.env.NEXT_PUBLIC_LUMOAUTH_DOMAIN);
+    // The standard name first; the earlier name is read when it is unset or empty.
+    const envDomain =
+        publicEnv(() => process.env.NEXT_PUBLIC_LUMOAUTH_URL) || publicEnv(() => process.env.NEXT_PUBLIC_LUMOAUTH_DOMAIN);
     const envCustomDomain = publicEnv(() => process.env.NEXT_PUBLIC_LUMOAUTH_CUSTOM_DOMAIN);
     // Memoised: `storage` is a dependency of the provider's session useMemo, so
     // a new adapter each render would rebuild the session every render.

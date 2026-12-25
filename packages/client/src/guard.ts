@@ -22,7 +22,7 @@ function inBrowser(): boolean {
  *
  * This is a hard error rather than a warning because the failure is silent
  * otherwise. The mistake it prevents is the easy one: copying a server-side
- * setup (`token: process.env.LUMOAUTH_AGENT_TOKEN`) into a component that ends
+ * setup (`token: process.env.LUMOAUTH_API_KEY`) into a component that ends
  * up in the client bundle. Nothing else catches that — bundlers happily inline
  * the value, and the request succeeds, so it looks like it works.
  *

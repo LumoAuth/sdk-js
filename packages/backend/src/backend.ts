@@ -15,6 +15,12 @@ import {
     LumoAuthAddress,
     LumoAuthConfigError,
     type DpopProofProvider,
+    traceFetch,
+    type TraceparentProvider,
+    readEnv,
+    INSPECT,
+    debugText,
+    publicId,
 } from '@lumoauth/shared';
 import { createRequire } from 'node:module';
 import { assertServerOnly } from './guard';
@@ -42,21 +48,25 @@ export interface LumoAuthBackendConfig {
     /**
      * Server credential — a tenant API key (`lmk_…`) or a machine access
      * token. Unlike the browser client, this may be a long-lived secret.
+     * Defaults to `LUMOAUTH_API_KEY`.
      *
-     * Load it from the environment. Never inline it, and never expose it
-     * through a framework's public-env mechanism (`NEXT_PUBLIC_*`, `VITE_*`).
+     * Never inline it, and never expose it through a framework's
+     * public-env mechanism (`NEXT_PUBLIC_*`, `VITE_*`).
      */
-    secretKey: string | (() => string | Promise<string>);
+    secretKey?: string | (() => string | Promise<string>);
 
     /**
      * Organization slug. Required for org-scoped surfaces (ABAC, agents)
-     * on the platform host. Not needed with `customDomain`.
+     * on the platform host. Not needed with `customDomain`. Defaults to
+     * `LUMOAUTH_ORG_ID`.
      */
     orgId?: string;
 
     /**
      * OAuth client ID, when using the auth, delegation or poppy modules
-     * server-side.
+     * server-side. Defaults to `LUMOAUTH_CLIENT_ID`; the client secret is
+     * then read from `LUMOAUTH_CLIENT_SECRET`. A client ID that you pass
+     * here never gets a secret from the environment: pass `clientSecret` too.
      */
     clientId?: string;
 
@@ -77,12 +87,28 @@ export interface LumoAuthBackendConfig {
 
     /** Custom fetch implementation. */
     fetch?: typeof globalThis.fetch;
+    /**
+     * Returns the W3C `traceparent` of the caller's current work. Every
+     * request to LumoAuth carries a `traceparent` header: the value of this
+     * function, else the current OpenTelemetry span, else a new trace.
+     * LumoAuth writes the trace ID into its audit entries.
+     */
+    traceparentProvider?: TraceparentProvider;
 
     /** Extra headers applied to every request. */
     headers?: Record<string, string>;
 
-    /** Permission cache configuration; `false` disables caching. */
-    cache?: boolean | PermissionsModuleOptions['cache'];
+    /**
+     * Keep the answers of `permissions.check()` in memory for a stated
+     * lifetime: `{ ttl: 30_000 }`, in milliseconds, at most 60000.
+     * Default: no cache, and every check is a request to LumoAuth.
+     *
+     * With a cache, a permission that was revoked can keep passing for up
+     * to the lifetime, in each process. `true`, an object without `ttl`
+     * and a lifetime above 60000 throw `LumoAuthConfigError` when the
+     * client is created.
+     */
+    cache?: PermissionsModuleOptions['cache'];
 
     /**
      * DPoP proof signer (RFC 9449) for the `auth` calls, for example
@@ -91,10 +117,6 @@ export interface LumoAuthBackendConfig {
      * the polls) carry a new proof, and the tokens come back DPoP-bound.
      */
     dpop?: DpopProofProvider;
-}
-
-function envVar(name: string): string | undefined {
-    return (typeof process !== 'undefined' && process.env?.[name]) || undefined;
 }
 
 /**
@@ -130,7 +152,7 @@ export interface LumoAuthApiEscapeHatch {
  *
  * const lumo = new LumoAuthBackend({
  *   baseUrl: process.env.LUMOAUTH_URL!,
- *   secretKey: process.env.LUMOAUTH_SECRET_KEY!,
+ *   secretKey: process.env.LUMOAUTH_API_KEY!,
  *   orgId: 'acme-corp',
  * });
  *
@@ -178,27 +200,41 @@ export class LumoAuthBackend {
     private readonly baseUrl: string;
     private readonly secretProvider: () => string | Promise<string>;
     private apiInstance: LumoAuthApiEscapeHatch | null = null;
+    private readonly publicClientId: string | undefined;
 
-    constructor(options: LumoAuthBackendConfig) {
+    constructor(options: LumoAuthBackendConfig = {}) {
         assertServerOnly('LumoAuthBackend');
+        options = options ?? {};
 
         // The address settings fall back to the environment, as in the other
         // SDKs (sdk-contract custom-domain rules). An option wins over the
         // variable of the same setting; an empty variable counts as unset.
+        // The client ID and its secret are one pair: a secret of the
+        // environment goes with the client ID of the environment, never with
+        // a client ID that the caller passed.
+        const clientPair = options.clientId
+            ? { clientId: options.clientId, clientSecret: options.clientSecret }
+            : {
+                  clientId: readEnv('LUMOAUTH_CLIENT_ID', 'LUMO_CLIENT_ID'),
+                  clientSecret: options.clientSecret || readEnv('LUMOAUTH_CLIENT_SECRET', 'LUMO_CLIENT_SECRET'),
+              };
         const config: LumoAuthBackendConfig = {
             ...options,
-            baseUrl: options.baseUrl || envVar('LUMOAUTH_URL'),
-            customDomain: options.customDomain || envVar('LUMOAUTH_CUSTOM_DOMAIN'),
+            baseUrl: options.baseUrl || readEnv('LUMOAUTH_URL'),
+            customDomain: options.customDomain || readEnv('LUMOAUTH_CUSTOM_DOMAIN'),
+            orgId: options.orgId || readEnv('LUMOAUTH_ORG_ID', 'LUMO_ORG_ID'),
+            secretKey: options.secretKey || readEnv('LUMOAUTH_API_KEY'),
+            ...clientPair,
         };
 
         // Checks `customDomain` now. A custom domain wins over `baseUrl`.
         this.address = new LumoAuthAddress(config);
         if (!this.address.baseUrl) {
-            throw new LumoAuthConfigError('baseUrl is required');
+            throw new LumoAuthConfigError('baseUrl is required: pass baseUrl or customDomain, or set LUMOAUTH_URL or LUMOAUTH_CUSTOM_DOMAIN.');
         }
         if (!config.secretKey) {
             throw new LumoAuthConfigError(
-                'secretKey is required. For browser code use @lumoauth/client with a user access token instead.',
+                'secretKey is required: pass it, or set LUMOAUTH_API_KEY. For browser code use @lumoauth/client with a user access token instead.',
             );
         }
 
@@ -209,13 +245,20 @@ export class LumoAuthBackend {
                 ? config.secretKey
                 : () => config.secretKey as string;
 
+        // The one place where this client adds `traceparent`: every module
+        // below sends its requests through this fetch.
+        const fetch = traceFetch(config.fetch, {
+            traceparentProvider: config.traceparentProvider,
+            origin: this.baseUrl,
+        });
+
         const httpConfig: HttpClientConfig = {
             baseUrl: config.baseUrl,
             customDomain,
             orgId: config.orgId,
             token: config.secretKey,
             timeout: config.timeout,
-            fetch: config.fetch,
+            fetch,
             headers: config.headers,
         };
         this.http = new HttpClient(httpConfig);
@@ -233,7 +276,7 @@ export class LumoAuthBackend {
             customDomain,
             orgId,
             token: this.secretProvider,
-            fetch: config.fetch,
+            fetch,
             http: this.http,
         });
         this.poppy = new PoppyModule({
@@ -243,7 +286,7 @@ export class LumoAuthBackend {
             clientId: config.clientId,
             clientSecret: config.clientSecret,
             timeout: config.timeout,
-            fetch: config.fetch,
+            fetch,
             headers: config.headers,
         });
         this.delegation = new DelegationModule({
@@ -259,7 +302,7 @@ export class LumoAuthBackend {
                 ? { clientId: config.clientId, clientSecret: config.clientSecret, redirectUri: config.redirectUri }
                 : undefined,
             agentToken: this.secretProvider,
-            fetch: config.fetch,
+            fetch,
         });
 
         const authConfig: AuthModuleConfig & { clientSecret?: string } = {
@@ -267,11 +310,26 @@ export class LumoAuthBackend {
             customDomain,
             orgId,
             clientId: config.clientId ?? '',
-            fetch: config.fetch,
+            fetch,
             clientSecret: config.clientSecret,
             dpop: config.dpop,
         };
         this.auth = new BackendAuthModule(authConfig);
+        this.publicClientId = publicId(config.clientId);
+    }
+
+    /** What `JSON.stringify()` and `console.log()` show: public values, and never an API key, a secret, a key or a token. */
+    toJSON(): Record<string, unknown> {
+        return {
+            baseUrl: this.baseUrl,
+            orgId: this.address.orgId,
+            clientId: this.publicClientId,
+        };
+    }
+
+    /** @internal */
+    [INSPECT](): string {
+        return debugText('LumoAuthBackend', this.toJSON());
     }
 
     /**

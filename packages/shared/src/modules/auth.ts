@@ -1,8 +1,11 @@
+import { serverFetch } from '../utils/redirect';
+import { INSPECT, debugText, publicId } from '../utils/debug';
 import { generateCodeVerifier, generateCodeChallenge, generateState } from '../utils/pkce';
-import { LumoAuthApiError, LumoAuthConfigError, LumoAuthError, LumoAuthNetworkError, LumoAuthValidationError } from '../errors';
+import { LumoAuthApiError, LumoAuthConfigError, LumoAuthError, LumoAuthNetworkError, LumoAuthValidationError, retryAfterSeconds } from '../errors';
 import { LumoAuthAddress, type RouteName } from '../routes';
 import { TOKEN_TYPES, type TokenType } from './delegation';
 import { authorizedFetch, fetchWithDpop, type DpopProofProvider } from '../utils/dpop';
+import { traceFetch, type TraceparentProvider } from '../utils/trace';
 import {
     authorizationDetailsClaim,
     authorizationDetailsParameter,
@@ -78,6 +81,36 @@ const LOOPBACK_TOKEN_ENDPOINT_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
 
 // ─── Types ────────────────────────────────────────────────────────────
 
+/**
+ * Transaction tokens (draft-ietf-oauth-transaction-tokens): a signed token
+ * that lasts 300 seconds and carries the user, the scope and the purpose of
+ * one request to the internal services behind an entry service.
+ */
+export const TRANSACTION_TOKEN = {
+    /** `requested_token_type` of the request and `issued_token_type` of the answer. */
+    TOKEN_TYPE: 'urn:ietf:params:oauth:token-type:txn_token',
+    /** The `typ` header of a transaction token. */
+    TYP: 'txn_token+jwt',
+    /** The audience of a transaction token is the organization's issuer followed by this suffix. */
+    AUDIENCE_SUFFIX: '/txn',
+} as const;
+
+/**
+ * Cross App Access with the Identity Assertion Authorization Grant (ID-JAG,
+ * draft-ietf-oauth-identity-assertion-authz-grant).
+ */
+export const IDENTITY_ASSERTION = {
+    /** `requested_token_type` of the request and `issued_token_type` of the answer. */
+    TOKEN_TYPE: 'urn:ietf:params:oauth:token-type:id-jag',
+    /** The `typ` header of an assertion. */
+    ASSERTION_TYPE: 'oauth-id-jag+jwt',
+    /** `grant_type` of the redemption (RFC 7523). */
+    GRANT_TYPE: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+    /** What an authorization server lists in `authorization_grant_profiles_supported` when it accepts assertions. */
+    GRANT_PROFILE: 'urn:ietf:params:oauth:grant-profile:id-jag',
+} as const;
+
+
 export interface AuthModuleConfig {
     /** Base URL of the LumoAuth instance (e.g. "https://app.lumoauth.dev"). Not used with `customDomain`. */
     baseUrl?: string;
@@ -93,6 +126,12 @@ export interface AuthModuleConfig {
     clientId: string;
     /** Custom fetch implementation */
     fetch?: typeof globalThis.fetch;
+    /**
+     * Send a W3C `traceparent` header with every request to LumoAuth, for
+     * server-side code: `true`, or a function that returns the
+     * `traceparent` of the caller's current work. Leave it out in a browser.
+     */
+    traceparent?: boolean | TraceparentProvider;
     /**
      * DPoP proof signer (RFC 9449), for example `await WebCryptoDpopSigner.create(pem)`.
      * When set, every request to the token endpoint and to the PAR endpoint
@@ -588,6 +627,93 @@ function externalTokenEndpoint(url: unknown): string {
 }
 
 /**
+ * The answer of {@link AuthModule.requestTransactionToken}. `token` is the
+ * transaction token (a JWT with `typ` `txn_token+jwt`). It is not an access
+ * token: pass it to your internal services in the `Txn-Token` header, never
+ * in `Authorization`. Node's `console.log` shows it as `[redacted]`.
+ */
+export interface TransactionToken {
+    /** The transaction token. */
+    token: string;
+    /** Seconds until the token expires, or `null` when the answer names none. */
+    expiresIn: number | null;
+    /** Always `TRANSACTION_TOKEN.TOKEN_TYPE`. */
+    issuedTokenType: string;
+}
+
+/** Options of {@link AuthModule.requestTransactionToken}. */
+export interface RequestTransactionTokenOptions {
+    /** What the request is for: 1 to 64 printable ASCII characters without a space, for example `schedule-meeting`. */
+    purpose?: string;
+    /**
+     * Narrows the scope of the transaction token: a list, or one
+     * space-separated string. Without it the token carries the scope of the
+     * subject token.
+     */
+    scopes?: string | readonly string[];
+    /** RFC 8693 type of the subject token: access token (default), ID token or JWT. */
+    subjectTokenType?: TokenType;
+    /** How the client authenticates. Default: the client's own method. */
+    clientAuth?: ClientAuthentication;
+    /** A DPoP signer for a subject token that is DPoP-bound. */
+    dpop?: DpopProofProvider;
+}
+
+/**
+ * The answer of {@link AuthModule.requestIdentityAssertion}. `assertion` is
+ * a grant (a JWT with `typ` `oauth-id-jag+jwt`) for one authorization
+ * server. It works once and lasts five minutes: present it there with
+ * `redeemIdentityAssertion()`. Node's `console.log` shows it as `[redacted]`.
+ */
+export interface IdentityAssertion {
+    /** The assertion. */
+    assertion: string;
+    /** Seconds until the assertion expires, or `null` when the answer names none. */
+    expiresIn: number | null;
+    /** The scopes of the assertion, or `null` when the answer names none. */
+    scope: string | null;
+    /** The authorization server that the assertion is for, as the caller gave it. */
+    audience: string;
+}
+
+/** Options of {@link AuthModule.requestIdentityAssertion}. */
+export interface RequestIdentityAssertionOptions {
+    /** The scopes to ask for at the other application: a list, or one space-separated string. */
+    scopes?: string | readonly string[];
+    /** The one API or MCP server of the other application that the token is for (RFC 8707). */
+    resource?: string;
+    /** How the application authenticates. Default: the client's own method. */
+    clientAuth?: ClientAuthentication;
+}
+
+/** Options of {@link AuthModule.redeemIdentityAssertion}. */
+export interface RedeemIdentityAssertionOptions {
+    /** Narrows the scope of the access token: a list, or one space-separated string. */
+    scopes?: string | readonly string[];
+    /** How the application authenticates at this organization. Default: the client's own method. */
+    clientAuth?: ClientAuthentication;
+    /**
+     * `true` for the client's DPoP signer, or a signer for this call: the
+     * request carries a proof, and the access token is bound to the key.
+     * Default: the client's signer when it has one.
+     */
+    dpop?: boolean | DpopProofProvider;
+}
+
+/** A result object whose secret member prints as `[redacted]` in Node's `console.log` and `util.inspect`. */
+function redacting<T extends object>(result: T, secret: keyof T): T {
+    Object.defineProperty(result, Symbol.for('nodejs.util.inspect.custom'), {
+        value: () => ({ ...result, [secret]: '[redacted]' }),
+        enumerable: false,
+    });
+    return result;
+}
+
+function wholeSeconds(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : null;
+}
+
+/**
  * The result object of a grant request. In Node, `console.log` and
  * `util.inspect` print the grant as `[redacted]`, so that a debug line does
  * not put a credential in a log. `JSON.stringify` and a spread keep it.
@@ -653,8 +779,33 @@ export class AuthModule {
     constructor(config: AuthModuleConfig) {
         this.address = new LumoAuthAddress(config).required();
         this.clientId = config.clientId;
-        this.fetchFn = config.fetch ?? globalThis.fetch.bind(globalThis);
+        // Outside a browser page, a redirect to another origin is an error: a
+        // token request holds a client secret, an assertion or a DPoP proof.
+        this.fetchFn = serverFetch(config.fetch);
+        if (config.traceparent) {
+            // Only LumoAuth gets the header: the token endpoint of another
+            // authorization server (a workload grant) gets none.
+            this.fetchFn = traceFetch(this.fetchFn, {
+                traceparentProvider: typeof config.traceparent === 'function' ? config.traceparent : undefined,
+                origin: this.address.baseUrl,
+            });
+        }
         this.dpop = config.dpop;
+    }
+
+    /** What `JSON.stringify()` and `console.log()` show: public values, and never a secret, a key or a token. */
+    toJSON(): Record<string, unknown> {
+        return {
+            baseUrl: this.address.baseUrl,
+            orgId: this.address.orgId,
+            clientId: publicId(this.clientId),
+            dpop: this.dpop !== undefined,
+        };
+    }
+
+    /** @internal */
+    [INSPECT](): string {
+        return debugText('AuthModule', this.toJSON());
     }
 
     /** Absolute URL for an org-scoped route from the shared registry. */
@@ -1001,7 +1152,7 @@ export class AuthModule {
         }
         checkClientAuthentication(clientAuth, this.clientId, caller);
         // Built for every attempt: a DPoP nonce retry needs a new client assertion.
-        return this.postForm<TokenResponse>(
+        const answer = await this.postForm<TokenResponse>(
             this.routeUrl('oauth.token'),
             async () => {
                 const attempt = new URLSearchParams(body);
@@ -1014,6 +1165,7 @@ export class AuthModule {
             {},
             { dpop: true },
         );
+        return AuthModule.withAccessToken(answer);
     }
 
     // ── Signed request objects (JAR, RFC 9101) ───────────────────────
@@ -1416,6 +1568,227 @@ export class AuthModule {
         });
     }
 
+    // ── Transaction tokens ───────────────────────────────────────────
+
+    /**
+     * Exchange the token of an incoming request for a transaction token: a
+     * signed token that lasts 300 seconds and carries the user, the scope
+     * and the purpose to the internal services behind your entry service.
+     * An internal service checks it with `verifyTransactionToken()` of
+     * `@lumoauth/agent`.
+     *
+     * The organization switches transaction tokens on in its settings. While
+     * they are off, LumoAuth refuses the request with `invalid_request`.
+     *
+     * ```ts
+     * const txn = await lumo.auth.requestTransactionToken(userAccessToken, {
+     *   purpose: 'schedule-meeting',
+     *   scopes: ['calendar:read'],
+     * });
+     * await fetch(internalUrl, { headers: { 'Txn-Token': txn.token } });
+     * ```
+     *
+     * @param subjectToken The token of the incoming request.
+     * @throws {LumoAuthValidationError} before any request for an empty
+     *   subject token, a refresh token as the subject or a purpose that is
+     *   not 1 to 64 printable ASCII characters without a space; and for an
+     *   answer that holds no transaction token.
+     */
+    async requestTransactionToken(
+        subjectToken: string,
+        options: RequestTransactionTokenOptions = {},
+    ): Promise<TransactionToken> {
+        if (typeof subjectToken !== 'string' || subjectToken === '') {
+            throw new LumoAuthValidationError('subjectToken is required: the token of the incoming request', [{ field: 'subjectToken' }]);
+        }
+        const subjectTokenType = options?.subjectTokenType ?? TOKEN_TYPES.ACCESS_TOKEN;
+        if (subjectTokenType === TOKEN_TYPES.REFRESH_TOKEN) {
+            throw new LumoAuthValidationError('A refresh token cannot be the subject of a transaction token.', [
+                { field: 'subjectTokenType' },
+            ]);
+        }
+        const purpose = options?.purpose;
+        if (purpose !== undefined && purpose !== null && (typeof purpose !== 'string' || !/^[\x21-\x7e]{1,64}$/.test(purpose))) {
+            throw new LumoAuthValidationError('purpose must be 1 to 64 printable ASCII characters without a space.', [
+                { field: 'purpose' },
+            ]);
+        }
+        const scope = grantScope(options?.scopes);
+        const clientAuth = options?.clientAuth ?? this.defaultClientAuthentication();
+
+        const what = 'Transaction token request';
+        const res = await this.sendForm(
+            this.routeUrl('oauth.token'),
+            async () => {
+                const body = new URLSearchParams({
+                    grant_type: TOKEN_EXCHANGE_GRANT,
+                    subject_token: subjectToken,
+                    subject_token_type: subjectTokenType,
+                    requested_token_type: TRANSACTION_TOKEN.TOKEN_TYPE,
+                });
+                if (typeof purpose === 'string') body.set('purpose', purpose);
+                // `scope` is the only member of azd.
+                if (scope) body.set('azd', JSON.stringify({ scope }));
+                const headers: Record<string, string> = {};
+                await this.applyClientAuth(clientAuth, this.clientId, body, headers, 'requestTransactionToken');
+                return { body, headers };
+            },
+            what,
+            { dpop: options?.dpop ?? false },
+        );
+        const answer = await readJsonBody(res);
+        if (!res.ok) throw oauthErrorFromResponse(res.status, answer, what, 'TOKEN_ERROR', res.headers);
+        const token = answer.access_token;
+        if (typeof token !== 'string' || token === '' || answer.issued_token_type !== TRANSACTION_TOKEN.TOKEN_TYPE) {
+            // The answer may hold a token: it is not put in the error.
+            throw new LumoAuthValidationError(
+                `Unexpected answer to a transaction token request: no token of type ${TRANSACTION_TOKEN.TOKEN_TYPE}`,
+                [{ field: typeof token !== 'string' || token === '' ? 'access_token' : 'issued_token_type' }],
+            );
+        }
+        return redacting<TransactionToken>(
+            { token, expiresIn: wholeSeconds(answer.expires_in), issuedTokenType: TRANSACTION_TOKEN.TOKEN_TYPE },
+            'token',
+        );
+    }
+
+    // ── Cross App Access (ID-JAG) ────────────────────────────────────
+
+    /** A client credential for an ID-JAG call, or a configuration error before any request. */
+    private identityAssertionClientAuth(given: ClientAuthentication | undefined, caller: string): ClientAuthentication {
+        const clientAuth = given ?? this.defaultClientAuthentication();
+        if (!clientAuth || clientAuth.method === 'none') {
+            throw new LumoAuthConfigError(
+                `${caller}() needs a client credential: configure the client secret of the application, or pass clientAuth.`,
+            );
+        }
+        return clientAuth;
+    }
+
+    /**
+     * Exchange the user's ID token for an identity assertion (ID-JAG) that
+     * names the authorization server of another application. The other
+     * application's authorization server gives an access token for it, with
+     * no second consent screen ({@link redeemIdentityAssertion} when that
+     * server is LumoAuth).
+     *
+     * ```ts
+     * const jag = await lumo.auth.requestIdentityAssertion(idToken, 'https://auth.wiki-app.example.com', {
+     *   scopes: ['mcp:read'],
+     * });
+     * ```
+     *
+     * @param idToken The ID token of the signed-in user.
+     * @param audience The issuer of the other authorization server, exactly
+     *   as its discovery document publishes it (a trailing slash counts).
+     * @throws {LumoAuthValidationError} before any request for an empty ID
+     *   token or audience, and for an answer that holds no assertion.
+     * @throws {LumoAuthConfigError} before any request when the client has no credential.
+     * @throws {LumoAuthApiError} when LumoAuth refuses (`invalid_target`, `invalid_scope`, `invalid_grant`).
+     */
+    async requestIdentityAssertion(
+        idToken: string,
+        audience: string,
+        options: RequestIdentityAssertionOptions = {},
+    ): Promise<IdentityAssertion> {
+        if (typeof idToken !== 'string' || idToken === '') {
+            throw new LumoAuthValidationError("idToken is required: the user's ID token", [{ field: 'idToken' }]);
+        }
+        if (typeof audience !== 'string' || audience === '') {
+            throw new LumoAuthValidationError('audience is required: the issuer of the other authorization server', [
+                { field: 'audience' },
+            ]);
+        }
+        const resource = options?.resource;
+        if (resource !== undefined && resource !== null && (typeof resource !== 'string' || resource === '')) {
+            throw new LumoAuthValidationError('resource must be a non-empty string.', [{ field: 'resource' }]);
+        }
+        const clientAuth = this.identityAssertionClientAuth(options?.clientAuth, 'requestIdentityAssertion');
+        const scope = grantScope(options?.scopes);
+
+        const what = 'Identity assertion request';
+        const res = await this.sendForm(
+            this.routeUrl('oauth.token'),
+            async () => {
+                const body = new URLSearchParams({
+                    grant_type: TOKEN_EXCHANGE_GRANT,
+                    requested_token_type: IDENTITY_ASSERTION.TOKEN_TYPE,
+                    subject_token: idToken,
+                    subject_token_type: TOKEN_TYPES.ID_TOKEN,
+                    // As given: no trimming, and the trailing slash is kept.
+                    audience,
+                });
+                if (scope) body.set('scope', scope);
+                if (typeof resource === 'string') body.set('resource', resource);
+                const headers: Record<string, string> = {};
+                await this.applyClientAuth(clientAuth, this.clientId, body, headers, 'requestIdentityAssertion');
+                return { body, headers };
+            },
+            what,
+            {},
+        );
+        const answer = await readJsonBody(res);
+        if (!res.ok) throw oauthErrorFromResponse(res.status, answer, what, 'TOKEN_ERROR', res.headers);
+        const assertion = answer.access_token;
+        if (typeof assertion !== 'string' || assertion === '' || answer.issued_token_type !== IDENTITY_ASSERTION.TOKEN_TYPE) {
+            throw new LumoAuthValidationError(
+                `Unexpected answer to an identity assertion request: no assertion of type ${IDENTITY_ASSERTION.TOKEN_TYPE}`,
+                [{ field: typeof assertion !== 'string' || assertion === '' ? 'access_token' : 'issued_token_type' }],
+            );
+        }
+        return redacting<IdentityAssertion>(
+            {
+                assertion,
+                expiresIn: wholeSeconds(answer.expires_in),
+                scope: typeof answer.scope === 'string' ? answer.scope : null,
+                audience,
+            },
+            'assertion',
+        );
+    }
+
+    /**
+     * Present an identity assertion (ID-JAG) at the token endpoint of the
+     * organization that this client is configured for, and get an access
+     * token. The application authenticates with its own credential at this
+     * organization. The assertion carries the resource and the audience, so
+     * the call sends neither.
+     *
+     * An assertion works once: the call is never repeated after a refusal.
+     * The answer never holds a refresh token. When the access token
+     * expires, request a new assertion and redeem it.
+     *
+     * @param assertion The assertion: the string, or the result of {@link requestIdentityAssertion}.
+     * @throws {LumoAuthValidationError} before any request for an empty assertion.
+     * @throws {LumoAuthConfigError} before any request when the client has no credential.
+     * @throws {LumoAuthApiError} when LumoAuth refuses, for example `invalid_grant` for a used or expired assertion.
+     */
+    async redeemIdentityAssertion(
+        assertion: string | IdentityAssertion,
+        options: RedeemIdentityAssertionOptions = {},
+    ): Promise<TokenResponse> {
+        const value = typeof assertion === 'object' && assertion !== null ? assertion.assertion : assertion;
+        if (typeof value !== 'string' || value === '') {
+            throw new LumoAuthValidationError('assertion is required: the identity assertion (ID-JAG)', [{ field: 'assertion' }]);
+        }
+        const clientAuth = this.identityAssertionClientAuth(options?.clientAuth, 'redeemIdentityAssertion');
+        const scope = grantScope(options?.scopes);
+        return this.postForm<TokenResponse>(
+            this.routeUrl('oauth.token'),
+            async () => {
+                const body = new URLSearchParams({ grant_type: IDENTITY_ASSERTION.GRANT_TYPE, assertion: value });
+                if (scope) body.set('scope', scope);
+                const headers: Record<string, string> = {};
+                await this.applyClientAuth(clientAuth, this.clientId, body, headers, 'redeemIdentityAssertion');
+                return { body, headers };
+            },
+            'Identity assertion redemption',
+            'TOKEN_ERROR',
+            {},
+            { dpop: options?.dpop ?? true },
+        );
+    }
+
     /**
      * How the client authenticates when a call names no `clientAuth`. In
      * this module, a public client: `client_id` only. `@lumoauth/backend`
@@ -1507,13 +1880,21 @@ export class AuthModule {
     async getUserInfo(accessToken: string, options: { tokenType?: string | null } = {}): Promise<UserInfo> {
         // A DPoP-bound token travels with the DPoP scheme and a proof (`ath`).
         const call = authorizedFetch({ accessToken, tokenType: options.tokenType, dpop: this.dpop, fetch: this.fetchFn });
-        const res = await call(this.routeUrl('oauth.userinfo'), { headers: { Accept: 'application/json' } });
+        let res: Response;
+        try {
+            res = await call(this.routeUrl('oauth.userinfo'), { headers: { Accept: 'application/json' } });
+        } catch (error) {
+            if (error instanceof LumoAuthError) throw error;
+            throw new LumoAuthNetworkError(`UserInfo request failed: ${error instanceof Error ? error.message : String(error)}`, error);
+        }
 
         if (!res.ok) {
             throw new LumoAuthApiError(
                 `UserInfo request failed: ${res.status}`,
                 'USERINFO_ERROR',
-                res.status
+                res.status,
+                undefined,
+                res.status === 429 || res.status >= 500 ? retryAfterSeconds(res.headers) : undefined,
             );
         }
 
@@ -1707,7 +2088,18 @@ export class AuthModule {
     // ── Internal ─────────────────────────────────────────────────────
 
     protected async postTokenRequest(body: URLSearchParams): Promise<TokenResponse> {
-        return this.postForm<TokenResponse>(this.routeUrl('oauth.token'), body, 'Token request', 'TOKEN_ERROR', {}, { dpop: true });
+        return AuthModule.withAccessToken(
+            await this.postForm<TokenResponse>(this.routeUrl('oauth.token'), body, 'Token request', 'TOKEN_ERROR', {}, { dpop: true }),
+        );
+    }
+
+    /** A token answer without an access token is an error: no session is made or renewed from it. */
+    private static withAccessToken(answer: TokenResponse): TokenResponse {
+        const token: unknown = (answer as Partial<TokenResponse> | null)?.access_token;
+        if (typeof token !== 'string' || token === '') {
+            throw new LumoAuthValidationError('The answer of the token endpoint has no access_token.', []);
+        }
+        return answer;
     }
 
     /**

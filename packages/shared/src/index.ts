@@ -21,17 +21,49 @@ export {
     type UsageReport,
     type UsageReportResult,
     type RegisterAgentRequest,
+    // Enrollment by code.
+    type EnrollmentCapability,
+    type EnrollmentCapabilityRisk,
+    type StartEnrollmentRequest,
+    type EnrollmentStart,
+    type EnrollmentCodeInfo,
+    type EnrolledAgent,
+    type EnrollmentPoll,
 } from './modules/agent';
+
+// ─── Tool-call receipts ───────────────────────────────────────────────
+export {
+    argumentsSha256,
+    callCanonicalJson,
+    callDigest,
+    canonicalArgumentsJson,
+    toolCallReceipt,
+    TOOL_CALL_RECEIPTS_PER_REQUEST,
+    type ToolCallReceipt,
+    type ToolCallReceiptInput,
+    type ToolCallDecision,
+    type ToolCallOutcome,
+} from './utils/tool-calls';
+
+// ─── Usage tracking ───────────────────────────────────────────────────
+export { UsageTracker, tokensFromUsage, type TrackedUsage, type UsageTrackerOptions } from './utils/usage';
 export {
     ApprovalsModule,
     type RequireApprovalRequest,
     type ApprovalResult,
+    type ApprovedResult,
+    type ApprovalStatus,
     type ApprovalImpact,
     type ApprovalWaitOptions,
     type ApprovalRequestResult,
+    type ApprovalAuthorizationDetails,
+    type RedeemApprovalRequest,
+    type ApprovalRedemption,
     type ApprovalDelivery,
     type CreateApprovalRequest,
+    type RequestAndWaitApprovalRequest,
 } from './modules/approvals';
+export { CALL_NAME_MAX_LENGTH, type CallToApprove } from './modules/redemption';
 export {
     DelegationModule,
     MAX_DELEGATION_DEPTH,
@@ -52,6 +84,8 @@ export {
     type RequestPermissionOptions,
     type JitPermissionResult,
     type EvaluateTaskOptions,
+    type RedeemJitGrantRequest,
+    type JitRedemption,
 } from './modules/jit';
 export {
     McpModule,
@@ -121,6 +155,15 @@ export {
     type WorkloadGrant,
     type RequestWorkloadGrantOptions,
     type RedeemWorkloadGrantOptions,
+    // Transaction tokens (draft-ietf-oauth-transaction-tokens).
+    TRANSACTION_TOKEN,
+    type TransactionToken,
+    type RequestTransactionTokenOptions,
+    // Cross App Access (ID-JAG).
+    IDENTITY_ASSERTION,
+    type IdentityAssertion,
+    type RequestIdentityAssertionOptions,
+    type RedeemIdentityAssertionOptions,
 } from './modules/auth';
 
 // ─── OAuth request building ───────────────────────────────────────────
@@ -274,6 +317,8 @@ export {
     LumoAuthApprovalNotDeliveredError,
     type ApprovalNotDeliveredReason,
     LumoAuthBudgetExceededError,
+    LumoAuthLimitExceededError,
+    LumoAuthTooManyPendingApprovalsError,
     // The contract's error-answer rules, for SDK code that reads an answer
     // without HttpClient (token and attestation endpoints).
     errorBodyCode,
@@ -282,7 +327,13 @@ export {
 } from './errors';
 
 // ─── Utilities ────────────────────────────────────────────────────────
-export { PermissionCache, type CacheOptions } from './utils/cache';
+export {
+    PermissionCache,
+    permissionCacheOptions,
+    PERMISSION_CACHE_MAX_TTL_MS,
+    PERMISSION_CACHE_MAX_ENTRIES,
+    type CacheOptions,
+} from './utils/cache';
 
 // ─── DPoP (RFC 9449) transport ────────────────────────────────────────
 // The proof signer lives in @lumoauth/agent (node:crypto). These are the
@@ -315,6 +366,27 @@ export {
     type SignOutConfirmationPage,
 } from './utils/sign-out';
 
+// ─── W3C Trace Context ────────────────────────────────────────────────
+// `traceparent` on the requests of a server-side client. Browser code does
+// not wrap its fetch and sends none.
+export {
+    newTraceparent,
+    isValidTraceparent,
+    traceIdOf,
+    traceFetch,
+    pinTrace,
+    resolveTraceparent,
+    traceparentFromOpenTelemetry,
+    TRACEPARENT_HEADER,
+    type TraceparentProvider,
+    type TraceFetchOptions,
+} from './utils/trace';
+export { INSPECT, debugText, publicId } from './utils/debug';
+export { MAX_REDIRECTS, sameOriginRedirects, serverFetch } from './utils/redirect';
+
+// ─── Environment names ────────────────────────────────────────────────
+export { readEnv, pickEnv, firstSet, envFlag } from './utils/env';
+
 // ─── HTTP ─────────────────────────────────────────────────────────────
 // Exported so @lumoauth/client and @lumoauth/backend can construct the
 // modules above against their own credential model.
@@ -328,3 +400,17 @@ export {
     type HttpRequestOptions,
     type CredentialSource,
 } from './utils/http';
+
+// What an application's caller gets when a request to LumoAuth failed
+// (sdk-contract/vectors/upstream-failure.json).
+export {
+    lumoAuthFailureAnswer,
+    logLumoAuthFailure,
+    tokenRequestFailureAnswer,
+    refusedByInvalidGrant,
+    withoutCredentials,
+    type LumoAuthFailureAnswer,
+    type LumoAuthFailureOptions,
+    type LumoAuthFailureLogger,
+    type LumoAuthCredentialOwner,
+} from './utils/upstream-failure';

@@ -1,4 +1,4 @@
-import { LumoAuthAddress, checkAuthorizationDetails, normalizeCustomDomain, signOutAllowedOrigins, type AuthorizationDetail, type ClientAuthentication, type DpopProofProvider, type JwsPrivateKey } from '@lumoauth/shared';
+import { LumoAuthAddress, checkAuthorizationDetails, normalizeCustomDomain, pickEnv, signOutAllowedOrigins, type AuthorizationDetail, type ClientAuthentication, type DpopProofProvider, type JwsPrivateKey } from '@lumoauth/shared';
 import { DEFAULT_DOMAIN } from './defaults';
 import { checkAllowedLoginParams, checkSignInParams, type LoginLinkParam, type SignInParams } from './authorization-params';
 
@@ -254,13 +254,20 @@ export function resolveConfig(overrides: Partial<LumoAuthNextConfig> = {}): Lumo
         // A custom domain wins over the region's base URL.
         domain:
             customDomain ??
-            (overrides.domain || env.NEXT_PUBLIC_LUMOAUTH_DOMAIN || DEFAULT_DOMAIN).replace(/\/+$/, ''),
+            (overrides.domain || pickEnv('NEXT_PUBLIC_LUMOAUTH_URL', env.NEXT_PUBLIC_LUMOAUTH_URL, ['NEXT_PUBLIC_LUMOAUTH_DOMAIN', env.NEXT_PUBLIC_LUMOAUTH_DOMAIN]) || DEFAULT_DOMAIN).replace(/\/+$/, ''),
         customDomain,
         orgId: overrides.orgId || env.NEXT_PUBLIC_LUMOAUTH_ORG_ID || '',
         clientId: overrides.clientId || env.NEXT_PUBLIC_LUMOAUTH_CLIENT_ID || '',
-        clientSecret: overrides.clientSecret || env.LUMOAUTH_CLIENT_SECRET || undefined,
+        clientSecret: overrides.clientSecret || pickEnv('LUMOAUTH_CLIENT_SECRET', env.LUMOAUTH_CLIENT_SECRET, ['LUMO_CLIENT_SECRET', env.LUMO_CLIENT_SECRET]),
         secret: overrides.secret || env.LUMOAUTH_SECRET || '',
-        redirectUri: overrides.redirectUri || env.NEXT_PUBLIC_REDIRECT_URI || undefined,
+        // Literal accesses, so that Next.js can put the public value in a
+        // bundle. NEXT_PUBLIC_REDIRECT_URI is the earlier name.
+        redirectUri:
+            overrides.redirectUri ||
+            pickEnv('NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI', process.env.NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI, [
+                'NEXT_PUBLIC_REDIRECT_URI',
+                process.env.NEXT_PUBLIC_REDIRECT_URI,
+            ]),
         afterSignOutUrl: overrides.afterSignOutUrl ?? '/',
         signOutAllowedOrigins: signOutAllowedOrigins(overrides.signOutAllowedOrigins, '@lumoauth/nextjs: signOutAllowedOrigins'),
         signInErrorUrl: overrides.signInErrorUrl,
@@ -304,7 +311,7 @@ export function resolveConfig(overrides: Partial<LumoAuthNextConfig> = {}): Lumo
         throw new Error(
             `@lumoauth/nextjs is missing required config: ${missing.map(([, name]) => name).join(', ')}. ` +
                 'Set NEXT_PUBLIC_LUMOAUTH_ORG_ID, NEXT_PUBLIC_LUMOAUTH_CLIENT_ID and LUMOAUTH_SECRET ' +
-                '(NEXT_PUBLIC_LUMOAUTH_DOMAIN only for the EU region: https://eu.app.lumoauth.dev), ' +
+                '(NEXT_PUBLIC_LUMOAUTH_URL only for the EU region: https://eu.app.lumoauth.dev), ' +
                 'or pass them to createRouteHandler({ ... }).',
         );
     }
@@ -313,10 +320,55 @@ export function resolveConfig(overrides: Partial<LumoAuthNextConfig> = {}): Lumo
     }
     if (cfg.redirectUri && !isAbsoluteHttpUrl(cfg.redirectUri)) {
         throw new Error(
-            `@lumoauth/nextjs: NEXT_PUBLIC_REDIRECT_URI must be an absolute URL such as ` +
+            `@lumoauth/nextjs: NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI must be an absolute URL such as ` +
                 `https://app.example.com/api/auth/callback. Leave it unset to use the address of each request.`,
         );
     }
+    return withSafeDebugForm(cfg);
+}
+
+/** The members of a resolved config that a log may show. Every other member is a secret, a key or a function. */
+const PUBLIC_MEMBERS: ReadonlyArray<keyof LumoAuthNextConfig> = [
+    'domain',
+    'customDomain',
+    'orgId',
+    'clientId',
+    'redirectUri',
+    'afterSignOutUrl',
+    'afterSignInUrl',
+    'signInErrorUrl',
+    'signOutAllowedOrigins',
+    'scope',
+    'allowedLoginParams',
+    'sessionMaxAge',
+    'sessionRoute',
+    'usePar',
+    'responseMode',
+    'clientKeyId',
+];
+
+/**
+ * Give the config its debug form: `JSON.stringify(config)` and
+ * `console.log(config)` show the public members and the names of the others,
+ * and never the session secret, the client secret or a private key. The
+ * members themselves stay as they are, also for `{ ...config }`.
+ */
+function withSafeDebugForm(cfg: LumoAuthNextConfig): LumoAuthNextConfig {
+    const summary = (): Record<string, unknown> => {
+        const out: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(cfg)) {
+            if (value === undefined) continue;
+            out[key] = (PUBLIC_MEMBERS as readonly string[]).includes(key) ? value : '[redacted]';
+        }
+        return out;
+    };
+    Object.defineProperty(cfg, 'toJSON', { value: summary, enumerable: false, configurable: true, writable: true });
+    Object.defineProperty(cfg, Symbol.for('nodejs.util.inspect.custom'), {
+        value: () => `LumoAuthNextConfig ${JSON.stringify(summary())}`,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+    });
     return cfg;
 }
 
@@ -328,7 +380,6 @@ export function addressOf(cfg: LumoAuthNextConfig): LumoAuthAddress {
     return new LumoAuthAddress({ baseUrl: cfg.domain, orgId: cfg.orgId, customDomain: cfg.customDomain });
 }
 
-// Not URL.canParse(): it needs Node 18.17, and the package supports Node 18.0.
 function isAbsoluteHttpUrl(value: string): boolean {
     try {
         const { protocol } = new URL(value);

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { LumoAuthApprovalNotDeliveredError } from '@lumoauth/client';
-import { agentClient, lumoError, personMay } from '@/lib/lumo';
+import { LumoAuthApprovalNotDeliveredError } from '@lumoauth/agent';
+import { agent, lumoError, personMay } from '@/lib/lumo';
 import { requirePerson } from '@/lib/session';
 
 /** The permission that lets a person approve a wire. Administrators have it; add it to a role for other people. */
@@ -21,9 +21,15 @@ function readWire(body: unknown): { amount: number; vendor: string } | null {
  * The agent wants to do something that cannot be undone (a wire transfer), so
  * the signed-in person must approve it on their phone first.
  *
- * `agent.requireApproval()` sends the description to the phone, waits for the
- * answer or the timeout, and returns the status. When the person has no phone
- * enrolled, it throws LumoAuthApprovalNotDeliveredError (never "approved").
+ * `agent.approvals.requestAndWait()` sends the description to the phone, waits
+ * for the answer or the timeout, and returns the outcome. `approved` is true
+ * only for an approval. When the person has no phone enrolled, the call
+ * throws LumoAuthApprovalNotDeliveredError (never "approved").
+ *
+ * In code that needs no answer for the page, `agent.approvals.require()` is
+ * shorter: it returns only for an approval and throws for everything else.
+ * It also redeems one use of the approval before it returns, so the action
+ * that follows runs once.
  */
 export async function POST(request: Request) {
   const person = await requirePerson(request);
@@ -45,7 +51,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'not_an_approver', permission: APPROVE_PERMISSION }, { status: 403 });
     }
 
-    approval = await agentClient.agent.requireApproval({
+    approval = await agent.approvals.requestAndWait({
       // A new ID for each request: one approval counts for one wire.
       taskId: `wire-${randomUUID()}`,
       reason: description,
@@ -64,7 +70,9 @@ export async function POST(request: Request) {
     return lumoError(err);
   }
 
-  if (approval.status !== 'approved') {
+  // Only `approved: true` lets the wire through: a denial, a timeout and an
+  // answer that is still pending all stop here.
+  if (approval.approved !== true) {
     return NextResponse.json(
       { error: 'denied', status: approval.status, reason: approval.reason },
       { status: 403 },
@@ -73,7 +81,10 @@ export async function POST(request: Request) {
 
   // Do the approved action here, on the server, with the values of `wire`.
   // `approval.token` proves this one approval to your own services. It stays
-  // on the server: do not add it to the answer.
+  // on the server: do not add it to the answer, and do not send the whole
+  // `approval` object. The answer names its members one by one.
+  // When the action must run once only, call
+  // `await agent.approvals.redeem(approval.token)` right before it.
   return NextResponse.json({
     ok: true,
     description,

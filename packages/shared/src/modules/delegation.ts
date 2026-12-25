@@ -1,3 +1,5 @@
+import { serverFetch } from '../utils/redirect';
+import { INSPECT, debugText, publicId } from '../utils/debug';
 import {
     LumoAuthApiError,
     LumoAuthConfigError,
@@ -242,7 +244,7 @@ export class DelegationModule {
         this.clientId = config.clientId;
         this.clientSecret = config.clientSecret ?? '';
         this.agentToken = config.agentToken;
-        this.fetchFn = config.fetch ?? globalThis.fetch.bind(globalThis);
+        this.fetchFn = serverFetch(config.fetch);
         this.dpop = config.dpop;
         this.application = config.application?.clientId
             ? { ...config.application, redirectUri: config.application.redirectUri ?? config.redirectUri }
@@ -263,6 +265,23 @@ export class DelegationModule {
         if (this.clientAuthentication === 'private_key_jwt' && typeof this.clientAssertion !== 'function') {
             throw new LumoAuthConfigError("clientAuthentication 'private_key_jwt' needs clientAssertion, a function that returns a client assertion.");
         }
+    }
+
+    /** What `JSON.stringify()` and `console.log()` show: public values, and never a secret, a key or a token. */
+    toJSON(): Record<string, unknown> {
+        return {
+            baseUrl: this.address.baseUrl,
+            orgId: this.address.orgId,
+            clientId: publicId(this.clientId),
+            clientAuthentication: this.clientAuthentication,
+            sessions: this.userTokens.size,
+            dpop: this.dpop !== undefined,
+        };
+    }
+
+    /** @internal */
+    [INSPECT](): string {
+        return debugText('DelegationModule', this.toJSON());
     }
 
     // ── Step 1: user consent flow ─────────────────────────────────────
@@ -417,14 +436,17 @@ export class DelegationModule {
         endpoint: string,
         options: { body?: unknown; headers?: Record<string, string> } = {},
     ): Promise<Response> {
+        // Two forms: a full `https://` URL of the API that the delegated
+        // token is for, or a path of LumoAuth that starts with "/". Any other
+        // text is refused before a token is read: appended to the base URL,
+        // `@other.example/x` would send the token to another host.
+        // On a custom domain, give the path without the `/orgs/{orgId}`
+        // segment. A path with this organization's own segment loses it.
+        const url = absoluteHttpUrl(endpoint) ?? this.address.requestUrl(endpoint);
+
         let token = this.delegatedTokens.get(sessionId);
         if (!token) token = await this.exchange(sessionId);
 
-        // On a custom domain, give the path without the `/orgs/{orgId}`
-        // segment. A path with this organization's own segment loses it.
-        const url = endpoint.startsWith('http')
-            ? endpoint
-            : `${this.address.baseUrl}${this.address.rawPath(endpoint)}`;
         const init: RequestInit = {
             method: method.toUpperCase(),
             headers: {
@@ -769,5 +791,17 @@ function decodeJwtPayload(token: string): Record<string, unknown> | null {
         return payload && typeof payload === 'object' ? payload : null;
     } catch {
         return null;
+    }
+}
+
+/** `value` when it is a full `http://` or `https://` URL without credentials in it; otherwise `undefined`. */
+function absoluteHttpUrl(value: unknown): string | undefined {
+    if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) return undefined;
+    try {
+        const url = new URL(value);
+        if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username !== '' || url.password !== '') return undefined;
+        return value;
+    } catch {
+        return undefined;
     }
 }

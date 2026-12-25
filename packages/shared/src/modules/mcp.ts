@@ -1,3 +1,5 @@
+import { serverFetch } from '../utils/redirect';
+import { INSPECT, debugText } from '../utils/debug';
 import {
     LumoAuthApiError,
     LumoAuthConfigError,
@@ -142,7 +144,7 @@ export class McpModule {
     constructor(config: McpModuleConfig) {
         this.address = new LumoAuthAddress(config).required();
         this.token = config.token;
-        this.fetchFn = config.fetch ?? globalThis.fetch.bind(globalThis);
+        this.fetchFn = serverFetch(config.fetch);
         this.dpop = config.dpop;
         this.http =
             config.http ??
@@ -154,6 +156,20 @@ export class McpModule {
                 fetch: config.fetch,
                 dpop: config.dpop,
             });
+    }
+
+    /** What `JSON.stringify()` and `console.log()` show: public values, and never a secret, a key or a token. */
+    toJSON(): Record<string, unknown> {
+        return {
+            baseUrl: this.address.baseUrl,
+            orgId: this.address.orgId,
+            dpop: this.dpop !== undefined,
+        };
+    }
+
+    /** @internal */
+    [INSPECT](): string {
+        return debugText('McpModule', this.toJSON());
     }
 
     /**
@@ -193,13 +209,13 @@ export class McpModule {
         }
 
         const path = this.address.path('mcp.authorizeTool', { serverId });
-        const extraHeaders = traceparent ? { traceparent } : undefined;
+        // A value that is not a valid traceparent is not sent.
+        const http = traceparent === undefined ? this.http : this.http.traced(traceparent);
         const body = await mcpDecision(() =>
-            this.http.post<Record<string, unknown>>(
+            http.post<Record<string, unknown>>(
                 path,
                 { subject: { type: subject.type, id: subject.id }, tool },
                 signal,
-                extraHeaders,
             ),
         );
         const sub = isObject(body.subject) ? body.subject : {};
@@ -321,7 +337,12 @@ function assertMcpServerId(serverId: string): void {
 
 // ── Per-tool check helpers (shared with AgentsModule) ─────────────────
 
-const MCP_TOOL_MAX_LENGTH = 80;
+/**
+ * The server's limit for a server id and for a tool name in the per-tool
+ * check, counted in bytes of the UTF-8 text
+ * (sdk-contract/vectors/tool-names.json).
+ */
+const MCP_NAME_MAX_BYTES = 80;
 const MCP_FORBIDDEN_CHARS = /[\/:#*]/;
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -340,17 +361,24 @@ export function assertMcpName(field: 'serverId' | 'tool', value: unknown): void 
             [{ field, value }],
         );
     }
+    // The server refuses every control character (Unicode category Cc).
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) {
+        throw new LumoAuthValidationError(`${label} must not contain a control character, such as a tab or a line break.`, [
+            { field, value },
+        ]);
+    }
+    // The server counts bytes: a name of 41 two-byte characters is too long.
+    if (new TextEncoder().encode(value).length > MCP_NAME_MAX_BYTES) {
+        throw new LumoAuthValidationError(
+            `${label} must be at most ${MCP_NAME_MAX_BYTES} bytes of UTF-8 text.`,
+            [{ field, value }],
+        );
+    }
 }
 
 /** @internal Check a tool name before the request. */
 export function assertMcpTool(tool: unknown): void {
     assertMcpName('tool', tool);
-    if ((tool as string).length > MCP_TOOL_MAX_LENGTH) {
-        throw new LumoAuthValidationError(
-            `MCP tool name must be at most ${MCP_TOOL_MAX_LENGTH} characters.`,
-            [{ field: 'tool', value: tool }],
-        );
-    }
 }
 
 /**

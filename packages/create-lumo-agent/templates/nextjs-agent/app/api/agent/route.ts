@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { agentClient, lumoError } from '@/lib/lumo';
+import { agent, lumoError } from '@/lib/lumo';
 import { requirePerson } from '@/lib/session';
 
 /**
@@ -21,7 +21,7 @@ export async function POST(request: Request) {
 
   let allowed: boolean;
   try {
-    allowed = await agentClient.agent.isAllowed('reports:send', { task });
+    allowed = await agent.isAllowed('reports:send', { task });
   } catch (err) {
     return lumoError(err);
   }

@@ -21,6 +21,7 @@ sure that it is the package that you need? See
 - [Use a custom domain](#use-a-custom-domain)
 - [Namespaces](#namespaces)
 - [Read who signed in from an ID token](#read-who-signed-in-from-an-id-token)
+- [Verify an access token in an API](#verify-an-access-token-in-an-api)
 - [Tokens for the application itself](#tokens-for-the-application-itself)
 - [OAuth flows of a confidential application](#oauth-flows-of-a-confidential-application)
 - [Verify requests from personal agents](#verify-requests-from-personal-agents)
@@ -47,7 +48,7 @@ sure that it is the package that you need? See
 npm install @lumoauth/backend
 ```
 
-This package needs Node 18 or newer.
+This package needs Node 20 or newer.
 
 ## Quick start
 
@@ -96,13 +97,30 @@ the LumoAuth user id, which is the `sub` claim of that user's token. The key
 needs the `authz:check` scope for this.
 
 ```ts
+import { LumoAuthBackend, lumoAuthFailureAnswer } from '@lumoauth/backend';
+
 const lumo = new LumoAuthBackend({
   baseUrl: process.env.LUMOAUTH_URL!,
   secretKey: process.env.LUMOAUTH_API_KEY!,   // lmk_…, with the authz:check scope
 });
 
-const allowed = await lumo.permissions.check('documents.edit', undefined, { userId: session.sub });
+export async function mayEdit(userId: string): Promise<{ status: 200 | 403 | 502 | 503 }> {
+  try {
+    const allowed = await lumo.permissions.check('documents.edit', undefined, { userId });
+    return { status: allowed ? 200 : 403 };
+  } catch (err) {
+    const answer = lumoAuthFailureAnswer(err);   // 503, 502 or 403; null for another error
+    if (!answer) throw err;
+    console.warn(answer.reason);                 // for your log, without a credential
+    return { status: answer.status as 403 | 502 | 503 };
+  }
+}
 ```
+
+A check throws when LumoAuth gives no decision. Do not send `err.statusCode` to your user: a `401`
+there means that LumoAuth refused your key. `lumoAuthFailureAnswer()` returns the status, the
+headers and the body for your answer. `@lumoauth/express` has the same table as an error handler,
+`lumoAuthErrorHandler()`.
 
 Approvals, JIT tasks and delegation accept agent credentials only. Call them
 from `@lumoauth/agent`.
@@ -115,25 +133,37 @@ from `@lumoauth/agent`.
 |---|---|---|---|
 | `baseUrl` | `string` | yes, unless a custom domain is set; defaults to `LUMOAUTH_URL` | The LumoAuth host, for example `https://app.lumoauth.dev` |
 | `customDomain` | `string` | no; defaults to `LUMOAUTH_CUSTOM_DOMAIN` | The organization's own domain, for example `auth.acme.com`. See [Use a custom domain](#use-a-custom-domain) |
-| `secretKey` | `string \| () => string \| Promise<string>` | yes | The credential, as described above. A function is called before each request. Load secrets from the environment. Never put them in code or in `NEXT_PUBLIC_*` or `VITE_*` variables |
-| `orgId` | `string` | for org-scoped calls, unless `customDomain` is set | The organization slug. `abac`, `agents`, `approvals`, `jit`, `mcp`, `delegation` and `poppy` need it |
-| `clientId` | `string` | for `auth`, `delegation` and `poppy` | The OAuth client ID |
-| `clientSecret` | `string` | for `delegation`, `poppy` and the `auth` calls of a confidential application | The OAuth client secret. `delegation` uses it for the consent-code exchange and for revocation. `poppy` authenticates with the client ID and this secret, and the application needs the `poppy:verify` scope. The `auth` calls (`clientCredentials()`, `introspect()`, the device flow, PAR, CIBA) send it as `client_secret` unless a call passes `clientAuth` |
+| `secretKey` | `string \| () => string \| Promise<string>` | yes; defaults to `LUMOAUTH_API_KEY` | The credential, as described above. A function is called before each request. Load secrets from the environment. Never put them in code or in `NEXT_PUBLIC_*` or `VITE_*` variables |
+| `orgId` | `string` | for org-scoped calls, unless `customDomain` is set; defaults to `LUMOAUTH_ORG_ID` | The organization slug. `abac`, `agents`, `approvals`, `jit`, `mcp`, `delegation` and `poppy` need it |
+| `clientId` | `string` | for `auth`, `delegation` and `poppy`; defaults to `LUMOAUTH_CLIENT_ID` | The OAuth client ID |
+| `clientSecret` | `string` | for `delegation`, `poppy` and the `auth` calls of a confidential application; defaults to `LUMOAUTH_CLIENT_SECRET` when the client ID comes from the environment too | The OAuth client secret. `delegation` uses it for the consent-code exchange and for revocation. `poppy` authenticates with the client ID and this secret, and the application needs the `poppy:verify` scope. The `auth` calls (`clientCredentials()`, `introspect()`, the device flow, PAR, CIBA) send it as `client_secret` unless a call passes `clientAuth` |
 | `redirectUri` | `string` | for `delegation` | The callback URL of the delegation consent flow |
 | `timeout` | `number` | no | Request timeout in milliseconds. Default 30 000 |
 | `fetch` | `typeof fetch` | no | A custom `fetch` |
 | `headers` | `Record<string, string>` | no | Extra headers on every request |
-| `cache` | `boolean \| { ttl?: number; maxSize?: number }` | no | The cache for permission checks. Default: on, 5 minutes, 1 000 entries. `false` turns it off |
+| `cache` | `false \| { ttl: number; maxSize?: number }` | no | Keeps the answers of `permissions.check()` in memory. Default: off, and every check is a request. `ttl` is the lifetime in milliseconds, at most 60 000. `maxSize` is at most 1 000 entries |
 | `dpop` | `DpopProofProvider` | no | A DPoP signer, for example `await WebCryptoDpopSigner.create(pem)`. The `auth` calls to the token and PAR endpoints then carry a proof, and the tokens come back DPoP-bound |
 
 The constructor throws `LumoAuthConfigError` when `secretKey` is missing,
 when both `baseUrl` and `customDomain` are missing, or when `customDomain` is
-malformed. Two settings fall back to the environment, as in the other
-LumoAuth SDKs: `baseUrl` to `LUMOAUTH_URL` and `customDomain` to
-`LUMOAUTH_CUSTOM_DOMAIN`. An option wins over the variable of the same
-setting, an empty variable counts as unset, and a custom domain from either
-source wins over `baseUrl`. Every other value, the `secretKey` included, comes
-only from the configuration; by convention from `LUMOAUTH_SECRET_KEY`.
+malformed.
+
+Each setting with a default falls back to its environment variable, as in the other LumoAuth
+SDKs, so `new LumoAuthBackend()` works with the variables alone:
+
+```bash
+LUMOAUTH_ORG_ID=acme-corp
+LUMOAUTH_API_KEY=lmk_…
+```
+
+An option wins over the variable of the same setting, and an empty variable counts as unset.
+A custom domain from either source wins over `baseUrl`. The client ID and its secret are one
+pair: when you pass `clientId` as an option, the SDK does not read `LUMOAUTH_CLIENT_SECRET`,
+so the secret of one application is never sent for another.
+
+`traceparentProvider` is one more option. Every request to LumoAuth carries a W3C
+`traceparent` header: from this function when it returns a valid value, else from the current
+OpenTelemetry span, else from a new trace. LumoAuth stores the trace ID with each audit event.
 
 ## Use a custom domain
 
@@ -145,7 +175,7 @@ import { LumoAuthBackend } from '@lumoauth/backend';
 
 const lumo = new LumoAuthBackend({
   customDomain: 'auth.acme.com',
-  secretKey: process.env.LUMOAUTH_SECRET_KEY!,
+  secretKey: process.env.LUMOAUTH_API_KEY!,
 });
 
 const allowed = await lumo.abac.isAllowed('document', 'read');
@@ -174,7 +204,7 @@ it without the segment.
 | `permissions` | RBAC checks for the credential's subject | `check`, `checkDetailed`, `checkBulk`, `checkAny`, `checkAll`, `checkAnyDetailed`, `checkAllDetailed`, `list`, `listSlugs`, `clearCache` |
 | `zanzibar` | Relationship checks | `check`, `checkDetailed`, `expand`, `isViewer`, `isEditor`, `isOwner`, `isMember`, `isAdmin` |
 | `abac` | Attribute-based decisions and attributes | `check`, `isAllowed`, `checkBulk`, `getMyAttributes`, `setUserAttribute`, `getResourceAttributes`, `setResourceAttribute`, `getAttributeDefinitions` |
-| `auth` | OAuth 2.0 flows on the server | `buildAuthorizationUrl`, `exchangeCodeForTokens`, `refreshToken`, `revokeToken`, `getUserInfo`, `clientCredentials`, `verifyIdToken`, `introspect` (older form `introspectToken`), `tokenExchange`, `deviceAuthorization`, `pollDeviceToken`, `pushAuthorizationRequest`, `backchannelAuthorize`, `pollBackchannelToken`, `registerClient`, `getClientConfiguration`, `createRequestObject`. See [Tokens for the application itself](#tokens-for-the-application-itself) and [OAuth flows of a confidential application](#oauth-flows-of-a-confidential-application). `passwordGrant` is deprecated: LumoAuth does not offer the password grant |
+| `auth` | OAuth 2.0 flows on the server | `buildAuthorizationUrl`, `exchangeCodeForTokens`, `refreshToken`, `revokeToken`, `getUserInfo`, `clientCredentials`, `verifyIdToken`, `introspect` (older form `introspectToken`), `tokenExchange`, `deviceAuthorization`, `pollDeviceToken`, `pushAuthorizationRequest`, `backchannelAuthorize`, `pollBackchannelToken`, `registerClient`, `getClientConfiguration`, `createRequestObject`, `requestTransactionToken`, `requestIdentityAssertion`, `redeemIdentityAssertion`. See [Tokens for the application itself](#tokens-for-the-application-itself) and [OAuth flows of a confidential application](#oauth-flows-of-a-confidential-application). `passwordGrant` is deprecated: LumoAuth does not offer the password grant |
 | `agents` | Agent identity | `ask`, `isAllowed`, `me`, `getCurrentAgent`, `capabilities`, `budget`, `register` |
 | `approvals` | Push approval for agent actions (agent credentials only) | `require`, `create`, `getStatus`, `wait` |
 | `delegation` | Act for a user with RFC 8693 token exchange | `buildConsentUrl`, `handleConsentCallback`, `setUserToken`, `exchange`, `request`, `delegateToSubAgent`, `revoke`, `revokeAll`. The consent, the code redemption and `revoke()` use `clientId`, `clientSecret` and `redirectUri` of the configuration (the application). `getConsentUrl` is deprecated and throws |
@@ -182,7 +212,7 @@ it without the segment.
 | `mcp` | Secured MCP servers | `getToken`, `getTokenDetailed`. The server ID is the MCP server's https URL, which becomes the token's `aud`. `authorizeTool({ serverId, subject, tool })` checks one tool call. The `secretKey` must be the MCP server's own client-credentials token with `mcp:authorize`. A deny returns `allowed: false` |
 | `poppy` | Requests from personal agents (Personal Agent Protocol) | `verifyRequest`, `getSessionStatus`, `endSession`. The calls send `clientId` and `clientSecret` with HTTP Basic, never `secretKey`. A refusal returns `active: false` with the response to relay |
 
-`lumo.clearCache()` clears the permission cache. The parameters, return
+`lumo.clearCache()` removes the permission answers that the `cache` option keeps. The parameters, return
 values and required credentials of every method are in the
 [workspace API reference](../../README.md#api-reference), with a guide for
 each namespace. This package re-exports all of
@@ -220,6 +250,27 @@ could not be read, so nothing is known about the token.
 
 An ID token is not an access token. An API must not accept one in place of it.
 
+## Verify an access token in an API
+
+An API that receives a LumoAuth access token verifies it in its own process. The audience is
+the Resource URI of your API, and the token must carry it in `aud`.
+
+```ts
+import { createAccessTokenVerifier } from '@lumoauth/backend';
+
+const verifier = createAccessTokenVerifier({
+  issuer: 'https://app.lumoauth.dev/orgs/acme-corp/api/v1',
+  resource: 'https://api.acme.com',
+});
+const claims = await verifier.verifyRequest({ method: req.method, url: publicUrl, headers: req.headers });
+```
+
+`verifyAccessToken(token, { issuer, resource })` checks one token without a request. Both are
+the functions of `@lumoauth/agent`, and a refused token throws `AccessTokenError`. The
+[agent package README](../agent/README.md#verify-lumoauth-access-tokens-on-an-mcp-server) lists
+every check and the rules for a DPoP proof. An Express application uses
+[`requireAccessToken`](../express/README.md#accept-access-tokens-in-an-api) in place of both.
+
 ## Tokens for the application itself
 
 `lumo.auth.clientCredentials()` gets an access token for the application
@@ -235,7 +286,7 @@ of the same call.
 const lumo = new LumoAuthBackend({
   baseUrl: process.env.LUMOAUTH_URL!,
   orgId: 'acme-corp',
-  secretKey: process.env.LUMOAUTH_SECRET_KEY!,
+  secretKey: process.env.LUMOAUTH_API_KEY!,
   clientId: process.env.LUMOAUTH_CLIENT_ID!,
   clientSecret: process.env.LUMOAUTH_CLIENT_SECRET!,
 });
@@ -308,8 +359,8 @@ request only, so `tokenExchange()` refuses it with DPoP
 const exchanged = await lumo.auth.tokenExchange({
   subjectToken: userAccessToken,
   resource: 'https://inventory.example.com',
-  clientAuth: { method: 'private_key_jwt', privateKey: process.env.APP_PRIVATE_KEY!, kid: 'app-2026-11' },
-  dpop: await WebCryptoDpopSigner.create(process.env.DPOP_PRIVATE_KEY!),
+  clientAuth: { method: 'private_key_jwt', privateKey: process.env.LUMOAUTH_CLIENT_PRIVATE_KEY!, kid: 'app-2026-11' },
+  dpop: await WebCryptoDpopSigner.create(process.env.LUMOAUTH_DPOP_PRIVATE_KEY!),
 });
 // exchanged.token_type is 'DPoP'
 ```
@@ -381,7 +432,7 @@ const { url, codeVerifier, state } = await lumo.auth.buildAuthorizationUrl({
   redirectUri: 'https://app.example.com/auth/callback',
   usePar: true,
   requestObject: (params) =>
-    lumo.auth.createRequestObject(params, { key: process.env.APP_PRIVATE_KEY!, kid: 'app-2026-11' }),
+    lumo.auth.createRequestObject(params, { key: process.env.LUMOAUTH_CLIENT_PRIVATE_KEY!, kid: 'app-2026-11' }),
 });
 ```
 
@@ -481,6 +532,51 @@ when the server answers `slow_down`, and stops at `expiresIn`. LumoAuth never sa
 hint names an account, so an unknown person gets the same answer shape. A request for an
 application without CIBA is `LumoAuthPermissionDeniedError` (`unauthorized_client`).
 
+### Pass a transaction token to internal services
+
+The entry service of a call chain exchanges the token of an incoming request for a transaction
+token. The token lasts 300 seconds and carries the user, the scope and the purpose to the
+services behind it. It is not an access token: send it in the `Txn-Token` header.
+
+```ts
+const { token } = await lumo.auth.requestTransactionToken(incomingAccessToken, {
+  purpose: 'schedule-meeting',
+  scopes: ['calendar:read'],
+});
+await fetch('https://calendar.internal/slots', { headers: { 'Txn-Token': token } });
+```
+
+`scopes` narrows the scope of the incoming token. `purpose` is 1 to 64 printable ASCII
+characters without a space. `subjectTokenType` names an ID token or another JWT as the subject;
+a refresh token is refused. The call authenticates with the client ID and the client secret of
+the configuration, or with `clientAuth`. An internal service verifies the token with
+`verifyTransactionToken()` of [`@lumoauth/agent`](../agent/README.md#pass-a-transaction-token-to-internal-services).
+`TRANSACTION_TOKEN.TOKEN_TYPE` and `TRANSACTION_TOKEN.TYP` hold the two type names.
+
+### Get access to another application without a second consent (ID-JAG)
+
+With Cross App Access, your application exchanges the ID token of the signed-in user for an
+identity assertion that names the authorization server of another application. That server
+gives an access token for the assertion, and the user sees no second consent screen.
+
+```ts
+// At your identity provider (LumoAuth): the ID token of the user for an assertion.
+const { assertion } = await lumo.auth.requestIdentityAssertion(
+  tokens.id_token!,
+  'https://auth.wiki-app.example.com',          // the issuer of the other authorization server
+  { scopes: ['mcp:read'], resource: 'https://mcp.wiki-app.example.com' },
+);
+
+// At the other authorization server, when that server is a LumoAuth organization:
+const access = await wikiLumo.auth.redeemIdentityAssertion(assertion, { scopes: ['mcp:read'] });
+```
+
+Pass the audience exactly as the discovery document of the other server publishes it; the SDK
+does not change it. An assertion is single-use and lasts five minutes, and the answer of
+`redeemIdentityAssertion()` has no refresh token: request a new assertion when the access
+token expires. Both calls need a client credential and throw `LumoAuthConfigError` without one.
+With `dpop`, the access token is bound to the key. `IDENTITY_ASSERTION` holds the type names.
+
 ### Register a client (dynamic registration)
 
 `lumo.auth.registerClient(metadata, { initialAccessToken })` registers an OAuth client with
@@ -543,7 +639,7 @@ import { LumoAuthBackend, buildPoppyRelay } from '@lumoauth/backend';
 
 const lumo = new LumoAuthBackend({
   baseUrl: 'https://app.lumoauth.dev',
-  secretKey: process.env.LUMOAUTH_SECRET_KEY!,
+  secretKey: process.env.LUMOAUTH_API_KEY!,
   orgId: 'acme-corp',
   clientId: process.env.SHOP_API_CLIENT_ID,
   clientSecret: process.env.SHOP_API_CLIENT_SECRET,
@@ -613,7 +709,7 @@ client comes configured with this backend's base URL and credential:
 ```ts
 const lumo = new LumoAuthBackend({
   baseUrl: process.env.LUMOAUTH_URL!,
-  secretKey: process.env.LUMOAUTH_SECRET_KEY!,   // an lmk_… organization API key
+  secretKey: process.env.LUMOAUTH_API_KEY!,   // an lmk_… organization API key
   orgId: 'acme-corp',
 });
 
@@ -641,9 +737,11 @@ how to install it.
 - **The secret can be a function.** `secretKey` may be an async function. Use
   that to read the secret from a secrets manager, or to rotate it without
   creating a new client.
-- **The cache is per process.** Permission results are cached in memory for 5
-  minutes by default. Call `lumo.permissions.clearCache()` after you change a
-  subject's roles.
+- **No permission answer is kept by default.** Every check is a request to
+  LumoAuth, so a revoked permission stops working at the next check. With the
+  `cache` option, a revoked permission can keep passing for up to the lifetime
+  that you state, at most 60 seconds, in each process. Call
+  `lumo.permissions.clearCache()` after you change a subject's roles.
 
 ## Troubleshooting
 

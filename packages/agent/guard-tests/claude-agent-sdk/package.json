@@ -1,0 +1,20 @@
+{
+    "name": "lumoauth-guard-tests-claude-agent-sdk",
+    "version": "0.0.0",
+    "private": true,
+    "description": "Tests of @lumoauth/agent/guard/claude-agent-sdk against the real Claude Agent SDK for TypeScript. Not a workspace: it has its own lock file, so the workspace lock file holds no framework. The .npmrc leaves out the optional packages, which hold the Claude Code program: these tests never start it.",
+    "type": "module",
+    "scripts": {
+        "test": "node --test *.test.mjs",
+        "typecheck": "node ../../../../node_modules/typescript/bin/tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --skipLibCheck types.check.ts"
+    },
+    "dependencies": {
+        "@anthropic-ai/claude-agent-sdk": "0.3.358",
+        "@anthropic-ai/sdk": "0.93.0",
+        "@modelcontextprotocol/sdk": "1.29.0",
+        "zod": "4.6.6"
+    },
+    "engines": {
+        "node": ">=20.0.0"
+    }
+}

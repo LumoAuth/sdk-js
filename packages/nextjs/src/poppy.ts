@@ -13,6 +13,7 @@ import {
     type PoppyVerification,
     type PoppyVerified,
     type PoppyVerifyOptions,
+    pickEnv,
 } from '@lumoauth/shared';
 import { DEFAULT_DOMAIN } from './defaults';
 
@@ -58,7 +59,7 @@ export interface PoppyRequestOptions {
     lumo?: { poppy: PoppyVerifier };
     /**
      * Base URL of the LumoAuth region of the organization.
-     * @default NEXT_PUBLIC_LUMOAUTH_DOMAIN, then 'https://app.lumoauth.dev'
+     * @default NEXT_PUBLIC_LUMOAUTH_URL, then 'https://app.lumoauth.dev'
      */
     domain?: string;
     /**
@@ -249,7 +250,7 @@ function poppyVerifier(opts: PoppyRequestOptions): PoppyVerifier {
     const customDomain = normalizeCustomDomain(opts.customDomain || env.NEXT_PUBLIC_LUMOAUTH_CUSTOM_DOMAIN);
     const orgId = opts.orgId || env.NEXT_PUBLIC_LUMOAUTH_ORG_ID || '';
     const clientId = opts.clientId || env.NEXT_PUBLIC_LUMOAUTH_CLIENT_ID || '';
-    const clientSecret = opts.clientSecret || env.LUMOAUTH_CLIENT_SECRET || '';
+    const clientSecret = opts.clientSecret || pickEnv('LUMOAUTH_CLIENT_SECRET', env.LUMOAUTH_CLIENT_SECRET, ['LUMO_CLIENT_SECRET', env.LUMO_CLIENT_SECRET]) || '';
     const missing = [
         // On a custom domain no address carries the organization slug.
         !orgId && !customDomain && 'NEXT_PUBLIC_LUMOAUTH_ORG_ID',
@@ -264,7 +265,7 @@ function poppyVerifier(opts: PoppyRequestOptions): PoppyVerifier {
         );
     }
     return new PoppyModule({
-        baseUrl: (opts.domain || env.NEXT_PUBLIC_LUMOAUTH_DOMAIN || DEFAULT_DOMAIN).replace(/\/+$/, ''),
+        baseUrl: (opts.domain || pickEnv('NEXT_PUBLIC_LUMOAUTH_URL', env.NEXT_PUBLIC_LUMOAUTH_URL, ['NEXT_PUBLIC_LUMOAUTH_DOMAIN', env.NEXT_PUBLIC_LUMOAUTH_DOMAIN]) || DEFAULT_DOMAIN).replace(/\/+$/, ''),
         customDomain,
         orgId,
         clientId,
