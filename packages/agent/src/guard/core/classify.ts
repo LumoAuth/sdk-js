@@ -8,18 +8,26 @@
 import { normalizeCapability } from '../../capabilities';
 import { RISKS, isRisk, sdkCatalog, tierCapability, type Risk } from './contract';
 import type { Env } from './environment';
-import { resolvePath } from './paths';
+import { cleanPath, expandVariables, resolvePath } from './paths';
 import { strip } from './text';
 import { baseRisk, descriptionRisk, namesUntrustedServer, namesUntrustedTool, raiseToAdmin, splitWords } from './words';
 
 const UNSAFE = /[^a-z0-9_-]/gu;
 /** A capability that a label may name: `<resource>:<action>`, no wildcard (SPEC §4.1). */
 const LABEL_CAPABILITY = /^[a-z0-9_-]+(:[a-z0-9_-]+)+$/;
-const URL_START = /^https?:\/\//i;
-/** An address with a scheme other than file: is not a path on this machine. */
-const OTHER_SCHEME = /^(?!file:)[a-z][a-z0-9+.-]*:\/\//i;
-/** At most this many string values are looked at for paths and addresses (SPEC §4.4). */
-export const MAX_ARGUMENT_STRINGS = 200;
+/** What a URL parser takes for a web address, after it removed what it ignores: `http:/host` and `http:host` too. */
+const WEB_ADDRESS = /^https?:[\\/]*[^\\/?#\s]/i;
+// eslint-disable-next-line no-control-regex
+const IGNORED_LEAD = /^[\u0000-\u0020]+/;
+/** An address with a scheme other than file: is not listed as a path. On Windows `c://` is a drive. */
+const OTHER_SCHEME = /^(?!file:)[a-z][a-z0-9+.-]+:\/\/|^[a-z]:\/\/(?!\/)/i;
+/** Path arguments that a call writes one entry into (SPEC §5.4). */
+const DESTINATIONS = new Set(['destination', 'dest', 'dst']);
+const WINDOWS_START = /^(?:[a-z]:|\\|~[^\\/]*\\|\.{1,2}\\|%[a-z]+%)/i;
+/** At most this many names and string values are looked at for paths and addresses (SPEC §4.4). More need a person. */
+export const MAX_ARGUMENT_STRINGS = 20000;
+/** Values below this depth are not looked at. A call that has them needs a person. */
+export const MAX_ARGUMENT_DEPTH = 64;
 
 /** Lower-case; every character outside `[a-z0-9_-]` becomes `_` (SPEC §4.1). */
 /** The longest capability of a label, and the longest part before and after its last `:` (SPEC §11.3). */
@@ -124,6 +132,8 @@ export interface ToolInfo {
     label?: ToolLabel | null;
     /** The MCP server that the tool comes from, when the adapter has its name. */
     server?: string | null;
+    /** The names of the arguments that the schema of the tool declares, when the adapter has the schema. */
+    declared?: readonly string[];
 }
 
 export type RiskSource = 'label' | 'name' | 'description' | 'annotations' | 'unknown';
@@ -150,6 +160,14 @@ export interface Classification {
     pathForms: string[];
     /** Where the risk came from. */
     riskSource: RiskSource;
+    /** Texts that do not look like a path, and that count when they name a protected one (SPEC §4.4). */
+    otherTexts: readonly string[];
+    /** The paths of a call that works on everything below them: a search, a list, a copy, a deletion (SPEC §5.4). */
+    treePaths: readonly string[];
+    /** The commands and codes of the call, as the scan reads them. */
+    commandTexts: readonly string[];
+    /** The arguments hold more than the Guard reads. */
+    incomplete: boolean;
 }
 
 /** The members of a classification that the contract vectors compare. */
@@ -239,30 +257,72 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function argumentStrings(args: Record<string, unknown>): string[] {
-    const out: string[] = [];
-    const walk = (value: unknown, depth: number): boolean => {
-        if (depth > 64) return true;
+/** Every string in a value and every member name, in order, and whether that is all of them (SPEC §4.4). */
+function argumentStrings(args: Record<string, unknown>): { texts: string[]; names: Set<string>; complete: boolean } {
+    const texts: string[] = [];
+    const names = new Set<string>();
+    let complete = true;
+    const push = (text: string): void => {
+        if (texts.length >= MAX_ARGUMENT_STRINGS) complete = false;
+        else texts.push(text);
+    };
+    const walk = (value: unknown, depth: number): void => {
+        if (!complete) return;
         if (typeof value === 'string') {
-            if (out.length >= MAX_ARGUMENT_STRINGS) return false;
-            out.push(value);
-            return true;
+            push(value);
+        } else if (typeof value === 'object' && value !== null) {
+            if (depth > MAX_ARGUMENT_DEPTH) {
+                complete = false;
+            } else if (Array.isArray(value)) {
+                for (const item of value) walk(item, depth + 1);
+            } else {
+                for (const [key, member] of Object.entries(value)) {
+                    names.add(key);
+                    push(key);
+                    walk(member, depth + 1);
+                }
+            }
         }
-        if (Array.isArray(value)) {
-            for (const item of value) if (!walk(item, depth + 1)) return false;
-        } else if (isRecord(value)) {
-            for (const key of Object.keys(value)) if (!walk(value[key], depth + 1)) return false;
-        }
-        return true;
     };
     walk(args, 0);
-    return out;
+    return { texts, names, complete };
 }
 
-function strings(value: unknown): string[] {
+/** Every string in a value, at any depth. */
+function strings(value: unknown, depth = 0): string[] {
     if (typeof value === 'string') return [value];
-    if (Array.isArray(value)) return value.filter((item): item is string => typeof item === 'string');
-    return [];
+    if (typeof value !== 'object' || value === null || depth > MAX_ARGUMENT_DEPTH) return [];
+    return Object.values(value).flatMap((item) => strings(item, depth + 1));
+}
+
+/** One text for a command that is a string, or a list of words. */
+function commandText(value: unknown): string {
+    return strings(value).join(' ');
+}
+
+/** Whether a URL parser reads the value as an `http` or `https` address (SPEC §11.3). */
+export function isWebAddress(value: string): boolean {
+    return WEB_ADDRESS.test(value.replace(/[\t\r\n]/g, '').replace(IGNORED_LEAD, ''));
+}
+
+/**
+ * The names of the arguments that a schema declares: a JSON schema, the
+ * `jsonSchema()` of the AI SDK, a Zod object, or a record of Zod types.
+ */
+export function declaredArguments(schema: unknown): readonly string[] {
+    try {
+        if (!isRecord(schema)) return [];
+        const inner = isRecord(schema.jsonSchema) ? schema.jsonSchema : schema;
+        if (isRecord(inner.properties)) return Object.keys(inner.properties);
+        const definition = isRecord(schema._def) ? schema._def : {};
+        const shape = schema.shape ?? (typeof definition.shape === 'function' ? (definition.shape as () => unknown)() : definition.shape);
+        if (isRecord(shape)) return Object.keys(shape);
+        const members = Object.values(schema);
+        const isType = (member: unknown): boolean => isRecord(member) && ('_def' in member || '_zod' in member);
+        return members.length > 0 && members.every(isType) ? Object.keys(schema) : [];
+    } catch {
+        return []; // a schema that cannot be read changes only the order of the approval text
+    }
 }
 
 /** `[risk, source]` of a tool (SPEC §11.3 steps 1 to 3). */
@@ -327,13 +387,13 @@ export function classify(tool: ToolInfo, rawArgs: unknown, env: Env): Classifica
     const tier = server !== null ? null : tierCapability(risk);
 
     const catalog = sdkCatalog();
-    const values = argumentStrings(args);
+    const { texts: values, names: memberNames, complete } = argumentStrings(args);
     const ingests =
         label.ingestsUntrusted !== undefined
             ? label.ingestsUntrusted
             : risk === 'read' &&
               (namesUntrustedTool(words) || annotations.openWorldHint === true || (serverRaw !== null && namesUntrustedServer(serverRaw)));
-    const egress = label.egress !== undefined ? label.egress : risk === 'read' && values.some((value) => URL_START.test(value));
+    const egress = label.egress !== undefined ? label.egress : risk === 'read' && values.some(isWebAddress);
     const persists =
         label.persistsInstructions !== undefined
             ? label.persistsInstructions
@@ -341,31 +401,77 @@ export function classify(tool: ToolInfo, rawArgs: unknown, env: Env): Classifica
 
     const paths: string[] = [];
     const forms: string[] = [];
-    const add = (rawPath: string): void => {
-        if (OTHER_SCHEME.test(strip(rawPath))) return;
-        const resolved = resolvePath(rawPath, env);
-        if (resolved.length > 0 && !paths.includes(resolved[0])) paths.push(resolved[0]);
-        for (const form of resolved) if (!forms.includes(form)) forms.push(form);
+    const treePaths: string[] = [];
+    /** §5.4: the call works on everything below its paths. */
+    const tree = risk === 'destructive' || words.some((word) => catalog.treeWords.includes(word));
+    const keep = (list: string[], items: readonly string[]): void => {
+        for (const item of items) if (!list.includes(item)) list.push(item);
+    };
+    const add = (rawPath: string): string[] => {
+        const text = strip(rawPath);
+        const resolved = resolvePath(text, env);
+        if (OTHER_SCHEME.test(text) && !(env.windows && /^[a-z]:/i.test(text))) {
+            // §4.4: an address is not listed as a path. A program that joins it to a directory opens a
+            // relative path. Without `..` or a link on the way, that path is only the address itself below
+            // the working directory (`https:/host/a.pem`), and protects nothing on this machine.
+            const climbs = /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(text);
+            const itself = `/${cleanPath(text)}`;
+            keep(forms, climbs ? resolved : resolved.filter((form) => !form.endsWith(itself)));
+            return [];
+        }
+        if (resolved.length > 0) keep(paths, [resolved[0]]);
+        keep(forms, resolved);
+        return resolved;
     };
     // §11.3: the arguments that the label names, else the arguments with a usual path name.
     const pathNames = label.pathArgs !== undefined ? label.pathArgs : catalog.defaultPathArgs;
+    let named = false;
+    /** The folders that a copy or a move writes into: nothing below them is read. */
+    const intoFolder = new Set<string>();
     for (const argName of pathNames) {
         if (!Object.prototype.hasOwnProperty.call(args, argName)) continue;
-        for (const value of strings(args[argName])) add(value);
+        const given = args[argName];
+        for (const value of Array.isArray(given) ? given : [given]) {
+            if (typeof value !== 'string') continue;
+            if (strip(value)) named = true;
+            const resolved = add(value);
+            if (DESTINATIONS.has(argName)) intoFolder.add(value);
+            else keep(treePaths, resolved);
+        }
     }
-    // SPEC §4.4: every other value that has the shape of a path is a path too.
-    for (const value of values) {
+    // A label with path arguments states where the tool works. Without one of them it works on the working directory.
+    if (!named && label.pathArgs !== undefined && label.pathArgs.length > 0) keep(treePaths, resolvePath('.', env));
+    // SPEC §4.4: every other text that has the shape of a path is a path too, and so is a member name.
+    const otherTexts: string[] = [];
+    for (const value of new Set(values)) {
         const lowered = value.toLowerCase();
-        if (value === '~' || catalog.pathPrefixes.some((prefix) => lowered.startsWith(prefix))) add(value);
+        const prefix = value === '~' || catalog.pathPrefixes.some((start) => lowered.startsWith(start));
+        const plainName = memberNames.has(value) && value.startsWith('$') && expandVariables(value, env) === value;
+        if ((prefix && !plainName) || (env.windows && WINDOWS_START.test(value))) {
+            const resolved = add(value);
+            // `/` and `//` are often a search text. A pattern such as `/**` is not.
+            if (!intoFolder.has(value) && !/^[\\/]*(?:\*(?!\*).*)?$/s.test(value)) keep(treePaths, resolved);
+        } else if (/[\\/]|^\./.test(value) && value.length <= 4096) {
+            otherTexts.push(value);
+        }
     }
 
     const candidates = label.commandArgs !== undefined ? label.commandArgs : catalog.defaultCommandArgs;
-    const commandNames = candidates.filter((n) => {
-        if (!Object.prototype.hasOwnProperty.call(args, n)) return false;
-        const value = args[n];
-        return typeof value === 'string' && strip(value) !== '';
-    });
-    const command = commandNames.length > 0 ? (args[commandNames[0]] as string) : null;
+    const commandNames = candidates.filter((n) => Object.prototype.hasOwnProperty.call(args, n) && strip(commandText(args[n])) !== '');
+    const command = commandNames.length > 0 ? commandText(args[commandNames[0]]) : null;
+    const commandTexts: string[] = [];
+    for (const n of commandNames) {
+        // §5.3: a list is scanned as one command, and each of its words that is a command itself.
+        keep(commandTexts, [commandText(args[n]), ...strings(args[n]).filter((item) => /\s/.test(strip(item)))]);
+    }
+    if (command !== null) {
+        for (const n of catalog.commandTailArgs) {
+            if (commandNames.includes(n) || !Object.prototype.hasOwnProperty.call(args, n)) continue;
+            const tail = strings(args[n]);
+            if (strip(tail.join(' ')) === '') continue;
+            keep(commandTexts, [`${command} ${tail.join(' ')}`, ...tail.filter((item) => /\s/.test(strip(item)))]);
+        }
+    }
 
     return {
         tool: name,
@@ -384,5 +490,9 @@ export function classify(tool: ToolInfo, rawArgs: unknown, env: Env): Classifica
         commandNames,
         pathForms: forms,
         riskSource: source,
+        otherTexts,
+        treePaths: tree ? treePaths : [],
+        commandTexts,
+        incomplete: !complete,
     };
 }

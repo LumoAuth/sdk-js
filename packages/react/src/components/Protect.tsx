@@ -39,53 +39,28 @@ export function Protect({
     children,
 }: ProtectProps) {
     const { isLoaded, isSignedIn, user } = useLumoAuthContext();
+    const state = { fallback, isLoaded, isSignedIn };
 
-    // Determine which check to use
-    if (permission) {
-        return (
-            <ProtectWithPermission
-                permission={permission}
-                fallback={fallback}
-                isLoaded={isLoaded}
-                isSignedIn={isSignedIn}
-            >
-                {children}
-            </ProtectWithPermission>
-        );
-    }
+    // `undefined` is a check that was left out. One that is there and empty
+    // (a missing constant, for example) denies: it must not turn into "any
+    // signed-in user".
+    const isBlank = (value: unknown) => typeof value !== 'string' || value.trim() === '';
+    if (permission !== undefined && isBlank(permission)) return <>{fallback}</>;
+    if (zanzibar === null || abac === null) return <>{fallback}</>;
 
-    if (zanzibar) {
-        return (
-            <ProtectWithZanzibar
-                zanzibar={zanzibar}
-                fallback={fallback}
-                isLoaded={isLoaded}
-                isSignedIn={isSignedIn}
-                user={user}
-            >
-                {children}
-            </ProtectWithZanzibar>
-        );
+    let content = <>{children}</>;
+    if (permission === undefined && zanzibar === undefined && abac === undefined) {
+        // If no check specified, just check if user is signed in
+        if (!isLoaded) {
+            return <div className="la-protect-loading"><span className="la-spinner" /></div>;
+        }
+        return isSignedIn ? content : <>{fallback}</>;
     }
-
-    if (abac) {
-        return (
-            <ProtectWithAbac
-                abac={abac}
-                fallback={fallback}
-                isLoaded={isLoaded}
-                isSignedIn={isSignedIn}
-            >
-                {children}
-            </ProtectWithAbac>
-        );
-    }
-
-    // If no check specified, just check if user is signed in
-    if (!isLoaded) {
-        return <div className="la-protect-loading"><span className="la-spinner" /></div>;
-    }
-    return isSignedIn ? <>{children}</> : <>{fallback}</>;
+    // One check around the other: every check that is given must pass.
+    if (abac !== undefined) content = <ProtectWithAbac abac={abac} {...state}>{content}</ProtectWithAbac>;
+    if (zanzibar !== undefined) content = <ProtectWithZanzibar zanzibar={zanzibar} {...state} user={user}>{content}</ProtectWithZanzibar>;
+    if (permission !== undefined) content = <ProtectWithPermission permission={permission} {...state}>{content}</ProtectWithPermission>;
+    return content;
 }
 
 // ─── Internal Sub-components ──────────────────────────────────────────

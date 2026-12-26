@@ -574,7 +574,7 @@ export const sdk: unknown = {
         "$",
         "./",
         "../",
-        "file://"
+        "file:"
     ],
     "defaultCommandArgs": [
         "command",
@@ -583,7 +583,45 @@ export const sdk: unknown = {
         "script",
         "shell",
         "bash",
-        "sql"
+        "sql",
+        "argv",
+        "commands"
+    ],
+    "commandTailArgs": [
+        "args",
+        "arguments",
+        "argv"
+    ],
+    "treeWords": [
+        "search",
+        "find",
+        "grep",
+        "rg",
+        "glob",
+        "list",
+        "ls",
+        "tree",
+        "walk",
+        "scan",
+        "index",
+        "directory",
+        "directories",
+        "dir",
+        "folder",
+        "folders",
+        "files",
+        "move",
+        "rename",
+        "copy",
+        "archive",
+        "zip",
+        "tar",
+        "compress",
+        "backup",
+        "sync",
+        "upload",
+        "chmod",
+        "chown"
     ],
     "packages": {
         "python": [

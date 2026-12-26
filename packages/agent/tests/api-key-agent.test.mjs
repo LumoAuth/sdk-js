@@ -174,7 +174,7 @@ test('a call that needs the access token of the agent is a configuration error, 
         getAccessToken: (agent) => agent.getAccessToken(),
         authenticate: (agent) => agent.authenticate(),
         'delegation.exchange': (agent) => agent.delegation.exchange('session-1'),
-        'delegation.request (another host)': (agent) => agent.delegation.request('session-1', 'GET', 'https://api.example.com/v1/items'),
+        'delegation.request (another host)': (agent) => agent.delegation.request('session-1', 'GET', 'https://api.example.com/v1/items', { allowedOrigins: ['https://api.example.com'] }),
         'delegation.request (a path)': (agent) => agent.delegation.request('session-1', 'GET', '/api/v1/oauth/userinfo'),
     };
     for (const [name, attempt] of Object.entries(attempts)) {

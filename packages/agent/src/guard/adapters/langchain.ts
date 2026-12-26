@@ -357,6 +357,8 @@ class AdapterState {
     private readonly owners = new Map<string, string>();
     /** (session, tool call id) -> the run in which the call paused. */
     private readonly paused = new Map<string, string>();
+    /** (session, tool call id) of the calls that wait for a person. */
+    private readonly waiting = new Map<string, true>();
     /** The run id of a resume -> the run of the call that it resumed. */
     private readonly aliases = new Map<string, string>();
     /** Runs that this adapter named, the newest last. */
@@ -390,7 +392,17 @@ class AdapterState {
     }
 
     notePause(session: string | undefined, callId: string, run: string | undefined): void {
+        keep(this.waiting, pair(session, callId), true);
         if (run !== undefined) keep(this.paused, pair(session, callId), run);
+    }
+
+    /** Whether the Guard paused the graph for this call, and no answer for it was read yet. */
+    waits(session: string | undefined, callId: string): boolean {
+        return this.waiting.has(pair(session, callId));
+    }
+
+    noteAnswer(session: string | undefined, callId: string): void {
+        this.waiting.delete(pair(session, callId));
     }
 
     /** A new agent run begins in the thread `session` (the middleware's `beforeAgent`). */
@@ -504,7 +516,7 @@ function toolInfo(guard: Guard, tool: unknown, listed: string, naming: Naming): 
     // A label of the Guard itself is found under the name of the LangChain tool.
     const label = stated ?? guard.describeTool({ name: listed }).label;
     const description = isObject(tool) && typeof tool.description === 'string' ? tool.description : '';
-    return guard.describeTool({ name, description, annotations: server !== null ? hints(tool) : null, label, server });
+    return guard.describeTool({ name, description, annotations: server !== null ? hints(tool) : null, label, server, parameters: isObject(tool) ? tool.schema : undefined });
 }
 
 /**
@@ -587,7 +599,7 @@ async function askPerson(
     callId: string,
     ids: Ids,
     config: Dict,
-): Promise<{ answer: unknown } | { unusable: string }> {
+): Promise<Answer> {
     if (context.state.owner(ids.step, callId) !== callId) throw stop('approval_unavailable', NO_PERSON, pending, ONE_PAUSE);
     const [graph, singletons] = await Promise.all([loadLangGraph(), loadSingletons()]);
     const value = pending.asInterrupt();
@@ -605,6 +617,44 @@ async function askPerson(
         if (answer.id !== callId) continue; // the answer of another call: ask LangGraph for the next value, or pause again
         if (answer.call_sha256 !== pending.callSha256) return { unusable: CHANGED };
         return { answer };
+    }
+}
+
+type Answer = { answer: unknown } | { unusable: string };
+
+/**
+ * The answer that LangGraph already holds for this call, without taking it.
+ *
+ * It is read before the call is decided: a grant or an ended taint window can
+ * make the call one that needs no approval, and a person may have refused it.
+ * Undefined when there is none, or when the value is for the tool's own pause.
+ */
+function storedAnswer(context: Context, callId: string, ids: Ids, config: Dict, earlier: boolean): Answer | undefined {
+    const configurable = isRecord(config.configurable) ? config.configurable : {};
+    const pad = isObject(configurable[SCRATCHPAD]) ? configurable[SCRATCHPAD] : {};
+    const next = typeof pad.interruptCounter === 'number' ? pad.interruptCounter + 1 : 0;
+    const values: unknown[] = Array.isArray(pad.resume) ? pad.resume.slice(next) : [];
+    if (pad.nullResume !== undefined) values.push(pad.nullResume);
+    const waits = context.state.waits(ids.session, callId);
+    for (const value of values) {
+        if (isRecord(value) && value.type === INTERRUPT_TYPE && typeof value.id === 'string') {
+            if (value.id === callId) return { answer: value };
+            continue; // the answer of another call
+        }
+        // A plain value names no call. It is for the Guard when this call waits for a person. After a
+        // restart nobody can tell, and a plain no stops the call unless its tool paused the graph itself.
+        if (value === false) return waits || !earlier ? { answer: false } : undefined;
+        return waits ? { unusable: NO_PROOF } : undefined;
+    }
+    return undefined;
+}
+
+/** Take the stored answer of this call out of LangGraph, so that a pause of the tool does not get it. */
+async function takeStored(context: Context, callId: string, ids: Ids, config: Dict, earlier: boolean): Promise<void> {
+    const [graph, singletons] = await Promise.all([loadLangGraph(), loadSingletons()]);
+    while (storedAnswer(context, callId, ids, config, earlier) !== undefined) {
+        const value = singletons.AsyncLocalStorageProviderSingleton.runWithConfig(config, () => graph.interrupt(null));
+        if (!isRecord(value) || value.type !== INTERRUPT_TYPE || typeof value.id !== 'string' || value.id === callId) return;
     }
 }
 
@@ -633,9 +683,35 @@ async function decide(context: Context, info: ToolInfo, args: unknown, callId: s
     };
     if (kept === undefined && !pause) return { ticket: await guard.check(info, args, options), key };
 
+    const resume = { ...options, channel: 'langgraph' };
+    /** Give the person's answer to the Guard. Every answer that is not an approval of this call ends in a stop. */
+    const release = async (outcome: Answer, begun: boolean): Promise<Decided> => {
+        state.noteAnswer(ids.session, callId as string);
+        const returned = !begun; // `begin` counted this pass already
+        if ('answer' in outcome) return settled(await guard.resolve(outcome.answer, info, args, { ...resume, returned, requireDigest: true }));
+        // The Guard closes the request and records the stop: an answer that names no call releases nothing.
+        const none = { type: INTERRUPT_TYPE, approved: false, id: callId, call_sha256: '' };
+        try {
+            return settled(await guard.resolve(none, info, args, { ...resume, returned }));
+        } catch (error) {
+            if (!(error instanceof GuardError) || error.reason !== 'call_changed') throw error;
+            const { capability, risk } = error as GuardError;
+            throw errorFor('call_changed', `${REASONS.call_changed}: ${outcome.unusable}.`, { tool: info.name, capability, risk, detail: outcome.unusable });
+        }
+    };
+
+    const stored = pause ? storedAnswer(context, callId as string, ids, config, earlier !== undefined) : undefined;
+    const approvedBefore = kept !== undefined && stored !== undefined && 'answer' in stored && isRecord(stored.answer) && stored.answer.approved === true;
+    if (stored !== undefined && !approvedBefore) {
+        await takeStored(context, callId as string, ids, config, earlier !== undefined);
+        return release(stored, false);
+    }
+
     let pending: PendingApproval;
     try {
-        return settled(await guard.begin(info, args, options));
+        const ticket = await guard.begin(info, args, options);
+        if (stored !== undefined) await takeStored(context, callId as string, ids, config, earlier !== undefined);
+        return settled(ticket);
     } catch (error) {
         if (!(error instanceof ApprovalPending)) throw error;
         pending = error.pending as PendingApproval;
@@ -648,19 +724,8 @@ async function decide(context: Context, info: ToolInfo, args: unknown, callId: s
 
     // LangGraph gives the stored answer again in every pass, so it is read at the same place in every pass.
     const outcome = await askPerson(context, pending, callId as string, ids, config);
-    const resume = { ...options, channel: 'langgraph' };
-    if ('unusable' in outcome) {
-        // The Guard closes the request and records the stop: an answer that names no call releases nothing.
-        try {
-            return settled(await guard.resolve({ type: INTERRUPT_TYPE, approved: false, id: callId, call_sha256: '' }, info, args, resume));
-        } catch (error) {
-            if (!(error instanceof GuardError) || error.reason !== 'call_changed') throw error;
-        }
-        throw stop('call_changed', REASONS.call_changed, pending, outcome.unusable);
-    }
-    const answer = outcome.answer;
-    if (stands && isRecord(answer) && answer.approved === true) return { ticket: kept, key };
-    return settled(await guard.resolve(answer, info, args, resume));
+    if (stands && 'answer' in outcome && isRecord(outcome.answer) && outcome.answer.approved === true) return { ticket: kept, key };
+    return release(outcome, true);
 }
 
 function raised(context: Context, decided: Decided, error: unknown): void {
@@ -723,7 +788,9 @@ function wrapTool<T extends Dict>(tool: T, name: string, context: Context, info:
             let result: unknown;
             try {
                 // Only the private copy of the arguments runs, never the object that LangGraph holds.
-                result = await original.call(tool, call !== null ? { ...call, args } : restore(args), withDecided(config, args), ...rest);
+                result = await context.guard.inside(decided.ticket, () =>
+                    original.call(tool, call !== null ? { ...call, args } : restore(args), withDecided(config, args), ...rest),
+                );
             } catch (error) {
                 raised(context, decided, error);
                 throw error;
@@ -869,7 +936,7 @@ export function guardMiddleware(options: GuardMiddlewareOptions = {}): GuardMidd
             }
             let result: unknown;
             try {
-                result = await handler({ ...asked, toolCall: { ...call, args: decided.ticket.arguments } });
+                result = await guard.inside(decided.ticket, () => handler({ ...asked, toolCall: { ...call, args: decided.ticket.arguments } }));
             } catch (error) {
                 raised(context, decided, error);
                 throw error;

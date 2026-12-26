@@ -62,11 +62,11 @@ test('the granted details are sealed into the session; a refresh without them ke
     const state = new URL(start.headers.get('location')).searchParams.get('state');
     tokenAnswers.push({ access_token: 'at-1', refresh_token: 'rt-1', token_type: 'Bearer', expires_in: 300, authorization_details: GRANTED });
     const cb = await handler.GET(
-        new Request(`https://app.example.com/api/auth/callback?code=c1&state=${state}`, { headers: { cookie: `lumo_pkce=${cookieOf(start, 'lumo_pkce')}` } }),
+        new Request(`https://app.example.com/api/auth/callback?code=c1&state=${state}`, { headers: { cookie: `__Host-lumo_pkce=${cookieOf(start, '__Host-lumo_pkce')}` } }),
         ctx('callback'),
     );
     assert.equal(cb.status, 302);
-    const session = await unseal(cookieOf(cb, 'lumo_session'), SECRET);
+    const session = await unseal(cookieOf(cb, '__Host-lumo_session'), SECRET);
     assert.deepEqual(session.authorizationDetails, GRANTED);
 
     const cfg = resolveConfig(config);
@@ -83,10 +83,10 @@ test('without details the session carries none', async () => {
     const state = new URL(start.headers.get('location')).searchParams.get('state');
     tokenAnswers.push({ access_token: 'at-1', refresh_token: 'rt-1', token_type: 'Bearer', expires_in: 300 });
     const cb = await handler.GET(
-        new Request(`https://app.example.com/api/auth/callback?code=c1&state=${state}`, { headers: { cookie: `lumo_pkce=${cookieOf(start, 'lumo_pkce')}` } }),
+        new Request(`https://app.example.com/api/auth/callback?code=c1&state=${state}`, { headers: { cookie: `__Host-lumo_pkce=${cookieOf(start, '__Host-lumo_pkce')}` } }),
         ctx('callback'),
     );
-    assert.equal('authorizationDetails' in (await unseal(cookieOf(cb, 'lumo_session'), SECRET)), false);
+    assert.equal('authorizationDetails' in (await unseal(cookieOf(cb, '__Host-lumo_session'), SECRET)), false);
 });
 
 test('a wrong list is refused by the config; a wrong function result throws on the sign-in', async () => {

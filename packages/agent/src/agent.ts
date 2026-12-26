@@ -1,4 +1,7 @@
 import {
+    assertCredential,
+    assertCredentialGiven,
+    boundedFetch,
     HttpClient,
     AgentsModule,
     ApprovalsModule,
@@ -366,6 +369,8 @@ export class LumoAgent {
     private readonly issuer: string | undefined;
     private readonly scopes: string[] | undefined;
     private readonly fetchFn: typeof globalThis.fetch;
+    /** `fetchFn` for the requests to LumoAuth whose answer the SDK reads: with limits of size and time. */
+    private readonly readFetch: typeof globalThis.fetch;
     private readonly dpop: DpopProofProvider | undefined;
     private token: TokenState | null = null;
     private refreshPromise: Promise<string> | null = null;
@@ -381,6 +386,11 @@ export class LumoAgent {
         // One credential. An explicit option wins over the environment, and
         // a private key or a secret wins over an API key of the environment.
         const fromEnroll = (options as { [ENROLLMENT]?: LoadedEnrollment })[ENROLLMENT];
+        // An option that is there and empty is an error: the environment or a
+        // stored enrollment would sign in as another agent.
+        assertCredentialGiven(options.clientSecret, 'clientSecret');
+        assertCredentialGiven(options.privateKey, 'privateKey');
+        assertCredentialGiven(options.apiKey, 'apiKey');
         const privateKey = fromEnroll ? undefined : options.privateKey ?? readEnv('LUMOAUTH_AGENT_PRIVATE_KEY', 'AGENT_PRIVATE_KEY');
         const keyId = options.keyId ?? readEnv('LUMOAUTH_AGENT_KEY_ID', 'AGENT_KEY_ID');
         let signer: ClientAssertionSigner | undefined;
@@ -405,6 +415,7 @@ export class LumoAgent {
                 'Pass one of clientSecret, privateKey and apiKey: an agent authenticates with one method.',
             );
         }
+        assertCredential(clientSecret, 'clientSecret (LUMOAUTH_AGENT_CLIENT_SECRET)');
         // The value is in neither message: a key of another kind is a secret too.
         if (apiKey !== '' && (typeof apiKey !== 'string' || !/^agk_[\x21-\x7e]+$/.test(apiKey))) {
             throw new LumoAuthConfigError(
@@ -503,6 +514,7 @@ export class LumoAgent {
             traceparentProvider: options.traceparentProvider,
             origin: this.baseUrl,
         });
+        this.readFetch = boundedFetch(this.fetchFn);
         this.dpop = dpop;
 
         if (!clientId && (clientSecret || signer)) {
@@ -535,7 +547,7 @@ export class LumoAgent {
         this.delegation = new DelegationModule({
             ...address,
             clientId: this.clientId,
-            clientSecret: this.clientSecret,
+            clientSecret: this.clientSecret || undefined,
             redirectUri: options.redirectUri,
             application: options.application,
             agentToken: actorToken,
@@ -767,8 +779,8 @@ export class LumoAgent {
             // With a DPoP signer the proof binds the new token to our key; a
             // `use_dpop_nonce` answer is retried once with the server's nonce.
             res = this.dpop
-                ? await fetchWithDpop(this.fetchFn, url, init, this.dpop)
-                : await this.fetchFn(url, init());
+                ? await fetchWithDpop(this.readFetch, url, init, this.dpop)
+                : await this.readFetch(url, init());
         } catch (error) {
             throw new LumoAuthNetworkError(
                 `Agent authentication failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -888,7 +900,7 @@ export class LumoAgent {
             accessToken: credential,
             tokenType: this.apiKey ? 'Bearer' : (this.token?.tokenType ?? null),
             dpop: this.apiKey ? undefined : this.dpop,
-            fetch: this.fetchFn,
+            fetch: this.readFetch,
         });
         return send(target, init);
     }
@@ -1101,7 +1113,7 @@ export class LumoAgent {
      *   with a `type`, or a `bindingMessage` of more than 255 characters.
      */
     async startUserAuthorization(request: UserAuthorizationRequest): Promise<UserAuthorization> {
-        return this.startCiba(request, this.fetchFn);
+        return this.startCiba(request, this.readFetch);
     }
 
     /**
@@ -1120,7 +1132,7 @@ export class LumoAgent {
             throw new LumoAuthValidationError('authReqId is required: the ID of startUserAuthorization().', [{ field: 'authReqId' }]);
         }
         const what = 'User authorization token request';
-        const res = await this.sendCibaPoll(authReqId, this.fetchFn, options?.signal);
+        const res = await this.sendCibaPoll(authReqId, this.readFetch, options?.signal);
         const body = await readJsonBody(res);
         if (res.ok) {
             if (typeof body.access_token !== 'string' || body.access_token === '') {
@@ -1163,7 +1175,7 @@ export class LumoAgent {
         options: RequireUserAuthorizationOptions = {},
     ): Promise<UserAuthorizationToken> {
         // One trace ID for the start request and every poll.
-        const fetchFn = pinTrace(this.fetchFn);
+        const fetchFn = pinTrace(this.readFetch);
         const started = await this.startCiba(request, fetchFn);
         const body = await pollTokenEndpoint<Record<string, unknown>>(
             (signal) => this.sendCibaPoll(started.authReqId, fetchFn, signal),

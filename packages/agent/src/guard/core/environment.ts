@@ -17,6 +17,8 @@ export interface Env {
     /** The install directories of the SDK itself (SPEC §11.4 `hostConfig`). */
     packageDirs: readonly string[];
     caseInsensitive: boolean;
+    /** Paths are Windows paths: drive letters, `\\`, network shares, short names (SPEC §4.4). */
+    windows: boolean;
     resolveSymlinks: boolean;
     /** Extra variables that path expansion replaces (`$XDG_CONFIG_HOME` ...). */
     variables: Readonly<Record<string, string>>;
@@ -24,20 +26,47 @@ export interface Env {
 
 /** An `Env` from its required members; the others get their defaults. */
 export function makeEnv(values: Pick<Env, 'home' | 'lumoauthHome' | 'cwd'> & Partial<Env>): Env {
-    return {
+    return slashed({
         packageDirs: [],
         caseInsensitive: false,
+        windows: false,
         resolveSymlinks: true,
         variables: {},
         ...values,
+    });
+}
+
+/** On Windows the rules compare paths that are written with `/`. */
+function slashed(env: Env): Env {
+    if (!env.windows) return env;
+    const fix = (path: string): string => path.replace(/\\/g, '/').replace(/(?!^)\/+$/, '');
+    const variables = Object.fromEntries(Object.entries(env.variables).map(([name, value]) => [name, fix(value)]));
+    return {
+        ...env,
+        home: fix(env.home),
+        lumoauthHome: fix(env.lumoauthHome),
+        cwd: fix(env.cwd),
+        packageDirs: env.packageDirs.map(fix),
+        variables,
     };
 }
+
+/** The variables that Windows programs expand, below the home directory. */
+const WINDOWS_VARIABLES: Readonly<Record<string, string>> = {
+    USERPROFILE: '',
+    HOMEPATH: '',
+    APPDATA: '/AppData/Roaming',
+    LOCALAPPDATA: '/AppData/Local',
+};
 
 /** Variable name -> value for `$NAME` / `${NAME}` expansion. */
 export function expansions(env: Env): Record<string, string> {
     const values: Record<string, string> = { HOME: env.home, LUMOAUTH_HOME: env.lumoauthHome };
     for (const [name, value] of Object.entries(env.variables)) {
         if (value && !(name in values)) values[name] = value;
+    }
+    if (env.windows) {
+        for (const [name, below] of Object.entries(WINDOWS_VARIABLES)) if (!(name in values)) values[name] = env.home + below;
     }
     return values;
 }
@@ -95,13 +124,14 @@ export function currentEnv(): Env {
     } catch {
         cwd = home;
     }
-    return {
+    return slashed({
         home,
         lumoauthHome: defaultLumoauthHome(home),
         cwd,
         packageDirs: packageInstallDirs(),
         caseInsensitive: process.platform === 'darwin' || process.platform === 'win32',
+        windows: process.platform === 'win32',
         resolveSymlinks: true,
         variables,
-    };
+    });
 }

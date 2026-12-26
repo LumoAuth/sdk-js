@@ -161,8 +161,9 @@ store before it saves the tokens, so the tokens are only stored under the new ID
 app put on the session before sign-in does not carry over to the new session. If the store fails
 at this step, nobody is signed in and the error goes to your Express error handler.
 
-Sign-out keeps your other session data. Call `req.session.destroy()` yourself if you want to
-remove everything.
+Sign-out gives the session a new ID and keeps your other session data. A request that is still
+running at that moment does not sign the person in again. Call `req.session.destroy()` yourself if
+you want to remove everything.
 
 If `express-session` is not mounted first, every request fails with `500`
 `session_middleware_missing`.
@@ -317,14 +318,21 @@ client key on the application. The keys may be PKCS#8 PEM, a private JWK or a We
 instance and for as long as the sessions: the tokens are bound to it.
 
 Your handlers call APIs with the session's token through `req.lumoAuth.fetch()`, which adds the
-token and, for a DPoP-bound token, a new proof for every request:
+token and, for a DPoP-bound token, a new proof for every request. List the origin of your API in
+`allowedOrigins`:
 
 ```ts
 app.get('/ledger', requireAuth(), async (req, res) => {
-  const answer = await req.lumoAuth!.fetch('https://api.example.com/ledger');
+  const answer = await req.lumoAuth!.fetch('https://api.example.com/ledger', {
+    allowedOrigins: ['https://api.example.com'],
+  });
   res.json(await answer.json());
 });
 ```
+
+Without the list, the token goes to LumoAuth only. A URL with another origin rejects with
+`LumoAuthValidationError`, and nothing is sent. An entry is an exact origin without a path, with
+`https`, or `http` for a loopback host.
 
 These combinations throw `LumoAuthConfigError` when the middleware is created: `clientSecret`
 next to `clientAuth`; a fixed assertion string (`clientAssertion: 'eyJ…'`) or a fixed attestation

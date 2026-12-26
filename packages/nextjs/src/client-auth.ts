@@ -33,7 +33,9 @@ export async function dpopOf(cfg: LumoAuthNextConfig): Promise<DpopProofProvider
     if (cfg.dpop) return cfg.dpop;
     const key = cfg.dpopPrivateKey;
     if (key === undefined) return undefined;
-    const cacheKey = typeof key === 'string' ? key : JSON.stringify(key);
+    // A Web Crypto key has no JSON form (it is `{}` for every key): the object
+    // itself is its cache key. A JWK is one by its members.
+    const cacheKey = typeof key === 'string' || !('kty' in key) ? key : JSON.stringify(key);
     let signer = signers.get(cacheKey);
     if (!signer) {
         signer = WebCryptoDpopSigner.create(key);

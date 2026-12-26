@@ -169,7 +169,8 @@ export type RouteName = keyof typeof ROUTES;
  * ```
  *
  * Throws if a placeholder has no value — a missing org ID should fail loudly
- * at the call site, not as a server-side 404.
+ * at the call site, not as a server-side 404. The values `.` and `..` throw
+ * `LumoAuthValidationError`: they would name another route.
  */
 export function buildPath(
     path: string,
@@ -179,6 +180,11 @@ export function buildPath(
         const value = params[name];
         if (value === undefined || value === null || value === '') {
             throw new Error(`Missing route parameter "${name}" for path ${path}`);
+        }
+        // `.` and `..` stay as they are in `encodeURIComponent()`, and a URL
+        // parser reads `%2E%2E` as `..` too: the request would go to another route.
+        if (/^\.\.?$/.test(String(value))) {
+            throw new LumoAuthValidationError(`The route parameter "${name}" is not an identifier: "." and ".." are not accepted.`, [{ field: name }]);
         }
         return encodeURIComponent(String(value));
     });

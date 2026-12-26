@@ -383,6 +383,15 @@ export {
 } from './utils/trace';
 export { INSPECT, debugText, publicId } from './utils/debug';
 export { MAX_REDIRECTS, sameOriginRedirects, serverFetch } from './utils/redirect';
+export { tokenDestination } from './utils/token-destination';
+export type { TokenDestinationOptions, TokenRequestInit } from './utils/token-destination';
+
+// The limits of size and time for answers that the SDK reads, the cache of
+// an issuer's signing keys, and the check of a credential's characters. For
+// the other packages of the SDK.
+export { MAX_ANSWER_BYTES, MAX_DOCUMENT_BYTES, DOCUMENT_LIMITS, boundedFetch, type BoundedFetchOptions } from './utils/bounded-fetch';
+export { KeySetCache, KEY_SET_RETRY_MS, keySizeAccepted } from './utils/key-set';
+export { assertCredential, assertCredentialGiven } from './utils/credential';
 
 // ─── Environment names ────────────────────────────────────────────────
 export { readEnv, pickEnv, firstSet, envFlag } from './utils/env';

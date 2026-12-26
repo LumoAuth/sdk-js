@@ -29,6 +29,8 @@ export interface SdkCatalog {
     defaultPathArgs: string[];
     pathPrefixes: string[];
     defaultCommandArgs: string[];
+    commandTailArgs: string[];
+    treeWords: string[];
     packages: { python: string[]; npm: string[] };
     adminCommands: string[];
     adminModules: string[];

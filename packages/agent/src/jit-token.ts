@@ -1,5 +1,5 @@
 import { constants, createPublicKey, verify as cryptoVerify, type KeyObject } from 'node:crypto';
-import { LumoAuthConfigError, LumoAuthError } from '@lumoauth/shared';
+import { LumoAuthConfigError, LumoAuthError, keySizeAccepted } from '@lumoauth/shared';
 import { JwksCache, trustedIssuer, type AccessTokenClaims } from './access-token';
 import type { AAuthJwk } from './keys';
 
@@ -200,6 +200,7 @@ export async function verifyJitToken(token: string, options: VerifyJitTokenOptio
         throw new JitTokenError(`the signing key does not fit alg ${alg}`);
     }
     if (jwk.alg !== undefined && jwk.alg !== alg) throw new JitTokenError(`the signing key is for alg ${String(jwk.alg)}`);
+    if (!keySizeAccepted(jwk)) throw new JitTokenError('the signing key is not an RSA key of 2048 to 8192 bits');
     let key: KeyObject;
     try {
         key = createPublicKey({ key: jwk as never, format: 'jwk' });

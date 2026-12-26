@@ -49,6 +49,16 @@ export function appOrigin(
     }
 }
 
+/**
+ * Whether the app's origin is `https://`, from request headers alone (a
+ * server component has no URL). `undefined` when they do not say it.
+ */
+export function secureFromHeaders(headers: Headers, cfg: Pick<LumoAuthNextConfig, 'redirectUri'>): boolean | undefined {
+    if (cfg.redirectUri) return new URL(cfg.redirectUri).protocol === 'https:';
+    const forwarded = firstValue(headers.get('x-forwarded-proto')).toLowerCase();
+    return forwarded === 'https' ? true : forwarded === 'http' ? false : undefined;
+}
+
 /** The redirect URI that a sign-in from `origin` sends to LumoAuth. */
 export function callbackUrl(origin: string, cfg: Pick<LumoAuthNextConfig, 'redirectUri'>): string {
     return cfg.redirectUri || origin + CALLBACK_PATH;

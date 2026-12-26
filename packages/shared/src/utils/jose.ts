@@ -9,6 +9,7 @@
 // Node-only surface for agents.)
 
 import { LumoAuthConfigError } from '../errors';
+import { keySizeAccepted } from './key-set';
 
 /** The JWS algorithms LumoAuth accepts and signs with (RS, PS, ES with 256, 384, 512). */
 export type JwsAlgorithm = 'RS256' | 'RS384' | 'RS512' | 'PS256' | 'PS384' | 'PS512' | 'ES256' | 'ES384' | 'ES512';
@@ -324,10 +325,11 @@ export function decodeJws(token: string): JwsParts | undefined {
 /**
  * Check the signature of a decoded JWS with a public JWK and `alg`.
  * `false` for a wrong signature, and for a key that does not fit `alg`
- * (type, curve or its own `alg`); private members of the JWK are ignored.
+ * (type, curve or its own `alg`) or is an RSA key outside 2048 to 8192 bits;
+ * private members of the JWK are ignored.
  */
 export async function verifyJwsSignature(parts: JwsParts, jwk: JsonWebKey, alg: JwsAlgorithm): Promise<boolean> {
-    if (!isJwsAlgorithm(alg) || typeof jwk !== 'object' || jwk === null || jwkMismatch(jwk, alg)) return false;
+    if (!isJwsAlgorithm(alg) || typeof jwk !== 'object' || jwk === null || jwkMismatch(jwk, alg) || !keySizeAccepted(jwk)) return false;
     let key: CryptoKey;
     try {
         key = await subtle().importKey('jwk', pick(jwk, PUBLIC_MEMBERS), importAlgorithm(alg), false, ['verify']);

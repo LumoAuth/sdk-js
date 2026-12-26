@@ -1,4 +1,4 @@
-import { LumoAuthAddress, checkAuthorizationDetails, normalizeCustomDomain, pickEnv, signOutAllowedOrigins, type AuthorizationDetail, type ClientAuthentication, type DpopProofProvider, type JwsPrivateKey } from '@lumoauth/shared';
+import { LumoAuthAddress, assertCredentialGiven, checkAuthorizationDetails, normalizeCustomDomain, pickEnv, signOutAllowedOrigins, type AuthorizationDetail, type ClientAuthentication, type DpopProofProvider, type JwsPrivateKey } from '@lumoauth/shared';
 import { DEFAULT_DOMAIN } from './defaults';
 import { checkAllowedLoginParams, checkSignInParams, type LoginLinkParam, type SignInParams } from './authorization-params';
 
@@ -250,6 +250,8 @@ export function resolveConfig(overrides: Partial<LumoAuthNextConfig> = {}): Lumo
     const env = process.env;
     // A malformed value throws here, with the option's name.
     const customDomain = normalizeCustomDomain(overrides.customDomain || env.NEXT_PUBLIC_LUMOAUTH_CUSTOM_DOMAIN);
+    // A secret that the app passed and that is empty never gives way to the environment's.
+    assertCredentialGiven(overrides.clientSecret, '@lumoauth/nextjs: clientSecret');
     const cfg: LumoAuthNextConfig = {
         // A custom domain wins over the region's base URL.
         domain:

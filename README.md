@@ -327,9 +327,14 @@ organization as it is. `lumo.api` needs `orgId` on a custom domain, because
 the generated client writes the segment into every path.
 
 A path that you write must start with `/`. `delegation.request()` also takes a
-full `https://` URL of the API that the delegated token is for. Every other
+full `https://` URL of the API that the delegated token is for, when you list
+its origin in `allowedOrigins`. Every other
 text throws `LumoAuthValidationError` before a token is read, so that a
-credential never goes to a host that you did not name.
+credential never goes to a host that you did not name. An `http://` URL is
+accepted for a loopback address only.
+
+An ID that goes into a path, such as an approval token or a user ID, must not
+be `.` or `..`. Such a value throws `LumoAuthValidationError` before any request.
 
 Outside a browser page, no request follows a redirect to another origin. The
 SDK follows a redirect of the same origin, at most 5 times. A redirect to
@@ -337,6 +342,12 @@ another origin throws `LumoAuthNetworkError`, and the other host receives no
 request. Set `baseUrl` to the address that answers, with `https`.
 
 ### Credentials
+
+A credential is visible ASCII text. A value with a line break, white space or
+another character throws `LumoAuthConfigError`, and the message never holds the
+value. Trim a secret that you read from a file. An option that you pass and
+that is empty throws too: the SDK never uses the environment variable in its
+place.
 
 LumoAuth accepts three kinds of credential on the namespace calls. What you
 can call depends on the kind. The `poppy` namespace uses a fourth one.
@@ -936,8 +947,17 @@ const delegated = await agent.delegation.exchange('session-1', ['documents:read'
 });
 
 // 3. Or make the request directly with the delegated token.
-const res = await agent.delegation.request('session-1', 'GET', 'https://api.example.com/documents/abc');
+const res = await agent.delegation.request('session-1', 'GET', 'https://api.example.com/documents/abc', {
+  allowedOrigins: ['https://api.example.com'], // may get the delegated token
+});
 ```
+
+The delegated token goes to LumoAuth only, unless `allowedOrigins` lists the
+origin of the API. A URL with another origin throws `LumoAuthValidationError`,
+and nothing is sent. An entry is an exact origin: scheme, host and port,
+without a path. It must use `https`, except on a loopback host. Write the list
+in your code. Never build it from the URL of the call, because that URL can
+come from a model or from the result of a tool.
 
 The third argument of `exchange()` and the fourth of `delegateToSubAgent()`
 take these options:

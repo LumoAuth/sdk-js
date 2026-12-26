@@ -118,7 +118,8 @@ export function signSignatureBase(signatureBase: string, privateKey: KeyObject):
  * Dispatches on key type like the LumoAuth server does, for Ed25519 and RSA
  * keys only: a signature made with an EC P-256 key, which the server also
  * accepts from agents, does not verify here. The signature must be
- * base64url (the form the LumoAuth SDKs send).
+ * base64url (the form the LumoAuth SDKs send). An RSA key outside 2048 to
+ * 8192 bits does not verify.
  */
 export function verifySignatureBase(
     signatureBase: string,
@@ -127,6 +128,9 @@ export function verifySignatureBase(
 ): boolean {
     const data = Buffer.from(signatureBase, 'utf8');
     const sig = Buffer.from(signatureB64url, 'base64url');
+    // Before the signature: the cost of an RSA check grows with the size of the key.
+    const bits = publicKey.asymmetricKeyDetails?.modulusLength;
+    if (bits !== undefined && (bits < 2048 || bits > 8192)) return false;
     if (publicKey.asymmetricKeyType === 'ed25519') {
         return cryptoVerify(null, data, publicKey, sig);
     }

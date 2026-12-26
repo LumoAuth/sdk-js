@@ -22,6 +22,7 @@ import {
     type LumoAuthError,
 } from '../errors';
 import { basicAuthorization } from './http';
+import { assertCredential } from './credential';
 import { defaultJwsAlgorithm, randomJwtId, signJws, type JwsAlgorithm, type JwsPrivateKey } from './jose';
 
 const JWT_BEARER_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
@@ -130,6 +131,7 @@ export function checkClientAuthentication(auth: ClientAuthentication, clientId: 
         case 'client_secret_post':
         case 'client_secret_basic':
             if (!auth.clientSecret) throw new LumoAuthConfigError(`${caller}() with '${auth.method}' needs clientSecret.`);
+            assertCredential(auth.clientSecret, 'clientSecret');
             return;
         case 'private_key_jwt': {
             if ('privateKey' in auth && auth.privateKey) {

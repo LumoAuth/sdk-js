@@ -268,7 +268,7 @@ test('delegation with a signer: proof on the exchange, DPoP scheme on request()'
     assert.equal(exchange.proof.htu, TOKEN_URL);
     assert.equal(exchange.body.get('actor_token'), 'agent-tok');
 
-    await agent.delegation.request('s1', 'GET', 'https://api.example.com/v1/items');
+    await agent.delegation.request('s1', 'GET', 'https://api.example.com/v1/items', { allowedOrigins: ['https://api.example.com'] });
     const req = seen.find((s) => s.url === 'https://api.example.com/v1/items');
     assert.equal(req.authorization, 'DPoP delegated-tok');
     assert.equal(req.proof.htm, 'GET');

@@ -671,7 +671,7 @@ export class BackendAuthModule extends AuthModule {
             headers,
         );
         if (typeof data.auth_req_id !== 'string' || data.auth_req_id === '' || typeof data.expires_in !== 'number') {
-            throw new LumoAuthValidationError('The backchannel authentication answer lacks auth_req_id or expires_in.', [data]);
+            throw new LumoAuthValidationError('The backchannel authentication answer lacks auth_req_id or expires_in.', [{ members: Object.keys(data ?? {}) }]);
         }
         return {
             authReqId: data.auth_req_id,

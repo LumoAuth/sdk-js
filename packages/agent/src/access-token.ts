@@ -1,5 +1,17 @@
 import { constants, createHash, createPublicKey, verify as cryptoVerify, type KeyObject } from 'node:crypto';
-import { DPOP_SCHEME, LumoAuthConfigError, LumoAuthError, apiBaseOfIssuer, dpopHtu, normalizeCustomDomain, type AuthorizationDetail } from '@lumoauth/shared';
+import {
+    DOCUMENT_LIMITS,
+    DPOP_SCHEME,
+    KeySetCache,
+    LumoAuthConfigError,
+    LumoAuthError,
+    apiBaseOfIssuer,
+    boundedFetch,
+    dpopHtu,
+    keySizeAccepted,
+    normalizeCustomDomain,
+    type AuthorizationDetail,
+} from '@lumoauth/shared';
 import { jwkThumbprint, type AAuthJwk } from './keys';
 
 /**
@@ -14,11 +26,13 @@ import { jwkThumbprint, type AAuthJwk } from './keys';
  * `application/at+jwt`; `alg` is an asymmetric JWS algorithm (`none` and
  * HMAC are refused); `kid` resolves in the issuer's JWKS, which is read from
  * `{issuer}/.well-known/openid-configuration` → `jwks_uri` (on a custom
- * domain: `{domain}/api/v1/.well-known/openid-configuration`) and cached, with
- * one refetch on an unknown `kid`; signature; `iss`; `aud` contains the
- * resource; `exp` / `nbf` with a clock skew (default 60 s); `token_use` is
- * not `test`; and, when the token carries `cnf.jkt`, the RFC 9449 proof
- * binding of the incoming request.
+ * domain: `{domain}/api/v1/.well-known/openid-configuration`) and cached for
+ * 10 minutes, with one refetch on an unknown `kid`; an RSA key has 2048 to
+ * 8192 bits; signature; `iss`; `aud` contains the resource; `exp` / `nbf`
+ * with a clock skew (default 60 s); `token_use` is not `test`; and, when the
+ * token carries `cnf`, the RFC 9449 proof binding of the incoming request. A
+ * `cnf` without `jkt` names a binding that the SDK cannot check, so the
+ * token is refused.
  */
 
 // ─── Types ────────────────────────────────────────────────────────────
@@ -167,8 +181,6 @@ export function dpopMaxAgeSeconds(option: number | undefined | null): number {
     }
     return option;
 }
-/** Do not hammer the JWKS endpoint on a stream of unknown kids. */
-const JWKS_REFETCH_INTERVAL_MS = 30_000;
 
 const JWS_VERIFIERS: Record<string, (data: Buffer, key: KeyObject, sig: Buffer) => boolean> = {
     RS256: (d, k, s) => cryptoVerify('sha256', d, k, s),
@@ -209,40 +221,28 @@ function p1363(key: KeyObject) {
 
 /** Per-issuer JWKS cache with discovery and a throttled refetch on unknown `kid`. */
 export class JwksCache {
-    private readonly entries = new Map<string, { keys: AAuthJwk[]; missRefetchAt: number; refetch?: Promise<AAuthJwk[]> }>();
+    private readonly keySets = new KeySetCache<AAuthJwk>();
 
     constructor(private readonly fetchFn?: typeof globalThis.fetch) {}
 
     /**
-     * Find `kid` in the issuer's JWKS. An unknown `kid` triggers one refetch
+     * Find `kid` in the issuer's JWKS. The keys are used for 10 minutes and
+     * then read again. When that fails, the old keys are used until 1 hour
+     * after the last successful read. An unknown `kid` triggers one refetch
      * (a key rotation); repeated misses refetch at most every 30 s, so a
-     * stream of bogus tokens cannot hammer the JWKS endpoint. Misses in
-     * between share the outcome of the last refetch, also a failed one. The
-     * cached keys stay when it fails.
+     * stream of bogus tokens cannot hammer the JWKS endpoint. Concurrent
+     * callers share one request, and a failed request is repeated after 30 s
+     * at the earliest.
      *
      * @throws AccessTokenError `jwks_fetch_failed` when the keys cannot be read.
      */
     async find(issuer: string, kid: string, fetchFn?: typeof globalThis.fetch): Promise<AAuthJwk | undefined> {
-        const doFetch = fetchFn ?? this.fetchFn ?? globalThis.fetch;
-        let entry = this.entries.get(issuer);
-        if (!entry) {
-            entry = { keys: await fetchJwks(issuer, doFetch), missRefetchAt: 0 };
-            this.entries.set(issuer, entry);
-        }
-        const cached = entry.keys.find((k) => k.kid === kid);
-        if (cached) return cached;
-        if (!entry.refetch || Date.now() - entry.missRefetchAt >= JWKS_REFETCH_INTERVAL_MS) {
-            entry.missRefetchAt = Date.now();
-            entry.refetch = fetchJwks(issuer, doFetch);
-        }
-        entry.keys = await entry.refetch;
-        return entry.keys.find((k) => k.kid === kid);
+        return this.keySets.find(issuer, kid, () => fetchJwks(issuer, fetchFn ?? this.fetchFn ?? globalThis.fetch));
     }
 
     /** Drop the cached keys of one issuer, or of all when omitted. */
     clear(issuer?: string): void {
-        if (issuer) this.entries.delete(issuer);
-        else this.entries.clear();
+        this.keySets.clear(issuer || undefined);
     }
 }
 
@@ -271,7 +271,7 @@ export function trustedIssuer(options: { issuer?: string; customDomain?: string 
 
 async function fetchJwks(issuer: string, doFetch: typeof globalThis.fetch): Promise<AAuthJwk[]> {
     try {
-        return await readJwks(issuer, doFetch);
+        return await readJwks(issuer, boundedFetch(doFetch, DOCUMENT_LIMITS));
     } catch (error) {
         if (error instanceof AccessTokenError) throw error;
         // No connection, a timeout, or an answer that is not JSON.
@@ -488,6 +488,10 @@ export async function verifyAccessToken(
     // DPoP binding (RFC 9449 §7.1).
     const cnf = isObject(claims.cnf) ? claims.cnf : undefined;
     const jkt = typeof cnf?.jkt === 'string' ? cnf.jkt : undefined;
+    if (claims.cnf !== undefined && !jkt) {
+        // Bound to something else, for example a certificate (`x5t#S256`).
+        throw new AccessTokenError('Access token is bound to a key that this verifier cannot check (cnf without jkt)', 'invalid_token');
+    }
     if (jkt) {
         await verifyDpopBinding(token, jkt, options);
     } else if (options.requireDpop) {
@@ -513,6 +517,11 @@ async function verifyDpopBinding(token: string, jkt: string, options: VerifyAcce
     if (!incoming.proof) {
         throw new AccessTokenError('DPoP proof required for sender-constrained token', 'invalid_dpop_proof');
     }
+    // Before any signature is checked: a proof of another key is refused at once.
+    const key = proofThumbprint(incoming.proof);
+    if (key !== undefined && key !== jkt) {
+        throw new AccessTokenError('DPoP key does not match token binding', 'invalid_dpop_proof');
+    }
     const proof = await verifyDpopProof(incoming.proof, {
         method: incoming.method,
         url: incoming.url,
@@ -526,6 +535,16 @@ async function verifyDpopBinding(token: string, jkt: string, options: VerifyAcce
     }
 }
 
+/** The thumbprint of the key that a proof names, or `undefined` when it cannot be read: `verifyDpopProof()` says why. */
+function proofThumbprint(proof: string): string | undefined {
+    try {
+        const header = decodeSegment(proof.split('.')[0]);
+        return isObject(header) && isObject(header.jwk) ? jwkThumbprint(header.jwk as unknown as AAuthJwk) : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
 function assertAlgMatchesKey(alg: string, jwk: AAuthJwk): void {
     const compatible =
         (jwk.kty === 'RSA' && (alg.startsWith('RS') || alg.startsWith('PS'))) ||
@@ -536,6 +555,9 @@ function assertAlgMatchesKey(alg: string, jwk: AAuthJwk): void {
     }
     if (jwk.alg && jwk.alg !== alg) {
         throw new AccessTokenError(`Algorithm ${alg} does not match key alg ${jwk.alg}`, 'invalid_token');
+    }
+    if (!keySizeAccepted(jwk)) {
+        throw new AccessTokenError('The signing key is not an RSA key of 2048 to 8192 bits', 'invalid_token');
     }
 }
 
@@ -614,6 +636,9 @@ export async function verifyDpopProof(proof: string, options: VerifyDpopProofOpt
     }
     if (typeof jwk.alg === 'string' && jwk.alg !== alg) {
         throw new AccessTokenError('DPoP proof jwk alg does not match the header', 'invalid_dpop_proof');
+    }
+    if (!keySizeAccepted(jwk)) {
+        throw new AccessTokenError('DPoP proof jwk is not an RSA key of 2048 to 8192 bits', 'invalid_dpop_proof');
     }
 
     let publicKey: KeyObject;

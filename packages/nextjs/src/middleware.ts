@@ -5,20 +5,27 @@ import { resolveConfig, type LumoAuthNextConfig } from './config';
 import { LOGIN_PATH } from './defaults';
 import { appOrigin } from './origin';
 import {
-    SESSION_COOKIE,
     REFRESHED_SESSION_HEADER,
     cookieOptions,
+    deletionOptions,
     isSessionLive,
     isTokenStale,
-    seal,
-    unseal,
-    type ServerSession,
+    readSession,
+    sealSession,
+    sessionCookieName,
 } from './session-cookie';
+import { pathMatcher } from './protect';
 
 export interface MiddlewareOptions extends Partial<LumoAuthNextConfig> {
     /**
-     * Paths requiring a session. Accepts globs (`/dashboard/:path*`), regexes,
+     * Paths requiring a session: a list of patterns and regular expressions,
      * or a predicate. Everything else is public.
+     *
+     * In a pattern, `:name` is one path segment (`/projects/:id/settings`),
+     * `:name?` is at most one, `:name+` is one or more, `:name*` is any number
+     * (`/dashboard/:path*` includes `/dashboard`), and `*` is any text. A
+     * pattern that can match no path throws `LumoAuthConfigError` when the
+     * middleware is created.
      */
     protect?: Array<string | RegExp> | ((req: NextRequest) => boolean);
     /**
@@ -31,14 +38,15 @@ export interface MiddlewareOptions extends Partial<LumoAuthNextConfig> {
     refresh?: boolean;
 }
 
-/** Turn `/dashboard/:path*` into a RegExp. */
-function toMatcher(pattern: string | RegExp): RegExp {
-    if (pattern instanceof RegExp) return pattern;
-    const source = pattern
-        .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
-        .replace(/\/:path\*/g, '(?:/.*)?')
-        .replace(/\*/g, '.*');
-    return new RegExp(`^${source}$`);
+/**
+ * Keep a response out of every cache: it sets or deletes the session cookie,
+ * or sends the visitor to sign in. A shared cache that kept it would give
+ * one person's cookie to others.
+ */
+function neverCached<T extends Response>(res: T): T {
+    res.headers.set('Cache-Control', 'private, no-store');
+    res.headers.set('CDN-Cache-Control', 'no-store');
+    return res;
 }
 
 /**
@@ -49,8 +57,13 @@ function toMatcher(pattern: string | RegExp): RegExp {
  * import { lumoAuthMiddleware } from '@lumoauth/nextjs/server';
  *
  * export default lumoAuthMiddleware({ protect: ['/dashboard/:path*'] });
- * export const config = { matcher: ['/((?!_next|.*\\..*).*)'] };
+ * export const config = { matcher: ['/((?!_next/static|_next/image).*)'] };
  * ```
+ *
+ * The `matcher` decides which requests reach the middleware. Do not leave out
+ * paths that contain a dot: `/dashboard/report.pdf` and a dynamic route such
+ * as `/users/[name]` would then be open. A page that needs a session also
+ * calls `protectPage()`, which does not depend on a pattern.
  *
  * ## Why refresh belongs here
  *
@@ -73,37 +86,39 @@ function toMatcher(pattern: string | RegExp): RegExp {
  */
 export function lumoAuthMiddleware(options: MiddlewareOptions = {}) {
     const { protect = [], refresh = true, ...configOverrides } = options;
+    // Checked now: a pattern that can match no path stops the start.
+    const isProtectedPath = typeof protect === 'function' ? null : pathMatcher(protect);
 
     return async function middleware(req: NextRequest) {
         const isProtected =
-            typeof protect === 'function'
-                ? protect(req)
-                : protect.map(toMatcher).some((m) => m.test(req.nextUrl.pathname));
+            typeof protect === 'function' ? protect(req) : isProtectedPath!(req.nextUrl.pathname);
 
         const cfg = resolveConfig(configOverrides);
         // req.nextUrl.origin is the address Next.js listens on, which behind a
         // proxy is not the one the browser used. See appOrigin().
         const origin = appOrigin(req, cfg);
-        const rawCookie = req.cookies.get(SESSION_COOKIE)?.value;
-        const session = await unseal<ServerSession>(rawCookie, cfg.secret);
+        const secure = origin.startsWith('https:');
+        const { session, sent } = await readSession((name) => req.cookies.get(name)?.value, secure, cfg.secret);
+        /** Delete the session cookies that the browser sent, all or those with another name than `keep`. */
+        const dropCookies = (res: NextResponse, keep?: string): NextResponse => {
+            for (const name of sent) {
+                if (name !== keep) res.cookies.set(name, '', deletionOptions(name, secure));
+            }
+            return res;
+        };
 
         // ── No live session ──────────────────────────────────────────
         if (!isSessionLive(session)) {
             if (!isProtected) {
-                if (!rawCookie) return NextResponse.next();
-                const res = NextResponse.next();
-                res.cookies.delete(SESSION_COOKIE);
-                return res;
+                return sent.length > 0 ? neverCached(dropCookies(NextResponse.next())) : NextResponse.next();
             }
             const login = new URL(LOGIN_PATH, origin);
             login.searchParams.set('return_to', req.nextUrl.pathname + req.nextUrl.search);
-            const res = NextResponse.redirect(login);
             // Drop the cookie whenever one was sent but is unusable — expired,
             // tampered with, or sealed under a rotated secret. Keying this on a
             // successfully parsed session would skip exactly the case that
             // needs clearing, and the browser would resend it forever.
-            if (rawCookie) res.cookies.delete(SESSION_COOKIE);
-            return res;
+            return neverCached(dropCookies(NextResponse.redirect(login)));
         }
 
         // ── Live session, token still good ───────────────────────────
@@ -116,7 +131,7 @@ export function lumoAuthMiddleware(options: MiddlewareOptions = {}) {
             if (!isProtected) return NextResponse.next();
             const login = new URL(LOGIN_PATH, origin);
             login.searchParams.set('return_to', req.nextUrl.pathname + req.nextUrl.search);
-            return NextResponse.redirect(login);
+            return neverCached(NextResponse.redirect(login));
         }
 
         // The shared refresh sends the client secret of a confidential client.
@@ -130,7 +145,7 @@ export function lumoAuthMiddleware(options: MiddlewareOptions = {}) {
             return isProtected ? failureResponse(renewal.failure) : NextResponse.next();
         }
         if ('session' in renewal) {
-            const sealed = await seal(renewal.session, cfg.secret);
+            const sealed = await sealSession(renewal.session, cfg.secret);
 
             // Forward to the page rendering THIS request...
             const headers = new Headers(req.headers);
@@ -138,9 +153,10 @@ export function lumoAuthMiddleware(options: MiddlewareOptions = {}) {
             const res = NextResponse.next({ request: { headers } });
 
             // ...and persist for the next one.
-            const opts = cookieOptions(cfg.sessionMaxAge!, origin.startsWith('https:'));
-            res.cookies.set(SESSION_COOKIE, sealed, opts);
-            return res;
+            const name = sessionCookieName(secure);
+            res.cookies.set(name, sealed, cookieOptions(cfg.sessionMaxAge!, secure));
+            // A cookie of an earlier version, with the plain name, has no use now.
+            return neverCached(dropCookies(res, name));
         }
         // The refresh token was rejected — revoked, rotated away, or the
         // session ended server-side. Treat it as signed out rather than
@@ -148,7 +164,6 @@ export function lumoAuthMiddleware(options: MiddlewareOptions = {}) {
         const res = isProtected
             ? NextResponse.redirect(new URL(LOGIN_PATH, origin))
             : NextResponse.next();
-        res.cookies.delete(SESSION_COOKIE);
-        return res;
+        return neverCached(dropCookies(res));
     };
 }

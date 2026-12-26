@@ -712,7 +712,8 @@ ends every delegated token of that grant, and returns `true`. Without
 
 When your application already holds the person's access token, call
 `agent.delegation.setUserToken('session-1', accessToken)` instead of the
-consent steps. The token types and the `resource` option are explained in the
+consent steps. A session belongs to one person at a time: this call, and a new
+consent, end the delegated token that the session had before. The token types and the `resource` option are explained in the
 [workspace guide](../../README.md#act-on-a-users-behalf-delegation).
 
 ### Call an outside API with the token vault
@@ -795,7 +796,22 @@ What you get:
 - **Approvals for one exact call.** The Guard writes the approval text from the tool name and
   the arguments. It binds the approval to a SHA-256 digest of the call and runs only that call.
   Changed arguments at resume are refused. A LumoAuth approval is redeemed for that digest
-  before the tool runs.
+  before the tool runs. A refusal stays a refusal, also when the agent gets the capability while
+  the run waits. After an approval the Guard decides the call again, so a suspended agent or a
+  protected path still stops it.
+- **One session for an agent and its sub-agents.** The calls of an agent that a guarded tool
+  runs belong to the session of the outer call. Untrusted content that the inner agent read
+  then counts for the outer agent too. Wrap the tools of the inner agent as well.
+- **Approval text that states what is missing.** The text shows at most five lines about the
+  arguments: commands first, then who, how much and where, then the arguments that the tool's
+  schema declares. When a call has more, the last line says how many are not shown. Secret
+  values are hidden. A value that a shell would run is always shown.
+- **Protected files.** Credential stores and the Guard's own files are blocked. Files that can
+  run code later ask first, such as `.claude/settings.json`, `.mcp.json` and Git hooks. The
+  Guard checks a path in every form in which a program can open it, and follows links.
+- **Whole folders.** A search, copy or deletion of a folder that holds a credential store asks
+  first, for example of the home directory. A search inside a project does not. A `.env` file
+  inside the searched folder is not noticed. Add such a path to `extraProtectedPaths`.
 - **A kill switch.** Suspend the agent in LumoAuth: its next tool call is blocked at most
   `refreshSeconds` later (60 by default, 30 at least). An agent that cannot reach LumoAuth runs
   for at most 360 seconds on its last answer, and then every call is blocked.
@@ -803,6 +819,13 @@ What you get:
   `await guard.run(() => generateText({ model, tools, prompt }))`.
 - **Reporting is off by default.** Receipts and token counts are sent only when you say yes in
   set-up or in the settings.
+
+With the Claude Agent SDK, set `settingSources: []` in the options unless your agent needs the
+settings of the machine. Claude Code then loads no hooks, permissions or MCP servers from
+files that a tool could have changed.
+
+On Windows the rules read drive letters, `\\`, network paths, short names and names without
+regard to case. These rules are tested with Windows paths on Linux, and not on a Windows machine.
 
 A call that does not run throws a `GuardError` (`ToolBlocked`, `ApprovalDenied`,
 `ApprovalTimeout`, `ApprovedCallChanged`, `BudgetExceeded` and others). Each adapter gives
@@ -964,9 +987,12 @@ the plain function `verifyAccessToken(token, { issuer, resource, … })` does
 the same with a process-wide key cache.
 
 The verifier fetches the organization's keys from
-`{issuer}/.well-known/openid-configuration` (`jwks_uri`), caches them and
-fetches them again once when a token names an unknown `kid`. Pass `jwks` to
-skip the network. For an organization on its own domain, pass
+`{issuer}/.well-known/openid-configuration` (`jwks_uri`) and caches them for
+10 minutes, so a key that LumoAuth removed stops working after that time. When
+the keys cannot be fetched, the old ones are used for at most 1 hour after the
+last fetch, and then every token is refused with `jwks_fetch_failed`. An unknown
+`kid` causes a new fetch at most every 30 seconds. Pass `jwks` to skip the
+network. For an organization on its own domain, pass
 `customDomain: 'auth.acme.com'` in place of `issuer`. The trusted issuer is
 then `https://auth.acme.com`, and the discovery document is
 `https://auth.acme.com/api/v1/.well-known/openid-configuration`. It checks:
@@ -982,7 +1008,14 @@ then `https://auth.acme.com`, and the discovery document is
   not used before. Its `iat` is at most 60 seconds old and at most 60
   seconds ahead. `dpopMaxAgeSeconds` raises the accepted age up to 300, and a
   higher value is a `LumoAuthConfigError`. `requireDpop: true` refuses tokens
-  without `cnf.jkt`.
+  without `cnf.jkt`;
+- a `cnf` without `jkt` names a binding that the SDK cannot check, for example
+  a client certificate, so the token is refused;
+- an RSA key has 2048 to 8192 bits, for the token and for the proof.
+
+`url` is the address that the client called. Behind a proxy your server sees
+another one: build `url` from your configured public address, or set
+`publicOrigin` of `createBearerAuthenticator()`.
 
 The result is the typed claims: `sub` (`agent_agt_…` or a user id),
 `scope` (`accessTokenScopes(claims)` splits it), `is_agent`,
@@ -1141,7 +1174,8 @@ const claims = await verifyAuthToken(bearer, {
 // Then check the request signature against claims.cnf.jwk.
 ```
 
-`verifyAuthToken()` fetches the issuer's keys unless you pass `jwks`. With
+`verifyAuthToken()` fetches the issuer's keys unless you pass `jwks`, and
+caches them as `verifyAccessToken()` does. With
 `customDomain` in place of `issuer`, it reads the issuer and the keys from the
 domain: see [AAuth on a custom domain](#aauth-on-a-custom-domain). It
 accepts only asymmetric algorithms, so `HS*` and `none` always fail. It allows

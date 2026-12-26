@@ -1,16 +1,20 @@
 import { serverFetch } from '../utils/redirect';
+import { LOOPBACK_HOSTS, tokenDestination, type TokenDestinationOptions } from '../utils/token-destination';
 import { INSPECT, debugText, publicId } from '../utils/debug';
 import {
     LumoAuthApiError,
     LumoAuthConfigError,
     LumoAuthNetworkError,
     LumoAuthPermissionDeniedError,
+    LumoAuthValidationError,
     errorFromBodyCode,
     retryAfterSeconds,
 } from '../errors';
 import { LumoAuthAddress } from '../routes';
 import { DPOP_SCHEME, fetchWithDpop, type DpopProofProvider } from '../utils/dpop';
 import { basicAuthorization } from '../utils/http';
+import { boundedFetch } from '../utils/bounded-fetch';
+import { assertCredential, assertCredentialGiven } from '../utils/credential';
 import { generateCodeChallenge, generateCodeVerifier, generateState } from '../utils/pkce';
 
 /**
@@ -226,7 +230,10 @@ export class DelegationModule {
     private readonly clientId: string;
     private readonly clientSecret: string;
     private readonly agentToken: () => string | Promise<string>;
+    /** For `request()`: the answer goes to the application as it is. */
     private readonly fetchFn: typeof globalThis.fetch;
+    /** For the requests to LumoAuth whose answer this module reads. */
+    private readonly formFetch: typeof globalThis.fetch;
     private readonly dpop: DpopProofProvider | undefined;
     private readonly clientAuthentication: TokenExchangeClientAuthentication;
     private readonly clientAssertion: (() => string | Promise<string>) | undefined;
@@ -236,15 +243,20 @@ export class DelegationModule {
 
     /** User consent tokens, keyed by session id. */
     private readonly userTokens = new Map<string, UserTokens>();
-    /** Cached delegated tokens, keyed by session id. */
+    /** The last delegated token of each session. `setUserTokens()` forgets it, because its subject may be another person. */
     private readonly delegatedTokens = new Map<string, string>();
 
     constructor(config: DelegationModuleConfig) {
         this.address = new LumoAuthAddress(config).required();
         this.clientId = config.clientId;
+        for (const [name, secret] of [['clientSecret', config.clientSecret], ['application.clientSecret', config.application?.clientSecret]] as const) {
+            assertCredentialGiven(secret, name);
+            assertCredential(secret, name);
+        }
         this.clientSecret = config.clientSecret ?? '';
         this.agentToken = config.agentToken;
         this.fetchFn = serverFetch(config.fetch);
+        this.formFetch = boundedFetch(this.fetchFn);
         this.dpop = config.dpop;
         this.application = config.application?.clientId
             ? { ...config.application, redirectUri: config.application.redirectUri ?? config.redirectUri }
@@ -376,7 +388,8 @@ export class DelegationModule {
         if (!res.ok) return false;
 
         const body = (await res.json()) as TokenEndpointResponse;
-        this.userTokens.set(sessionId, {
+        if (typeof body?.access_token !== 'string' || body.access_token === '') return false;
+        this.setUserTokens(sessionId, {
             accessToken: body.access_token,
             refreshToken: body.refresh_token ?? null,
             expiresAt: Date.now() + (body.expires_in ?? 3600) * 1000,
@@ -388,9 +401,18 @@ export class DelegationModule {
     /**
      * Register a pre-existing user access token for delegation — for when
      * you already hold a user token from an existing OAuth session.
+     *
+     * A delegated token of the session from before this call is forgotten:
+     * the next `request()` exchanges the new user token.
+     *
+     * @throws LumoAuthValidationError for an empty `accessToken`.
      */
     setUserToken(sessionId: string, accessToken: string): void {
-        this.userTokens.set(sessionId, {
+        if (typeof accessToken !== 'string' || accessToken.trim() === '') {
+            throw new LumoAuthValidationError('setUserToken() needs the access token of the user.', [{ field: 'accessToken' }]);
+        }
+        assertCredential(accessToken, 'accessToken');
+        this.setUserTokens(sessionId, {
             accessToken,
             refreshToken: null,
             expiresAt: 0, // unknown — server will reject if expired
@@ -419,7 +441,8 @@ export class DelegationModule {
         if (types.resource) form.resource = types.resource;
 
         const token = await this.performExchange(form, 'Token exchange');
-        this.delegatedTokens.set(sessionId, token);
+        // The session may have another user by now, or none.
+        if (this.userTokens.get(sessionId) === user) this.delegatedTokens.set(sessionId, token);
         return token;
     }
 
@@ -429,12 +452,19 @@ export class DelegationModule {
      * Make an API request using the session's delegated token (obtained
      * automatically via `exchange()` when not yet cached). Returns the raw
      * `fetch` Response.
+     *
+     * `endpoint` is a path of LumoAuth that starts with `/`, or the full
+     * `https://` URL of the API that the delegated token is for. `http://`
+     * is accepted for a loopback address only. The token goes to LumoAuth
+     * only, unless `allowedOrigins` lists the origin of that API.
+     *
+     * @throws LumoAuthValidationError for a URL whose origin is not listed.
      */
     async request(
         sessionId: string,
         method: string,
         endpoint: string,
-        options: { body?: unknown; headers?: Record<string, string> } = {},
+        options: { body?: unknown; headers?: Record<string, string> } & TokenDestinationOptions = {},
     ): Promise<Response> {
         // Two forms: a full `https://` URL of the API that the delegated
         // token is for, or a path of LumoAuth that starts with "/". Any other
@@ -442,7 +472,7 @@ export class DelegationModule {
         // `@other.example/x` would send the token to another host.
         // On a custom domain, give the path without the `/orgs/{orgId}`
         // segment. A path with this organization's own segment loses it.
-        const url = absoluteHttpUrl(endpoint) ?? this.address.requestUrl(endpoint);
+        const url = tokenDestination(absoluteHttpUrl(endpoint) ?? this.address.requestUrl(endpoint), this.address.baseUrl, options.allowedOrigins);
 
         let token = this.delegatedTokens.get(sessionId);
         if (!token) token = await this.exchange(sessionId);
@@ -540,6 +570,10 @@ export class DelegationModule {
      */
     async revoke(sessionId: string): Promise<boolean> {
         const user = this.userTokens.get(sessionId);
+        // First the local state: a user who gets this session while the request runs keeps it.
+        this.userTokens.delete(sessionId);
+        this.delegatedTokens.delete(sessionId);
+        this.pendingConsents.delete(sessionId);
         let revoked = false;
         if (user?.refreshToken && this.application) {
             const form: Record<string, string> = {
@@ -555,9 +589,6 @@ export class DelegationModule {
                 // A network failure must not block local cleanup.
             }
         }
-        this.userTokens.delete(sessionId);
-        this.delegatedTokens.delete(sessionId);
-        this.pendingConsents.delete(sessionId);
         return revoked;
     }
 
@@ -581,6 +612,12 @@ export class DelegationModule {
     }
 
     // ── Internal ──────────────────────────────────────────────────────
+
+    /** Give the session these user tokens. A delegated token of its former ones is forgotten. */
+    private setUserTokens(sessionId: string, tokens: UserTokens): void {
+        this.delegatedTokens.delete(sessionId);
+        this.userTokens.set(sessionId, tokens);
+    }
 
     private tokenUrl(): string {
         this.requireOrgId();
@@ -715,7 +752,8 @@ export class DelegationModule {
 
         if (user.expiresAt && Date.now() >= user.expiresAt && user.refreshToken) {
             await this.refreshUserToken(sessionId, user);
-            user = this.userTokens.get(sessionId)!;
+            user = this.userTokens.get(sessionId);
+            if (!user) throw new LumoAuthConfigError(`The delegation of session '${sessionId}' ended during the request.`);
         }
         return user;
     }
@@ -733,14 +771,14 @@ export class DelegationModule {
         if (!res.ok) return; // keep the stale token; the server will reject it
 
         const body = (await res.json()) as TokenEndpointResponse;
-        this.userTokens.set(sessionId, {
+        // Another user, or none, has the session by now.
+        if (this.userTokens.get(sessionId) !== user) return;
+        this.setUserTokens(sessionId, {
             accessToken: body.access_token,
             refreshToken: body.refresh_token ?? user.refreshToken,
             expiresAt: Date.now() + (body.expires_in ?? 3600) * 1000,
             scopes: (body.scope ?? '').split(' ').filter(Boolean),
         });
-        // Invalidate the cached delegated token — its subject changed.
-        this.delegatedTokens.delete(sessionId);
     }
 
     private async postForm(
@@ -758,8 +796,8 @@ export class DelegationModule {
         };
         try {
             return dpop
-                ? await fetchWithDpop(this.fetchFn, url, init, dpop)
-                : await this.fetchFn(url, await init());
+                ? await fetchWithDpop(this.formFetch, url, init, dpop)
+                : await this.formFetch(url, await init());
         } catch (error) {
             throw new LumoAuthNetworkError(
                 `Request to ${url} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -794,14 +832,24 @@ function decodeJwtPayload(token: string): Record<string, unknown> | null {
     }
 }
 
-/** `value` when it is a full `http://` or `https://` URL without credentials in it; otherwise `undefined`. */
+/**
+ * `value` when it is a full `http://` or `https://` URL without credentials in it; otherwise `undefined`.
+ *
+ * @throws LumoAuthValidationError for `http://` to a host that is not the loopback: the token would travel unencrypted.
+ */
 function absoluteHttpUrl(value: unknown): string | undefined {
     if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) return undefined;
+    let url: URL;
     try {
-        const url = new URL(value);
-        if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username !== '' || url.password !== '') return undefined;
-        return value;
+        url = new URL(value);
     } catch {
         return undefined;
     }
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username !== '' || url.password !== '') return undefined;
+    if (url.protocol === 'http:' && !LOOPBACK_HOSTS.test(url.hostname)) {
+        throw new LumoAuthValidationError('A delegated request needs an https:// URL. http:// is accepted for a loopback address only.', [
+            { field: 'endpoint' },
+        ]);
+    }
+    return value;
 }

@@ -197,3 +197,40 @@ test('a full URL of the own origin is sent with the credential, and of no other 
     assert.equal(new URL(calls[1].url).origin, BASE);
     assert.equal(calls.length, 2);
 });
+
+// ── token_destination: a token that the SDK holds, sent to an address of the caller ──
+
+test('token_destination: a delegated token goes to LumoAuth and to the listed origins only', { skip }, async () => {
+    const { allowed_origins: allowedOrigins, sent, refused, origins_not_valid: notValid } = vector.token_destination;
+    const calls = [];
+    const delegation = new DelegationModule({
+        baseUrl: vector.base_url, orgId: 'acme-corp', clientId: 'cid', agentToken: () => TOKEN,
+        fetch: async (url, init) => {
+            calls.push({ url: String(url), headers: init.headers });
+            return new Response('{"access_token":"DELEGATED","expires_in":3600}', { status: 200 });
+        },
+    });
+    delegation.setUserToken('s-1', 'USER');
+    await delegation.exchange('s-1');
+    calls.length = 0;
+    const refuse = async (address, options) => {
+        await assert.rejects(delegation.request('s-1', 'GET', address, options), LumoAuthValidationError, JSON.stringify([address, options]));
+        assert.equal(calls.length, 0);
+    };
+    for (const address of sent) {
+        await delegation.request('s-1', 'GET', address, { allowedOrigins });
+        assert.equal(calls.length, 1, address);
+        assert.equal(calls[0].headers.Authorization, 'Bearer DELEGATED');
+        calls.length = 0;
+        if (new URL(address).origin !== vector.base_url) {
+            await refuse(address);
+            await refuse(address, { allowedOrigins: [] });
+        }
+    }
+    await delegation.request('s-1', 'GET', `${vector.base_url}/x`);
+    calls.length = 0;
+    for (const address of refused) await refuse(address, { allowedOrigins });
+    for (const origin of [...notValid, null, 7]) await refuse(`${vector.base_url}/x`, { allowedOrigins: [origin] });
+    await refuse(`${vector.base_url}/x`, { allowedOrigins: 'https://api.acme.example' });
+    await refuse(`${vector.base_url}/x`, { allowedOrigins: null });
+});

@@ -594,9 +594,10 @@ location.assign(auth.buildEndSessionUrl({ idTokenHint: idToken ?? undefined, pos
 | `getTokens()` | The stored tokens |
 | `dispose()` | Stops timers and listeners |
 
-`getSnapshot()` returns `{ status, isLoaded, isSignedIn, error }`. `status` is `'loading'`,
+`getSnapshot()` returns `{ status, isLoaded, isSignedIn, error, identity }`. `status` is `'loading'`,
 `'authenticated'` or `'unauthenticated'`. `error` says why the last step failed, for example
-`'refresh_failed'`.
+`'refresh_failed'`. `identity` is a number that goes up when another person may have signed in, here
+or in another tab. Load the profile again, and ask permission checks again, when it changes.
 
 `signOut()` does not end the LumoAuth session of the browser. Send the browser to
 `auth.buildEndSessionUrl()` for that, as in the example. Otherwise the next sign-in needs no
@@ -717,10 +718,11 @@ const { allowed, loading } = usePermission('document.edit');
 // lib/lumoauth.ts
 import { LumoAuth } from '@lumoauth/client';
 import { writable } from 'svelte/store';
+import { session } from './session'; // your LumoAuthSession, as shown above
 
 export const lumoAuth = new LumoAuth({
   baseUrl: import.meta.env.VITE_LUMOAUTH_URL,
-  token: () => localStorage.getItem('access_token') ?? '',
+  token: async () => (await session.getToken()) ?? '',
 });
 
 export function createPermissionStore(permission: string) {

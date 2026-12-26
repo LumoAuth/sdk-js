@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
 // Built by the test script into tests/.build (Protect is not a dist entry).
-import { ProtectWithZanzibar, resolveZanzibarSubject } from './.build/Protect.mjs';
+import { Protect, ProtectWithZanzibar, resolveZanzibarSubject } from './.build/Protect.mjs';
+import { LumoAuthProvider } from './.build/provider.mjs';
 
 test('the subject defaults to user:<sub> of the signed-in user', () => {
     assert.equal(resolveZanzibarSubject(undefined, { id: 'u-1', sub: 'u-1' }), 'user:u-1');
@@ -55,4 +56,29 @@ test('signed in: starts a check for the user', () => {
         ),
         /LumoAuthProvider/,
     );
+});
+
+// ── A check that is given and empty ─────────────────────────────────────
+
+const inProvider = (extra) => renderToString(
+    createElement(LumoAuthProvider, { domain: 'https://app.lumoauth.dev', orgId: 'acme-corp', clientId: 'spa-1', redirectUri: 'https://app.example.com/cb', crossTab: false },
+        createElement(Protect, { fallback: createElement('p', null, 'no access'), ...extra }, 'secret')),
+);
+
+test('a check that is empty denies; it does not mean "any signed-in user"', () => {
+    for (const extra of [{ permission: '' }, { permission: ' ' }, { permission: null }, { zanzibar: null }, { abac: null }]) {
+        const html = inProvider(extra);
+        assert.match(html, /no access/, JSON.stringify(extra));
+        assert.doesNotMatch(html, /secret/);
+    }
+});
+
+test('an empty subject is not the signed-in user', () => {
+    assert.equal(resolveZanzibarSubject('', { id: 'u-1', sub: 'u-1' }), null);
+    assert.equal(resolveZanzibarSubject(' ', { id: 'u-1', sub: 'u-1' }), null);
+});
+
+test('an empty permission next to another check denies too', () => {
+    assert.match(inProvider({ permission: '', abac: { resourceType: 'doc', action: 'read' } }), /no access/);
+    assert.match(inProvider({ permission: 'doc.read', abac: null }), /no access/);
 });

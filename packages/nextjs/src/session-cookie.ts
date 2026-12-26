@@ -18,8 +18,24 @@
 
 import type { AuthorizationDetail } from '@lumoauth/shared';
 
+/** The session cookie of an app on `http://`, such as localhost. */
 export const SESSION_COOKIE = 'lumo_session';
+/**
+ * The session cookie of an app on `https://`. A browser accepts a cookie
+ * with this prefix only from the host itself, over https and without a
+ * `Domain`, so another host of the same site cannot put its own in place.
+ */
+export const SECURE_SESSION_COOKIE = `__Host-${SESSION_COOKIE}`;
 export const PKCE_COOKIE = 'lumo_pkce';
+export const SECURE_PKCE_COOKIE = `__Host-${PKCE_COOKIE}`;
+
+/** The name of the session cookie for the scheme of the app's origin. */
+export const sessionCookieName = (secure: boolean): string => (secure ? SECURE_SESSION_COOKIE : SESSION_COOKIE);
+/** The name of the cookie of a sign-in in progress, for the scheme of the app's origin. */
+export const pkceCookieName = (secure: boolean): string => (secure ? SECURE_PKCE_COOKIE : PKCE_COOKIE);
+
+/** The form of the session cookie since it has two names. */
+const SESSION_VERSION = 2;
 
 /**
  * Two different lifetimes live in here, and conflating them is the classic
@@ -44,6 +60,8 @@ export interface ServerSession {
     tokenType?: string;
     /** RFC 9396: the granted authorization details, when the sign-in asked for some. */
     authorizationDetails?: AuthorizationDetail[];
+    /** The form of the cookie. Absent on a cookie of a version that knew one cookie name only. */
+    v?: number;
 }
 
 /**
@@ -149,6 +167,41 @@ export async function unseal<T>(value: string | undefined, secret: string): Prom
         // Returning null signs the user out rather than throwing into a render.
         return null;
     }
+}
+
+/** Seal a session for its cookie. */
+export function sealSession(session: ServerSession, secret: string): Promise<string> {
+    return seal({ ...session, v: SESSION_VERSION }, secret);
+}
+
+/**
+ * The session of a request, from its cookies.
+ *
+ * On `https://` it is the `__Host-` cookie. A cookie with the plain name
+ * counts there only when an earlier version of this package wrote it, so
+ * that people stay signed in after an update; the next renewal replaces it.
+ *
+ * @param secure Whether the app's origin is `https://`. `undefined` when it
+ *   is not known: then the `__Host-` cookie, else the plain one.
+ * @returns the session, and the names of the session cookies that were sent.
+ */
+export async function readSession(
+    cookie: (name: string) => string | undefined,
+    secure: boolean | undefined,
+    secret: string,
+): Promise<{ session: ServerSession | null; sent: string[] }> {
+    const sent = [SECURE_SESSION_COOKIE, SESSION_COOKIE].filter((name) => cookie(name));
+    if (secure !== false) {
+        const session = await unseal<ServerSession>(cookie(SECURE_SESSION_COOKIE), secret);
+        if (session) return { session, sent };
+    }
+    const plain = await unseal<ServerSession>(cookie(SESSION_COOKIE), secret);
+    return { session: secure === true && plain?.v !== undefined ? null : plain, sent };
+}
+
+/** Cookie attributes to delete the cookie `name`. A `__Host-` cookie needs `Secure` for that too. */
+export function deletionOptions(name: string, secure: boolean) {
+    return cookieOptions(0, secure || name.startsWith('__Host-'));
 }
 
 /** Cookie attributes shared by every cookie this package sets. */

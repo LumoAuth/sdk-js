@@ -21,6 +21,9 @@ import {
     INSPECT,
     debugText,
     publicId,
+    MAX_ANSWER_BYTES,
+    assertCredential,
+    assertCredentialGiven,
 } from '@lumoauth/shared';
 import { createRequire } from 'node:module';
 import { assertServerOnly } from './guard';
@@ -201,10 +204,15 @@ export class LumoAuthBackend {
     private readonly secretProvider: () => string | Promise<string>;
     private apiInstance: LumoAuthApiEscapeHatch | null = null;
     private readonly publicClientId: string | undefined;
+    private readonly timeout: number | undefined;
 
     constructor(options: LumoAuthBackendConfig = {}) {
         assertServerOnly('LumoAuthBackend');
         options = options ?? {};
+        // An option that is there and empty is an error: a credential of the
+        // environment never takes its place.
+        assertCredentialGiven(options.secretKey, 'secretKey');
+        assertCredentialGiven(options.clientSecret, 'clientSecret');
 
         // The address settings fall back to the environment, as in the other
         // SDKs (sdk-contract custom-domain rules). An option wins over the
@@ -238,12 +246,14 @@ export class LumoAuthBackend {
             );
         }
 
+        assertCredential(config.clientSecret, 'clientSecret (LUMOAUTH_CLIENT_SECRET)');
+        const secretKey = config.secretKey;
+        if (typeof secretKey !== 'function') assertCredential(secretKey, 'secretKey (LUMOAUTH_API_KEY)');
+
         this.baseUrl = this.address.baseUrl;
         const customDomain = this.address.customDomain;
-        this.secretProvider =
-            typeof config.secretKey === 'function'
-                ? config.secretKey
-                : () => config.secretKey as string;
+        this.secretProvider = typeof secretKey === 'function' ? secretKey : () => secretKey;
+        this.timeout = config.timeout;
 
         // The one place where this client adds `traceparent`: every module
         // below sends its requests through this fetch.
@@ -345,6 +355,11 @@ export class LumoAuthBackend {
      * — every admin endpoint, SCIM, audit logs — pre-configured with this
      * backend's base URL and credential.
      *
+     * The generated classes from `create()` get an axios instance of their
+     * own. It follows no redirect, so the credential goes to LumoAuth only: a
+     * redirect answer rejects as an `AxiosError` with its status. An answer
+     * may have 32 MiB, and a request ends after `timeout` (30 seconds).
+     *
      * Loaded lazily on first access so apps that never reach for it don't
      * pay for it. Requires `@lumoauth/api-client` to be installed:
      *
@@ -403,12 +418,19 @@ export class LumoAuthBackend {
         // emits a header for every configured scheme, so only the slot
         // matching the credential's shape may be populated.
         const params: Record<string, unknown> = { basePath: this.baseUrl };
+        // The value of a credential function is checked per request, as `HttpClient` does.
+        const secretOf = async (): Promise<string> => {
+            const secret = await this.secretProvider();
+            if (typeof secret !== 'string' || secret === '') throw new LumoAuthConfigError('secretKey returned no value for lumo.api.');
+            assertCredential(secret, 'secretKey');
+            return secret;
+        };
         const probe = this.secretProvider();
         if (typeof probe === 'string') {
             if (probe.startsWith('lmk_')) {
-                params.apiKey = () => this.secretProvider();
+                params.apiKey = secretOf;
             } else {
-                params.accessToken = () => this.secretProvider();
+                params.accessToken = secretOf;
             }
         } else {
             // Async provider: shape unknown until first resolution. Route by
@@ -421,7 +443,7 @@ export class LumoAuthBackend {
                     return undefined;
                 }
                 (configuration as { accessToken?: unknown }).accessToken = undefined;
-                return this.secretProvider();
+                return secretOf();
             };
             params.accessToken = async () => {
                 const secret = await probe;
@@ -430,18 +452,17 @@ export class LumoAuthBackend {
                     return '';
                 }
                 (configuration as { apiKey?: unknown }).apiKey = undefined;
-                return this.secretProvider();
+                return secretOf();
             };
         }
 
         const configuration = new ConfigurationCtor(params);
-        const transport = this.customDomainTransport(requireFromClient);
+        const transport = this.apiTransport(requireFromClient);
 
         return {
             module: mod,
             configuration,
             create<T>(apiClass: new (configuration?: unknown) => T): T {
-                if (transport === undefined) return new apiClass(configuration);
                 // The generated classes take (configuration, basePath, axios).
                 const Api = apiClass as unknown as new (c: unknown, basePath: undefined, axios: unknown) => T;
                 return new Api(configuration, undefined, transport);
@@ -450,18 +471,20 @@ export class LumoAuthBackend {
     }
 
     /**
-     * The generated client writes `/orgs/{orgId}` into every organization
-     * path, and a custom domain answers such a path with 404. On a custom
-     * domain the generated classes therefore get their own axios instance,
-     * which removes the segment of THIS organization from each request.
+     * The axios instance of the generated classes.
      *
-     * The slug must be known for that: `lumo.api` on a custom domain needs
-     * `orgId` in the config, and the same value in each generated call.
-     * Returns `undefined` on the platform host, where nothing changes.
+     * Its requests hold the backend's credential, and axios takes a header
+     * such as `X-API-Key` along when it follows a redirect to another host.
+     * The instance therefore follows none.
+     *
+     * The generated client also writes `/orgs/{orgId}` into every organization
+     * path, and a custom domain answers such a path with 404. On a custom
+     * domain the instance removes the segment of THIS organization from each
+     * request. The slug must be known for that: `lumo.api` on a custom domain
+     * needs `orgId` in the config, and the same value in each generated call.
      */
-    private customDomainTransport(requireFromClient: NodeRequire | null): unknown {
-        if (!this.address.isCustomDomain) return undefined;
-        if (!this.address.orgId) {
+    private apiTransport(requireFromClient: NodeRequire | null): unknown {
+        if (this.address.isCustomDomain && !this.address.orgId) {
             throw new LumoAuthConfigError(
                 'lumo.api on a custom domain needs `orgId` in the LumoAuthBackend config: the generated client ' +
                     'writes `/orgs/{orgId}` into every path, and the backend removes that segment for its own ' +
@@ -469,7 +492,9 @@ export class LumoAuthBackend {
             );
         }
         type Request = { url?: string };
-        type Axios = { create(): { interceptors: { request: { use(fn: (request: Request) => Request): unknown } } } };
+        type Axios = {
+            create(defaults: Record<string, unknown>): { interceptors: { request: { use(fn: (request: Request) => Request): unknown } } };
+        };
         let axios: Axios;
         try {
             const loaded = requireFromClient?.('axios') as (Axios & { default?: Axios }) | undefined;
@@ -478,18 +503,26 @@ export class LumoAuthBackend {
             axios = resolved;
         } catch (error) {
             throw new LumoAuthConfigError(
-                'lumo.api on a custom domain needs the `axios` package that `@lumoauth/api-client` depends on. ' +
+                'lumo.api needs the `axios` package that `@lumoauth/api-client` depends on. ' +
                     `Original error: ${error instanceof Error ? error.message : String(error)}`,
             );
         }
-        const instance = axios.create();
-        const base = this.address.baseUrl;
-        instance.interceptors.request.use((request) => {
-            if (typeof request.url === 'string' && request.url.startsWith(`${base}/`)) {
-                request.url = base + this.address.rawPath(request.url.slice(base.length));
-            }
-            return request;
+        const instance = axios.create({
+            // Only the http adapter knows `maxRedirects`.
+            adapter: 'http',
+            maxRedirects: 0,
+            maxContentLength: MAX_ANSWER_BYTES,
+            timeout: this.timeout ?? 30_000,
         });
+        if (this.address.isCustomDomain) {
+            const base = this.address.baseUrl;
+            instance.interceptors.request.use((request) => {
+                if (typeof request.url === 'string' && request.url.startsWith(`${base}/`)) {
+                    request.url = base + this.address.rawPath(request.url.slice(base.length));
+                }
+                return request;
+            });
+        }
         return instance;
     }
 }

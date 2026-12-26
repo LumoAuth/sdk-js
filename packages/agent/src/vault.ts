@@ -102,6 +102,7 @@ export class TokenVault {
      * `LumoAuthBudgetExceededError` for `budget_exceeded`.
      *
      * @throws {LumoAuthConfigError} without a connection ID, or for a `userId` that is not a string.
+     * @throws {LumoAuthValidationError} for an empty `userId`.
      */
     async getConnectionToken(connectionId: string, options: ConnectionTokenOptions = {}): Promise<ConnectionToken> {
         if (typeof connectionId !== 'string' || connectionId === '') {
@@ -110,7 +111,11 @@ export class TokenVault {
         if (options.userId !== undefined && typeof options.userId !== 'string') {
             throw new LumoAuthConfigError('getConnectionToken(): userId must be the user ID or email address, as a string.');
         }
-        const body = options.userId ? { user_id: options.userId } : undefined;
+        // Without a user, the grant of the agent itself would answer.
+        if (options.userId !== undefined && options.userId.trim() === '') {
+            throw new LumoAuthValidationError('getConnectionToken(): userId is empty. Leave it out for the grant of the agent itself.', [{ field: 'userId' }]);
+        }
+        const body = options.userId !== undefined ? { user_id: options.userId } : undefined;
         const answer = await this.http.post<Record<string, unknown>>(this.http.path('agents.getConnectionToken', { connectionId }), body);
         if (typeof answer?.access_token !== 'string' || answer.access_token === '') {
             // Never echo the answer: it may hold token material.

@@ -209,6 +209,11 @@ export interface UserButtonProps {
     appearance?: AppearanceProps;
 }
 
+/**
+ * Pass one of `permission`, `zanzibar` and `abac`. With more than one, every
+ * check must pass. Without any, the children need a signed-in user only. A
+ * check that is given and empty (`permission=""`) denies.
+ */
 export interface ProtectProps {
     /** RBAC permission slug to check */
     permission?: string;
@@ -503,6 +508,8 @@ export interface LumoAuthContextValue extends AuthState {
     checkEmail: (email: string) => Promise<EmailCheckResult>;
     /** `true` when someone is signed in but the profile (`user`) could not be loaded. */
     userFailed?: boolean;
+    /** Goes up when another person may have signed in (see `SessionState.identity` of `@lumoauth/client`). */
+    sessionIdentity?: number;
     /** The authentication strategy in use */
     authStrategy: 'pkce' | 'password';
     /** Provider configuration */

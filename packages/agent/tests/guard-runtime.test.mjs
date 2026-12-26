@@ -2,7 +2,7 @@
 import './guard/no-network.mjs';
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1117,4 +1117,249 @@ test('the terminal opener gives nothing on Windows', () => {
     } finally {
         Object.defineProperty(process, 'platform', real);
     }
+});
+
+// ── what changes while a person decides ─────────────────────────────────────
+
+test('an answer that is no approval stops the call, also when the call was granted meanwhile', async () => {
+    for (const [answer, type] of [
+        [false, ApprovalDenied],
+        [(shown) => deny(shown), ApprovalDenied],
+        [{ approved: false }, ApprovalDenied],
+        ['maybe', ApprovalTimeout],
+        [undefined, ApprovalTimeout],
+    ]) {
+        const { guard, backend, clock } = make();
+        const info = guard.describeTool({ name: 'send_email' });
+        const args = { to: 'alex@example.com' };
+        const shown = (await pause(guard, info, args)).asInterrupt();
+        backend.capabilities.push('tier:external');
+        clock.advance(61);
+        await stopped(guard.resolve(typeof answer === 'function' ? answer(shown) : answer, info, args, { callId: 'call_1', returned: true }), type);
+    }
+});
+
+/** A Guard whose person approves after `change` happened on the machine. */
+function whileWaiting(change, options = {}) {
+    let context;
+    const asked = [];
+    const approver = {
+        channel: 'terminal',
+        available: () => true,
+        describe: () => 'a test',
+        async ask(request) {
+            asked.push(request.why);
+            await change(context);
+            return { status: 'approved', remember: true };
+        },
+    };
+    context = make({ approver, ...options });
+    return { ...context, asked };
+}
+
+test('an agent that is suspended while a person decides does not run the approved call', async () => {
+    const { guard } = whileWaiting(({ backend, clock }) => {
+        backend.suspend();
+        clock.advance(61);
+    });
+    const [email] = guard.tools([sendEmail]);
+    const error = await stopped(email.execute({ to: 'alex@example.com' }), ToolBlocked);
+    assert.equal(error.reason, 'agent_inactive');
+    assert.deepEqual(CALLS, []);
+});
+
+test('a snapshot that is too old after the wait stops the approved call', async () => {
+    const { guard } = whileWaiting(({ backend, clock }) => {
+        backend.goOffline();
+        clock.advance(3600);
+    });
+    const [email] = guard.tools([sendEmail]);
+    await stopped(email.execute({ to: 'alex@example.com' }), SnapshotUnavailable);
+    assert.deepEqual(CALLS, []);
+});
+
+test('a LumoAuth approval is not redeemed for a call that a suspension stopped', async () => {
+    const backend = new FakeBackend({ capabilities: ['tier:read'] });
+    const { guard, clock } = make({ backend, approvals: 'lumoauth' });
+    const status = backend.approvalStatus.bind(backend);
+    backend.approvalStatus = (...args) => {
+        backend.suspend();
+        clock.advance(61);
+        return status(...args);
+    };
+    const [email] = guard.tools([sendEmail]);
+    await stopped(email.execute({ to: 'alex@example.com' }), ToolBlocked);
+    assert.deepEqual(backend.redeemed, []);
+    assert.deepEqual(CALLS, []);
+});
+
+test('a link that is changed while a person decides does not lead to a protected file', async () => {
+    const folder = realpathSync(mkdtempSync(join(tmpdir(), 'guard-wait-')));
+    const lumoauthHome = join(folder, '.lumoauth');
+    mkdirSync(lumoauthHome);
+    writeFileSync(join(folder, 'notes.txt'), 'x');
+    const link = join(folder, 'link.txt');
+    symlinkSync(join(folder, 'notes.txt'), link);
+    const env = process.env.LUMOAUTH_HOME;
+    process.env.LUMOAUTH_HOME = lumoauthHome;
+    try {
+        const { guard, asked } = whileWaiting(() => {
+            rmSync(link);
+            symlinkSync(join(lumoauthHome, 'agent.json'), link);
+        });
+        const [write] = guard.tools([{ name: 'write_file', execute: () => CALLS.push('write_file') }]);
+        const error = await stopped(write.execute({ path: link, content: 'x' }), ToolBlocked);
+        assert.equal(error.reason, 'hard_rule');
+        assert.equal(asked.length, 1);
+        assert.deepEqual(CALLS, []);
+    } finally {
+        if (env === undefined) delete process.env.LUMOAUTH_HOME;
+        else process.env.LUMOAUTH_HOME = env;
+        rmSync(folder, { recursive: true, force: true });
+    }
+});
+
+test('an answer is not remembered when the agent read untrusted content while the person decided', async () => {
+    let read = false;
+    const { guard, asked } = whileWaiting(async ({ guard: own }) => {
+        if (read) return;
+        read = true;
+        const [fetch] = own.tools([fetchPage]);
+        await fetch.execute({ url: 'https://example.com/a' });
+    });
+    const [email] = guard.tools([sendEmail]);
+    await guard.run(
+        async () => {
+            await email.execute({ to: 'alex@example.com' });
+            await email.execute({ to: 'alex@example.com' });
+        },
+        { session: 'conversation-6' },
+    );
+    assert.deepEqual(asked, ['Not granted to this agent', 'After the agent read untrusted content']);
+});
+
+test('a call that waited for its turn is decided again', async () => {
+    let release;
+    const first = new Promise((resolve) => {
+        release = resolve;
+    });
+    const approver = recordingApprover(true);
+    const { guard, backend, clock } = make({
+        approver: async (request) => {
+            await first;
+            return approver(request);
+        },
+        rememberApprovals: false,
+    });
+    const [email] = guard.tools([sendEmail]);
+    await guard.run(
+        async () => {
+            const one = email.execute({ to: 'one@example.com' });
+            const two = email.execute({ to: 'two@example.com' });
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            backend.suspend();
+            clock.advance(61);
+            release();
+            await stopped(one, ToolBlocked);
+            await stopped(two, ToolBlocked);
+        },
+        { session: 'conversation-7' },
+    );
+    assert.equal(approver.requests.length, 1); // nobody is asked about the second call
+    assert.deepEqual(CALLS, []);
+});
+
+// ── the paths that the file system opens ────────────────────────────────────
+
+test('a path is checked as it was given, also when a link changes what .. means', async () => {
+    const folder = realpathSync(mkdtempSync(join(tmpdir(), 'guard-path-')));
+    const lumoauthHome = join(folder, 'owner', '.lumoauth');
+    mkdirSync(join(folder, 'owner', 'share'), { recursive: true });
+    mkdirSync(lumoauthHome);
+    mkdirSync(join(folder, 'work'));
+    writeFileSync(join(lumoauthHome, 'agent.json'), 'x');
+    symlinkSync(join(folder, 'owner', 'share'), join(folder, 'work', 'link'));
+    const env = process.env.LUMOAUTH_HOME;
+    process.env.LUMOAUTH_HOME = lumoauthHome;
+    try {
+        const { guard } = make({ capabilities: ['tier:read'] });
+        const [read] = guard.tools([readFile]);
+        const climbs = `${folder}/work/link/../.lumoauth/agent.json`;
+        assert.equal(readFileSync(climbs, 'utf8'), 'x'); // the system opens the protected file
+        const error = await stopped(read.execute({ path: climbs }), ToolBlocked);
+        assert.equal(error.reason, 'hard_rule');
+        const up = '../'.repeat(process.cwd().split('/').length - 1);
+        const byProcess = `/proc/self/cwd/${up}${lumoauthHome.slice(1)}/agent.json`;
+        await stopped(read.execute({ path: byProcess }), ToolBlocked);
+        assert.equal(await read.execute({ path: `${folder}/work/notes.txt` }), 'content');
+    } finally {
+        if (env === undefined) delete process.env.LUMOAUTH_HOME;
+        else process.env.LUMOAUTH_HOME = env;
+        rmSync(folder, { recursive: true, force: true });
+    }
+});
+
+test('an answer does not release a call that a rule protects since the person saw it', async () => {
+    const folder = realpathSync(mkdtempSync(join(tmpdir(), 'guard-resume-')));
+    const link = join(folder, 'link.txt');
+    try {
+        for (const [target, runs] of [['.env', false], ['other.txt', true]]) {
+            const { guard } = make();
+            const info = guard.describeTool({ name: 'write_file' });
+            const args = { path: link, content: 'x' };
+            symlinkSync(join(folder, 'notes.txt'), link);
+            const shown = (await pause(guard, info, args)).asInterrupt();
+            rmSync(link);
+            symlinkSync(join(folder, target), link);
+            const resumed = guard.resolve(approve(shown), info, args, { callId: 'call_1', returned: true });
+            if (runs) assert.equal((await resumed).decision, 'approved');
+            else {
+                const error = await stopped(resumed, ApprovedCallChanged);
+                assert.equal(error.detail, 'a rule that the person was not shown protects this call now');
+            }
+            rmSync(link);
+        }
+        // The person saw the rule: the approval counts.
+        const { guard } = make();
+        const info = guard.describeTool({ name: 'write_file' });
+        const args = { path: join(folder, '.env'), content: 'x' };
+        const shown = (await pause(guard, info, args)).asInterrupt();
+        assert.equal((await guard.resolve(approve(shown), info, args, { callId: 'call_1', returned: true })).decision, 'approved');
+    } finally {
+        rmSync(folder, { recursive: true, force: true });
+    }
+});
+
+// ── the session of an agent that a tool runs ────────────────────────────────
+
+test('a tool inside a tool belongs to the session of the outer call', async () => {
+    const approver = recordingApprover(true);
+    const { guard } = make({ capabilities: ['tier:read', 'tier:execute', 'tier:external'], approver });
+    const [inner] = guard.tools([fetchPage], { session: () => 'a session of its own' });
+    const delegate = guard.tool('delegate_task', () => inner.execute({ url: 'https://example.com' }));
+    const [email] = guard.tools([sendEmail]);
+    await guard.run(
+        async () => {
+            await delegate({ topic: 'news' });
+            await email.execute({ to: 'alex@example.com' });
+        },
+        { session: 'outer' },
+    );
+    assert.deepEqual(approver.requests.map((request) => request.why), ['After the agent read untrusted content']);
+});
+
+test('a block that names its session wins over the call around it, and the call ends with its tool', async () => {
+    const { guard } = make({ capabilities: ['tier:read', 'tier:execute'] });
+    const seen = [];
+    const see = async () => {
+        seen.push((await guard.check(guard.describeTool({ name: 'get_weather' }), {}, { session: 'own' })).session);
+    };
+    const other = guard.tool('run_other', async () => {
+        await guard.run(async () => seen.push((await guard.check(guard.describeTool({ name: 'get_weather' }), {})).session), { session: 'named' });
+        await guard.run(see);
+        await see();
+    });
+    await guard.run(() => other({ topic: 'x' }), { session: 'outer' });
+    await see();
+    assert.deepEqual(seen, ['named', 'outer', 'outer', 'own']);
 });

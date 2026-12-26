@@ -205,6 +205,13 @@ export function traceFetch(
     });
 }
 
+/** @internal Give a wrapper of `inner` its marks: it is not wrapped a second time, and `pinTrace()` finds its source. */
+export function keepFetchMarks<T extends typeof globalThis.fetch>(wrapper: T, inner: typeof globalThis.fetch): T {
+    const source = (inner as TracedFetch)[TRACE_SOURCE];
+    if (source) (wrapper as TracedFetch)[TRACE_SOURCE] = source;
+    return keepRedirectGuard(wrapper, inner);
+}
+
 /**
  * A `fetch` that sends one trace ID on every request: the calls of one
  * public SDK call (`approvals.require()`, `enroll()`, a retry after

@@ -33,7 +33,7 @@ export function useLumoAuthContext(): LumoAuthContextValue {
 
 type AuthAction =
     | { type: 'LOADING' }
-    | { type: 'AUTHENTICATED'; user: LumoAuthUser }
+    | { type: 'AUTHENTICATED'; user: LumoAuthUser; identity: number | undefined }
     | { type: 'UNAUTHENTICATED' }
     | { type: 'ERROR'; error: string };
 
@@ -177,7 +177,9 @@ export function LumoAuthProvider({
     // The default store (sessionStorage) survives a reload; memory does not.
     const tokensSurviveReload = storage?.survivesReload !== false;
 
-    const [user, setUser] = useState<LumoAuthUser | null>(null);
+    // The profile, with the value of `SessionState.identity` that it was
+    // loaded for. For another value it is somebody else's and does not count.
+    const [profile, setProfile] = useState<{ user: LumoAuthUser; identity: number | undefined } | null>(null);
     const [userFailed, setUserFailed] = useState(false);
     const signingOutRef = useRef<ReturnType<LumoAuthSession['signOut']> | null>(null);
     const callbackHandledRef = useRef(false);
@@ -246,6 +248,8 @@ export function LumoAuthProvider({
         session.getServerSnapshot,
     );
 
+    const user = profile !== null && profile.identity === sessionState.identity ? profile.user : null;
+
     const state: AuthState = useMemo(
         () => ({
             status: sessionState.status,
@@ -260,8 +264,8 @@ export function LumoAuthProvider({
     // now: the store owns status, and it is already 'loading' initially.
     const dispatch = useCallback(
         (action: AuthAction) => {
-            if (action.type === 'AUTHENTICATED') setUser(action.user);
-            else if (action.type === 'UNAUTHENTICATED' || action.type === 'ERROR') setUser(null);
+            if (action.type === 'AUTHENTICATED') setProfile({ user: action.user, identity: action.identity });
+            else if (action.type === 'UNAUTHENTICATED' || action.type === 'ERROR') setProfile(null);
         },
         [],
     );
@@ -343,9 +347,10 @@ export function LumoAuthProvider({
 
             // adopt() persists, schedules the refresh, and tells other tabs.
             await session.adopt(data);
+            const { identity } = session.getSnapshot();
 
             const user = await fetchUser(data.access_token);
-            dispatch({ type: 'AUTHENTICATED', user });
+            dispatch({ type: 'AUTHENTICATED', user, identity });
         } catch (err) {
             dispatch({ type: 'ERROR', error: err instanceof Error ? err.message : 'Sign in failed' });
             throw err;
@@ -410,9 +415,10 @@ export function LumoAuthProvider({
                 clearPkceParams();
 
                 await session.adopt(data);
+                const { identity } = session.getSnapshot();
 
                 const user = await fetchUser(data.access_token);
-                dispatch({ type: 'AUTHENTICATED', user });
+                dispatch({ type: 'AUTHENTICATED', user, identity });
                 return afterUrl ? { afterSignInUrl: afterUrl } : {};
             } catch (err) {
                 clearPkceParams();
@@ -660,17 +666,21 @@ export function LumoAuthProvider({
     // sign-in: hydrate() restores from storage on load, and a BroadcastChannel
     // message adopts tokens from another tab. Both used to leave `user` null,
     // so <SignedIn> rendered with no identity — a signed-in shell showing a
-    // blank email. Fetching here covers every path uniformly.
+    // blank email. Fetching here covers every path uniformly. When another
+    // person signs in, `identity` changes: the old profile stops counting at
+    // once, and an answer that is still on its way for it is dropped.
     useEffect(() => {
         let cancelled = false;
         if (!sessionState.isSignedIn) {
-            setUser(null);
+            setProfile(null);
             setUserFailed(false);
             return;
         }
-        // Already have the identity for this session; nothing to do. Without
+        // Already have the profile of this person; nothing to do. Without
         // this guard the effect would refetch on every token refresh.
         if (user) return;
+        const { identity } = sessionState;
+        setUserFailed(false);
 
         void (async () => {
             const token = await session.getToken().catch(() => null);
@@ -678,7 +688,7 @@ export function LumoAuthProvider({
             try {
                 const fetched = await fetchUser(token);
                 if (!cancelled) {
-                    setUser(fetched);
+                    setProfile({ user: fetched, identity });
                     setUserFailed(false);
                 }
             } catch {
@@ -692,7 +702,7 @@ export function LumoAuthProvider({
         return () => {
             cancelled = true;
         };
-    }, [sessionState.isSignedIn, user, session, fetchUser]);
+    }, [sessionState.isSignedIn, sessionState.identity, user, session, fetchUser]);
 
     // ── Context Value ────────────────────────────────────────────────
 
@@ -709,6 +719,7 @@ export function LumoAuthProvider({
         checkEmail,
         authStrategy,
         userFailed: userFailed && !state.user,
+        sessionIdentity: sessionState.identity,
         config: {
             // On a custom domain, the origin in use is that domain.
             domain: address.isCustomDomain ? address.baseUrl : (domain ?? ''),
@@ -721,7 +732,7 @@ export function LumoAuthProvider({
             afterSignOutUrl,
             tokensSurviveReload,
         },
-    }), [tokensSurviveReload, userFailed, state, signIn, signInWithRedirect, signInWithSocial, signUp, signOut, getToken, handleCallback, sendMagicLink, checkEmail, authStrategy, domain, orgId, address, clientId, resolvedRedirectUri, afterSignInUrl, afterSignUpUrl, afterSignOutUrl]);
+    }), [tokensSurviveReload, userFailed, sessionState.identity, state, signIn, signInWithRedirect, signInWithSocial, signUp, signOut, getToken, handleCallback, sendMagicLink, checkEmail, authStrategy, domain, orgId, address, clientId, resolvedRedirectUri, afterSignInUrl, afterSignUpUrl, afterSignOutUrl]);
 
     return (
         <LumoAuthContext.Provider value={contextValue}>

@@ -33,6 +33,14 @@ export interface SessionState {
      * "refresh failed".
      */
     error: string | null;
+    /**
+     * Goes up when the session may belong to another person: after a new
+     * sign-in in this tab or in another one, and not after a renewal of the
+     * same tokens. Whatever a page keeps about the signed-in person (the
+     * profile, an answer to a check) is valid for one value only. Absent
+     * before the first change of the state.
+     */
+    identity?: number;
 }
 
 const INITIAL: SessionState = {
@@ -41,6 +49,28 @@ const INITIAL: SessionState = {
     isSignedIn: false,
     error: null,
 };
+
+/** The `sub` of a JWT, read without verification and only to compare it; `undefined` for another token. */
+function subjectOf(token: string | null): string | undefined {
+    try {
+        const part = token!.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+        const bytes = Uint8Array.from(atob(part), (c) => c.charCodeAt(0));
+        const claims = JSON.parse(new TextDecoder().decode(bytes)) as { sub?: unknown } | null;
+        return typeof claims?.sub === 'string' && claims.sub !== '' ? claims.sub : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Whether two sets of tokens are of the same person. `false` when the tokens do not say it. */
+function samePerson(a: StoredTokens, b: StoredTokens): boolean {
+    if (a.accessToken && a.accessToken === b.accessToken) return true;
+    for (const name of ['accessToken', 'idToken'] as const) {
+        const [x, y] = [subjectOf(a[name]), subjectOf(b[name])];
+        if (x !== undefined && y !== undefined) return x === y;
+    }
+    return false;
+}
 
 /** Refresh this long before expiry rather than at it. */
 const REFRESH_MARGIN_MS = 60_000;
@@ -98,6 +128,8 @@ export class LumoAuthSession {
     private inflightRefresh: Promise<string | null> | null = null;
     /** Goes up when the session ends, so that a refresh still under way cannot bring it back. */
     private ended = 0;
+    /** See {@link SessionState.identity}. */
+    private identity = 0;
     /**
      * Refresh tokens that another sign-in replaced while this tab was open
      * (a sign-in in a second tab reaches this one over the channel). Each can
@@ -140,8 +172,14 @@ export class LumoAuthSession {
     /** Server snapshot for `useSyncExternalStore` — always the loading state. */
     getServerSnapshot = (): SessionState => INITIAL;
 
+    /** Take tokens that this tab did not get by renewing its own: they can be of another person. */
+    private take(tokens: StoredTokens, signIn = false): void {
+        if (signIn || !samePerson(this.tokens, tokens)) this.identity++;
+        this.tokens = tokens;
+    }
+
     private emit(next: Partial<SessionState>): void {
-        this.state = { ...this.state, ...next };
+        this.state = { ...this.state, ...next, identity: this.identity };
         this.listeners.forEach((l) => l());
     }
 
@@ -152,7 +190,7 @@ export class LumoAuthSession {
         const ended = this.ended;
         const tokens = await this.storage.get();
         if (this.ended !== ended) return; // Signed out meanwhile: these tokens are from before.
-        this.tokens = tokens;
+        this.take(tokens);
 
         if (!tokens.accessToken) {
             this.emit({ status: 'unauthenticated', isLoaded: true, isSignedIn: false });
@@ -184,7 +222,8 @@ export class LumoAuthSession {
     }
 
     private async persist(tokens: StoredTokens, signIn = false): Promise<void> {
-        this.tokens = tokens;
+        if (signIn) this.take(tokens, true);
+        else this.tokens = tokens;
         await this.storage.set(tokens);
         this.channel?.postMessage(
             (this.storage.broadcastTokens === true
@@ -264,8 +303,9 @@ export class LumoAuthSession {
                 .sort((a, b) => (b.expiresAt ?? 0) - (a.expiresAt ?? 0))[0];
 
             if (fresher && (fresher.expiresAt ?? 0) - Date.now() > PROACTIVE_WINDOW_MS) {
-                this.tokens = fresher;
+                this.take(fresher);
                 this.scheduleRefresh();
+                if (this.identity !== (this.state.identity ?? 0)) this.emit({});
                 return fresher.accessToken;
             }
 
@@ -316,7 +356,7 @@ export class LumoAuthSession {
             await this.clearSession('session_ended', { keepStorage: true });
             return null;
         }
-        this.tokens = fresh;
+        this.take(fresh);
         this.scheduleRefresh();
         this.emit({ status: 'authenticated', isLoaded: true, isSignedIn: true, error: null });
         this.onTokens?.(fresh);
@@ -342,7 +382,8 @@ export class LumoAuthSession {
     /** Adopt tokens obtained elsewhere (e.g. a completed code exchange). */
     async adopt(res: TokenResponse): Promise<void> {
         this.rememberReplaced(res.refresh_token ?? null);
-        await this.persist(LumoAuthSession.tokensFrom(res, this.tokens), true);
+        // Nothing of the session before it: that one may be another person's.
+        await this.persist(LumoAuthSession.tokensFrom(res), true);
         this.scheduleRefresh();
         this.emit({ status: 'authenticated', isLoaded: true, isSignedIn: true, error: null });
     }
@@ -470,7 +511,7 @@ export class LumoAuthSession {
         // memory or cookie store never takes tokens that a script posted.
         if (msg.type === 'tokens' && msg.tokens && this.storage.broadcastTokens === true) {
             if (msg.signIn) this.rememberReplaced(msg.tokens.refreshToken);
-            this.tokens = msg.tokens;
+            this.take(msg.tokens, msg.signIn);
             this.scheduleRefresh();
             this.emit({ status: 'authenticated', isLoaded: true, isSignedIn: true, error: null });
             this.onTokens?.(msg.tokens);

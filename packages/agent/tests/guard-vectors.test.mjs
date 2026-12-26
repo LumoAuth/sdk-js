@@ -27,8 +27,11 @@ function vectors(name) {
     return JSON.parse(readFileSync(join(VECTORS, `${name}.json`), 'utf8'));
 }
 
-function vectorEnv() {
-    const data = vectors('environment');
+/** The environment of a case; `os` "windows" gives the Windows one. */
+function vectorEnv(os) {
+    const all = vectors('environment');
+    const windows = os === 'windows';
+    const data = windows ? all.windows : all;
     const sdk = data.sdk;
     return environment.makeEnv({
         home: data.home,
@@ -36,7 +39,15 @@ function vectorEnv() {
         cwd: sdk.cwd,
         packageDirs: [...sdk.packageDirs],
         resolveSymlinks: false,
+        windows,
+        caseInsensitive: windows,
     });
+}
+
+/** The arguments of a hard-rule case, with the long list that `fill` describes in front. */
+function argsOf(c) {
+    if (!c.fill) return c.args;
+    return { [c.fill.argument]: Array(c.fill.count).fill(c.fill.value), ...c.args };
 }
 
 function toolOf(c) {
@@ -63,7 +74,7 @@ const CLASSIFY = vectors('classify').cases.filter((c) => c.host === 'sdk');
 
 test('classify: the sdk cases of the contract', () => {
     for (const c of CLASSIFY) {
-        const got = classifyRules.classificationRecord(classifyRules.classify(toolOf(c), c.args, vectorEnv()));
+        const got = classifyRules.classificationRecord(classifyRules.classify(toolOf(c), c.args, vectorEnv(c.os)));
         for (const [key, value] of Object.entries({ ...DEFAULTS, ...c.expected })) {
             assert.deepEqual(got[key], value, `${c.tool} ${JSON.stringify(c.args)}: ${key} of ${JSON.stringify(got)}`);
         }
@@ -79,9 +90,10 @@ const HARD = vectors('hard-rules').cases.filter((c) => c.host === 'sdk');
 
 test('hard rules: the sdk cases of the contract', () => {
     for (const c of HARD) {
-        const env = vectorEnv();
-        const cls = classifyRules.classify(toolOf(c), c.args, env);
-        const result = hardRules.evaluate(cls, c.args, env, { tainted: c.tainted ?? false });
+        const env = vectorEnv(c.os);
+        const args = argsOf(c);
+        const cls = classifyRules.classify(toolOf(c), args, env);
+        const result = hardRules.evaluate(cls, args, env, { tainted: c.tainted ?? false });
         assert.equal(result.rule, c.expected.rule, `${c.id}: ${JSON.stringify(result)}`);
         if (c.expected.rule !== null) assert.equal(result.cls, c.expected.class, `${c.id}: ${JSON.stringify(result)}`);
     }
@@ -248,6 +260,7 @@ test('approval text: every case of the contract', () => {
             server: cls.server ?? null,
             mcpTool: cls.mcpTool ?? null,
             command: cls.command ?? null,
+            declared: c.declared,
             hardRule: c.hardRule === 'approve',
         });
         assert.equal(text.title, c.expected.title, c.id);
@@ -278,4 +291,12 @@ test('the tier list is the normative list', () => {
     assert.deepEqual(Object.keys(tiers), [...contract.RISKS]);
     assert.equal(contract.tierMeaning('read'), 'Reads data. Changes nothing.');
     assert.deepEqual(Object.keys(contract.capabilitiesCatalog().effects), ['allow', 'ask', 'block']);
+});
+
+test('approval text: a long value does not take long', () => {
+    const started = performance.now();
+    for (const value of ['key'.repeat(30000), `token${' '.repeat(90000)}`, `-----BEGIN PRIVATE KEY-----${' a1B'.repeat(20000)}!`, '--key-'.repeat(15000)]) {
+        approvalText.build({ tool: 'x', capability: 'tool:x', risk: 'read', why: 'x', args: { text: value } });
+    }
+    assert.ok(performance.now() - started < 5000);
 });

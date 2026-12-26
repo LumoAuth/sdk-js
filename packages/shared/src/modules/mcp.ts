@@ -1,4 +1,5 @@
 import { serverFetch } from '../utils/redirect';
+import { boundedFetch } from '../utils/bounded-fetch';
 import { INSPECT, debugText } from '../utils/debug';
 import {
     LumoAuthApiError,
@@ -144,7 +145,7 @@ export class McpModule {
     constructor(config: McpModuleConfig) {
         this.address = new LumoAuthAddress(config).required();
         this.token = config.token;
-        this.fetchFn = serverFetch(config.fetch);
+        this.fetchFn = boundedFetch(serverFetch(config.fetch));
         this.dpop = config.dpop;
         this.http =
             config.http ??
@@ -195,7 +196,7 @@ export class McpModule {
                 [{ field: 'subject.type', value: subject?.type }],
             );
         }
-        if (typeof subject.id !== 'string' || subject.id === '') {
+        if (typeof subject.id !== 'string' || subject.id.trim() === '') {
             throw new LumoAuthValidationError('MCP subject id must not be empty.', [
                 { field: 'subject.id', value: subject.id },
             ]);

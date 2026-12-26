@@ -3,6 +3,9 @@ import { signRequest, type SignRequestOptions } from './signing';
 import { discoverAAuthIssuer, verifyAuthToken, type AAuthTokenClaims, type VerifyAuthTokenOptions } from './verify';
 import { AAuthError } from './errors';
 import {
+    MAX_ANSWER_BYTES,
+    MAX_DOCUMENT_BYTES,
+    boundedFetch,
     LumoAuthAddress,
     LumoAuthConfigError,
     LumoAuthNetworkError,
@@ -538,7 +541,7 @@ export class AAuthClient {
         const bodyStr = JSON.stringify(body);
         const headers = this.signRequest('POST', url, { body: bodyStr, agentToken });
 
-        const response = await this.doFetch(url, { method: 'POST', headers, body: bodyStr });
+        const response = await this.doFetch(url, { method: 'POST', headers, body: bodyStr }, MAX_ANSWER_BYTES);
         const text = await response.text();
         let parsed: unknown;
         try {
@@ -561,7 +564,7 @@ export class AAuthClient {
 
     private mapTokenResponse(data: RawTokenResponse): AAuthTokenResponse {
         if (!data.auth_token) {
-            throw new AAuthError('Token response missing auth_token', 'invalid_response', undefined, data);
+            throw new AAuthError('Token response missing auth_token', 'invalid_response', undefined, { members: Object.keys(data) });
         }
         const result: AAuthTokenResponse = {
             requestType: (data.request_type ?? 'auth') as AAuthTokenResponse['requestType'],
@@ -574,18 +577,23 @@ export class AAuthClient {
     }
 
     private async getJson<T>(url: string): Promise<T> {
-        const response = await this.doFetch(url, { headers: { Accept: 'application/json' } });
+        const response = await this.doFetch(url, { headers: { Accept: 'application/json' } }, MAX_DOCUMENT_BYTES);
         if (!response.ok) {
             throw new AAuthError(`Discovery request failed: HTTP ${response.status}`, 'discovery_failed', response.status);
         }
         return (await response.json()) as T;
     }
 
-    private async doFetch(url: string, init: RequestInit): Promise<Response> {
+    /**
+     * With `maxBytes`, the body of the answer is read here, within that limit
+     * and the timeout. Without it, the answer goes to the application as it is.
+     */
+    private async doFetch(url: string, init: RequestInit, maxBytes?: number): Promise<Response> {
+        const send = maxBytes === undefined ? this.fetchFn : boundedFetch(this.fetchFn, { maxBytes, timeoutMs: null });
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), this.timeout);
         try {
-            return await this.fetchFn(url, { ...init, signal: controller.signal });
+            return await send(url, { ...init, signal: controller.signal });
         } catch (error) {
             if (error instanceof DOMException && error.name === 'AbortError') {
                 throw new LumoAuthNetworkError(`Request to ${url} timed out after ${this.timeout}ms`, error);

@@ -1,7 +1,7 @@
 import { constants, createPublicKey, verify as cryptoVerify, type KeyObject } from 'node:crypto';
 import type { AAuthJwk } from './keys';
 import { AAuthError } from './errors';
-import { LumoAuthAddress, LumoAuthConfigError } from '@lumoauth/shared';
+import { DOCUMENT_LIMITS, KEY_SET_RETRY_MS, KeySetCache, LumoAuthAddress, LumoAuthConfigError, boundedFetch, keySizeAccepted } from '@lumoauth/shared';
 
 /**
  * Auth-token (`auth+jwt`) verification for resource servers.
@@ -121,6 +121,8 @@ export function decodeJwt(token: string): { header: Record<string, unknown>; cla
 /**
  * Verify an AAuth auth token (`auth+jwt`) against the issuing
  * organization's JWKS. Returns the verified claims or throws `AAuthError`.
+ * The key set is kept in the memory of the process for 10 minutes; an unknown
+ * `kid` causes a new request at most every 30 seconds.
  *
  * @example
  * ```ts
@@ -163,8 +165,9 @@ export async function verifyAuthToken(
     }
 
     // Resolve the signing key from the issuer JWKS
-    const jwks = options.jwks ?? (await fetchIssuerJwks(jwksUrl, options.fetch));
-    const jwk = jwks.keys.find((k) => k.kid === kid);
+    const jwk = options.jwks
+        ? options.jwks.keys.find((k) => k.kid === kid)
+        : await issuerKeys.find(jwksUrl, kid, () => fetchIssuerJwks(jwksUrl, options.fetch));
     if (!jwk) {
         throw new AAuthError(`Key not found: kid=${kid}`, 'invalid_token');
     }
@@ -205,10 +208,16 @@ function assertAlgMatchesKey(alg: string, jwk: AAuthJwk): void {
     if (jwk.alg && jwk.alg !== alg) {
         throw new AAuthError(`Algorithm ${alg} does not match key alg ${jwk.alg}`, 'invalid_token');
     }
+    if (!keySizeAccepted(jwk)) {
+        throw new AAuthError('The signing key is not an RSA key of 2048 to 8192 bits', 'invalid_token');
+    }
 }
 
 /** AAuth issuers that were read from issuer metadata, by the URL of the document. */
-const discoveredIssuers = new Map<string, Promise<string>>();
+const discoveredIssuers = new Map<string, { issuer: Promise<string>; failedAt?: number }>();
+
+/** The key sets that `verifyAuthToken()` read, by the URL of the key set. */
+const issuerKeys = new KeySetCache<AAuthJwk>();
 
 /**
  * The AAuth issuer of an organization on its custom domain.
@@ -216,7 +225,8 @@ const discoveredIssuers = new Map<string, Promise<string>>();
  * LumoAuth names the AAuth issuer with the platform address on every host,
  * so it cannot be derived from the domain. This reads the `issuer` member of
  * the AAuth issuer metadata document on the custom domain. The answer is
- * cached for the life of the process; a failed read is not cached.
+ * cached for the life of the process; a failed read is repeated after 30
+ * seconds at the earliest.
  *
  * @throws AAuthError (`issuer_metadata_failed`) when the document cannot be
  *         read or names no issuer.
@@ -226,15 +236,16 @@ export function discoverAAuthIssuer(
     fetchFn?: typeof globalThis.fetch,
 ): Promise<string> {
     const url = address.url('aauth.issuerMetadata');
-    let pending = discoveredIssuers.get(url);
-    if (!pending) {
-        pending = readAAuthIssuer(url, fetchFn ?? globalThis.fetch).catch((error) => {
-            discoveredIssuers.delete(url);
-            throw error;
-        });
-        discoveredIssuers.set(url, pending);
-    }
-    return pending;
+    const known = discoveredIssuers.get(url);
+    if (known && (known.failedAt === undefined || Math.abs(Date.now() - known.failedAt) < KEY_SET_RETRY_MS)) return known.issuer;
+    const entry: { issuer: Promise<string>; failedAt?: number } = {
+        issuer: readAAuthIssuer(url, boundedFetch(fetchFn ?? globalThis.fetch, DOCUMENT_LIMITS)),
+    };
+    entry.issuer.catch(() => {
+        entry.failedAt = Date.now();
+    });
+    discoveredIssuers.set(url, entry);
+    return entry.issuer;
 }
 
 async function readAAuthIssuer(url: string, doFetch: typeof globalThis.fetch): Promise<string> {
@@ -281,18 +292,20 @@ async function aauthTrust(options: VerifyAuthTokenOptions): Promise<{ issuer: st
     };
 }
 
-async function fetchIssuerJwks(
-    url: string,
-    fetchFn?: typeof globalThis.fetch
-): Promise<{ keys: AAuthJwk[] }> {
-    const doFetch = fetchFn ?? globalThis.fetch;
-    const response = await doFetch(url, { headers: { Accept: 'application/json' } });
-    if (!response.ok) {
-        throw new AAuthError(`Failed to fetch issuer JWKS (HTTP ${response.status})`, 'jwks_fetch_failed', response.status);
+async function fetchIssuerJwks(url: string, fetchFn?: typeof globalThis.fetch): Promise<AAuthJwk[]> {
+    let jwks: { keys?: unknown } | null;
+    try {
+        const response = await boundedFetch(fetchFn ?? globalThis.fetch, DOCUMENT_LIMITS)(url, { headers: { Accept: 'application/json' } });
+        if (!response.ok) {
+            throw new AAuthError(`Failed to fetch issuer JWKS (HTTP ${response.status})`, 'jwks_fetch_failed', 503);
+        }
+        jwks = (await response.json()) as { keys?: unknown } | null;
+    } catch (error) {
+        if (error instanceof AAuthError) throw error;
+        throw new AAuthError(`Failed to fetch issuer JWKS: ${error instanceof Error ? error.message : String(error)}`, 'jwks_fetch_failed', 503);
     }
-    const jwks = (await response.json()) as { keys?: AAuthJwk[] };
-    if (!Array.isArray(jwks.keys)) {
-        throw new AAuthError('Issuer JWKS is malformed', 'jwks_fetch_failed');
+    if (!Array.isArray(jwks?.keys)) {
+        throw new AAuthError('Issuer JWKS is malformed', 'jwks_fetch_failed', 503);
     }
-    return { keys: jwks.keys };
+    return jwks.keys as AAuthJwk[];
 }

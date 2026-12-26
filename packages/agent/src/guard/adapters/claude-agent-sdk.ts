@@ -773,6 +773,7 @@ export function guardTools<T extends readonly ToolDefinitionLike[]>(tools: T, op
             description: typeof original.description === 'string' ? original.description : '',
             annotations: isRecord(original.annotations) ? original.annotations : null,
             label,
+            parameters: (original as { inputSchema?: unknown }).inputSchema,
         });
         const handler = async function guardedHandler(this: unknown, args: unknown, extra: unknown): Promise<unknown> {
             const meta = isRecord(extra) && isRecord(extra._meta) ? extra._meta : {};
@@ -787,9 +788,10 @@ export function guardTools<T extends readonly ToolDefinitionLike[]>(tools: T, op
                 if (!(error instanceof GuardError)) throw error;
                 return { content: [{ type: 'text', text: (error as GuardError).forModel() }], isError: true };
             }
+            const admitted = ticket;
             let result: unknown;
             try {
-                result = await original.handler.call(original, ticket.arguments, extra);
+                result = await guard.inside(admitted, () => original.handler.call(original, admitted.arguments, extra));
             } catch (error) {
                 guard.finish(ticket, { outcome: 'failed', errorCode: errorName(error) });
                 throw error;

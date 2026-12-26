@@ -21,8 +21,10 @@ export interface ToolGuard {
         annotations?: Readonly<Record<string, unknown>> | null;
         label?: ToolLabel | null;
         server?: string | null;
+        parameters?: unknown;
     }): ToolInfo;
     check(tool: ToolInfo, args?: unknown, options?: CheckOptions): Promise<Ticket>;
+    inside<T>(ticket: Ticket, fn: () => T): T;
     finish(ticket: Ticket, details?: { outcome?: 'succeeded' | 'failed'; durationMs?: number | null; errorCode?: string | null }): void;
 }
 
@@ -30,7 +32,7 @@ export interface ToolGuard {
 export interface PlainTool {
     name: string;
     description?: string;
-    /** The schema of the arguments. The Guard does not read it. */
+    /** The schema of the arguments. The Guard reads the names of the arguments in it, for the approval text. */
     parameters?: unknown;
     /** MCP-style hints: `readOnlyHint`, `destructiveHint`, `openWorldHint`. */
     annotations?: Readonly<Record<string, unknown>> | null;
@@ -94,7 +96,7 @@ async function guardedCall(
     let result: unknown;
     try {
         // Only the private copy of the arguments runs, never the object that the caller holds.
-        result = await run(ticket.arguments);
+        result = await guard.inside(ticket, () => run(ticket.arguments));
     } catch (error) {
         guard.finish(ticket, { outcome: 'failed', errorCode: errorName(error) });
         throw error;
@@ -145,7 +147,13 @@ export function wrapTool<T extends PlainTool>(guard: ToolGuard, tool: T, options
     }
     if ((execute as unknown as Record<symbol, unknown>)[MARK] === true) return tool;
     const onBlock = onBlockOf(options);
-    const info = guard.describeTool({ name: tool.name, description: tool.description, annotations: tool.annotations, label: options.label });
+    const info = guard.describeTool({
+        name: tool.name,
+        description: tool.description,
+        annotations: tool.annotations,
+        label: options.label,
+        parameters: tool.parameters,
+    });
     const guarded = function guardedExecute(args: unknown, ...rest: unknown[]): Promise<unknown> {
         return guardedCall(guard, info, args, (frozen) => execute.call(tool, frozen, ...rest), onBlock, options.session);
     };

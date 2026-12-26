@@ -311,9 +311,10 @@ holds the `mfa_enabled`, `roles` and `groups` claims. With the default scopes it
 
 ### Access checks
 
-**`<Protect>`** renders its children only when a check allows it. Pass exactly one of
+**`<Protect>`** renders its children only when a check allows it. Pass one of
 `permission`, `zanzibar` or `abac`. While the check runs, and when it is denied, `<Protect>`
-renders `fallback`.
+renders `fallback`. With more than one check, every check must pass. A check that is given and
+empty, such as `permission=""`, denies. Without any check, the children need a signed-in user only.
 
 ```tsx
 // A permission (RBAC)

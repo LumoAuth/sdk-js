@@ -57,7 +57,8 @@ The next release is a major version. Each change has one migration line.
 - **A request address must be a path that starts with `/`.** The HTTP client of every package,
   and `delegation.request()`, throw `LumoAuthValidationError` for every other text, before a
   credential is read. A full URL of LumoAuth's own origin is accepted too, and
-  `delegation.request()` still takes a full `https://` URL of another API. A text such as
+  `delegation.request()` takes a full `https://` URL of another API only when you list its origin,
+  see below. A text such as
   `@other.example/x` was appended to the base URL before, and the token went to that host.
   Before: `delegation.request(session, 'GET', 'api/v1/oauth/userinfo')` was sent.
   Now: write `'/api/v1/oauth/userinfo'`.
@@ -151,6 +152,70 @@ The next release is a major version. Each change has one migration line.
   `exchangeCodeForTokens()` and `refreshToken()` throw `LumoAuthValidationError`.
   Before: the call returned an object without a token.
   Now: no change is needed, unless your code tested for the missing token.
+- **On `https://`, the cookies of `@lumoauth/nextjs` are named `__Host-lumo_session` and
+  `__Host-lumo_pkce`.** A browser accepts this prefix only from the host itself. People stay signed
+  in: the SDK reads the earlier cookie and replaces it at the next renewal. A sign-in that is open
+  during the deployment must start again.
+  Before: `cookies().get(SESSION_COOKIE)` found the session on every address.
+  Now: use `auth()`, or read `SECURE_SESSION_COOKIE` on `https://`. On `http://`, such as localhost,
+  the names did not change.
+- **`lumoAuthMiddleware()` refuses a `protect` pattern that can match no path.** It throws
+  `LumoAuthConfigError` when the app starts. The patterns `:name`, `:name?`, `:name+` and `:name*`
+  now work in every place of a path.
+  Before: `/docs/(.*)` and `/users/:id/settings` were accepted and protected nothing.
+  Now: write `/docs/:path*`, or pass a regular expression for another rule.
+- **An empty or unusable credential is an error.** An option such as `secretKey`, `apiKey` or
+  `clientSecret` that is there and empty throws `LumoAuthConfigError`, and no environment variable
+  takes its place. A credential with a line break, white space or a character outside ASCII throws
+  too, and the message does not hold the value.
+  Before: `new LumoAuthBackend({ secretKey: '' })` used `LUMOAUTH_API_KEY`.
+  Now: leave the option out to use the variable, and trim a secret that you read from a file.
+- **An empty subject is an error.** `permissions.check()` with an empty `userId` or `agentId`,
+  `mcp.authorizeTool()` with a blank subject ID, `getConnectionToken()` with an empty `userId`, and
+  `setUserToken()` with an empty token throw `LumoAuthValidationError`.
+  Before: `check('doc.read', undefined, { userId: '' })` was answered for the caller.
+  Now: leave the subject out to ask about the caller.
+- **A path parameter must not be `.` or `..`.** The call throws `LumoAuthValidationError` before any
+  request, because such a value named another route.
+  Before: `approvals.getStatus('..')` was sent.
+  Now: check an ID that comes from a user or a model before you pass it.
+- **`verifyAccessToken()` refuses a token with a `cnf` that has no `jkt`.** Such a token is bound to
+  something that the SDK cannot check, for example a client certificate.
+  Before: the token was accepted as a Bearer token.
+  Now: it fails with `invalid_token`.
+- **RSA keys have 2048 to 8192 bits.** Token, DPoP proof, AAuth and signed-response checks refuse
+  every other RSA key before they check the signature.
+  Before: a key of any size was used.
+  Now: replace a shorter key of an agent or a client.
+- **The answer to a request has a limit on its size and its time.** A discovery document or a key
+  set may have 1 MiB, and every other answer 32 MiB. The timeout covers the body too, and token
+  requests now have one of 30 seconds.
+  Before: the SDK read an answer of any size.
+  Now: catch `LumoAuthNetworkError`, as for every other network failure.
+- **`lumo.api` follows no redirect.** The generated classes get an axios instance of their own, with
+  the `timeout` of the backend and a limit of 32 MiB for an answer.
+  Before: they used the shared axios instance, with its interceptors.
+  Now: set `baseUrl` to the address that answers. Add interceptors to your own instance and pass it
+  to the generated class yourself.
+- **A token goes to another origin only when you list it.** This holds for
+  `delegation.request()`, `auth().fetch()` of `@lumoauth/nextjs` and `req.lumoAuth.fetch()` of
+  `@lumoauth/express`. The token goes to LumoAuth, and to the origins in the new option
+  `allowedOrigins`. Another origin throws `LumoAuthValidationError`, and nothing is sent.
+  Before: `(await auth()).fetch('https://api.example.com/ledger')`.
+  Now: `(await auth()).fetch('https://api.example.com/ledger', { allowedOrigins: ['https://api.example.com'] })`.
+  `delegation.request()` takes the option next to `body` and `headers`.
+- **`delegation.request()` accepts an `http://` address for a loopback host only.**
+  Before: the delegated token went to any `http://` address.
+  Now: use `https://`.
+- **`<Protect>` denies a check that is given and empty.** With more than one check, every check must
+  pass.
+  Before: `permission=""` showed the children to every signed-in user, and only the first of
+  several checks ran.
+  Now: leave every check out when a signed-in user is enough.
+- **Sign-out in `@lumoauth/express` gives the session a new ID.** The other data of the session is
+  kept.
+  Before: the session kept its ID.
+  Now: no change is needed, unless your app stores data under `req.sessionID`.
 
 ### Environment names
 
@@ -407,7 +472,23 @@ It is not a sandbox, and it does not detect injected text.
 - An approval is for one exact call. The Guard writes the approval text from the tool name and
   the arguments, binds the approval to the SHA-256 digest of the call (`callSha256()`), and runs
   only that call. With a LumoAuth approval it redeems the approval for that digest before the
-  tool runs. Changed arguments at resume are refused.
+  tool runs. Changed arguments at resume are refused. A refusal stays a refusal, also when the
+  agent gets the capability while the run waits. After an approval the Guard decides the call
+  again: a suspended agent, a protected path or the budget still stops it.
+  A run that paused is refused at resume when a protection rule applies now that the person was
+  not shown.
+- A tool can run another agent. The calls of that agent belong to the session of the outer call,
+  also when the framework gives it a session or thread id of its own. Untrusted content that the
+  inner agent read then counts for the outer agent too. This holds for plain tools and for all
+  five adapters. In your own adapter, run the tool with `guard.inside(ticket, fn)`. A
+  `guard.run()` that names its session starts a separate session.
+- The approval text shows at most five lines about the arguments. When a call has more, the last
+  line says how many are not shown. A value that a shell would run is always shown.
+- Protected paths are checked in every form in which a program can open them, links and Windows
+  paths included. A call that works on a whole folder that holds a credential store asks first,
+  for example a search of the home directory. A write to a file that can run code later asks
+  too, such as `.claude/settings.json`, `.mcp.json` or a Git hook. A call with more than 20,000
+  values and names asks. The Windows rules are tested with paths only, not on a Windows machine.
 - A LumoAuth approval releases a call only after LumoAuth answers 200 with `redeemed: true`.
   For every other answer the tool does not run, and the message names the case, for example
   "this approval was already used for a call (grant_used)".
@@ -455,6 +536,31 @@ It is not a sandbox, and it does not detect injected text.
 - `@lumoauth/express`: `return_to` of the login route accepts only addresses that
   a browser also reads as a path of your app. `@lumoauth/react` checks its
   redirect addresses in the same way.
+- `@lumoauth/nextjs`: the README showed a `matcher` that left out every path with a dot, so such a
+  page could open without a session. **Check the `matcher` in your `proxy.ts` or `middleware.ts`**
+  and use `'/((?!_next/static|_next/image).*)'`. Call `protectPage()` in each page that needs a
+  session.
+- `@lumoauth/nextjs`: a regular expression with the `g` or `y` flag in `protect` protects every
+  request. Before, it could miss some of them.
+- `@lumoauth/nextjs`: a response that sets or deletes a session cookie, and every redirect of the
+  sign-in and sign-out, has `Cache-Control: private, no-store`. A shared cache does not keep it.
+- `@lumoauth/nextjs`: a sign-out that also renewed the session revokes the new refresh token. A
+  `return_to` with a line break or a character outside ASCII no longer makes the sign-in fail. Two
+  configurations with different DPoP keys no longer share a signer.
+- `@lumoauth/express`: a request that is still running when the person signs out does not sign the
+  person in again, and the tokens that it renewed are revoked. The sign-in and sign-out redirects
+  have `Cache-Control: no-store`.
+- `delegation`: `setUserToken()` and a new consent end the delegated token that the session had
+  before. A session that changed to another person could still use the token of the first one.
+- `@lumoauth/agent`, `@lumoauth/backend` and signed sign-in responses: signing keys are cached for
+  10 minutes, so a key that LumoAuth removed stops working. When the keys cannot be read, the old
+  ones are used for at most 1 hour after the last read. `verifyAuthToken()` now has this cache too.
+- `verifyAuthorizationResponse()` refuses a response with a `crit` header.
+- `@lumoauth/react`: when another person signs in in another tab, the profile and the answers of
+  `usePermission`, `useZanzibar`, `useAbac` and `<Protect>` are loaded again. `getSnapshot()` of
+  `LumoAuthSession` has the new member `identity`, a number that changes in this case.
+- A malformed answer of LumoAuth is no longer stored in `error.issues`, which has the names of its
+  members only. A log line of the SDK also hides credentials in JSON form.
 
 ### Other
 

@@ -55,6 +55,13 @@ export interface CheckSubjectOptions {
 function toSubject(options?: CheckSubjectOptions): CheckSubject | undefined {
     if (!options) return undefined;
     const { userId, agentId } = options;
+    // A subject that was given and is empty is an error: without it the check
+    // would be about the caller, for example the owner of the API key.
+    for (const [field, value] of Object.entries({ userId, agentId })) {
+        if (value !== undefined && (typeof value !== 'string' || value.trim() === '')) {
+            throw new LumoAuthValidationError(`${field} is empty. Leave it out to check the caller.`, [{ field }]);
+        }
+    }
     if (userId && agentId) {
         throw new LumoAuthValidationError('Pass either userId or agentId, not both', []);
     }

@@ -17,6 +17,8 @@ import { sha256HexOfText } from './tool-calls';
 import { LumoAuthAddress, type RouteName } from '../routes';
 import { fetchWithDpop, type DpopProofProvider } from './dpop';
 import { pinTrace, traceFetch, type TraceparentProvider } from './trace';
+import { boundedFetch } from './bounded-fetch';
+import { assertCredential } from './credential';
 
 // ─── Types ────────────────────────────────────────────────────────────
 
@@ -54,7 +56,7 @@ export interface HttpClientConfig {
      * sent instead and the API key is not.
      */
     apiKey?: CredentialSource;
-    /** Default timeout in milliseconds (30 000 ms). */
+    /** Default timeout in milliseconds, for the request and the body of its answer (30 000 ms). */
     timeout?: number;
     /** Custom fetch implementation (defaults to global `fetch`). */
     fetch?: typeof globalThis.fetch;
@@ -161,6 +163,12 @@ function withoutCredentialHeaders(headers: Record<string, string> | undefined): 
 
 /** `Basic base64(username ":" password)`, UTF-8, without `Buffer` (isomorphic). */
 export function basicAuthorization(username: string, password: string): string {
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f]/.test(`${username}${password}`)) {
+        throw new LumoAuthConfigError(
+            'The client ID or the client secret holds a control character. Remove it, for example a line break at the end of a file.',
+        );
+    }
     const bytes = new TextEncoder().encode(`${username}:${password}`);
     let binary = '';
     for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -196,7 +204,8 @@ export class HttpClient {
         this.timeout = config.timeout ?? 30_000;
         // Outside a browser page, a redirect to another origin is an error:
         // `fetch` would take `X-API-Key` and `DPoP` along.
-        this.fetchFn = serverFetch(config.fetch);
+        // The timer of `send()` covers the body, because the body is read here.
+        this.fetchFn = boundedFetch(serverFetch(config.fetch), { timeoutMs: null });
         if (config.traceparent) {
             this.fetchFn = traceFetch(this.fetchFn, {
                 traceparentProvider: typeof config.traceparent === 'function' ? config.traceparent : undefined,
@@ -211,6 +220,9 @@ export class HttpClient {
         }
 
         // Normalise both credentials to provider functions
+        // A value that no header can carry is an error now; a function is checked per request.
+        if (typeof config.token !== 'function') assertCredential(config.token, 'token');
+        if (typeof config.apiKey !== 'function') assertCredential(config.apiKey, 'apiKey');
         this.tokenProvider = HttpClient.provider(config.token);
         this.apiKeyProvider = HttpClient.provider(config.apiKey);
     }
@@ -242,12 +254,16 @@ export class HttpClient {
      * an `lmk_` value always travels in `X-API-Key`. A DPoP-bound access
      * token (a `dpop` signer is configured) is returned as `dpopToken`, so
      * the request can carry the `DPoP` scheme and a proof.
+     *
+     * A token that is an empty string is an error. Only a token that is
+     * missing (`undefined` or `null`) leaves the request to the API key.
      */
     private async credential(): Promise<{ headers: Record<string, string>; dpopToken?: string }> {
         if (this.basic) {
             return { headers: { Authorization: this.basic } };
         }
         const token = await this.tokenProvider();
+        assertCredential(token, 'token');
         if (token) {
             if (token.startsWith(ORGANIZATION_API_KEY_PREFIX)) {
                 return { headers: { 'X-API-Key': token } };
@@ -257,7 +273,8 @@ export class HttpClient {
             }
             return { headers: { Authorization: `Bearer ${token}` } };
         }
-        const apiKey = await this.apiKeyProvider();
+        const apiKey = token === '' ? undefined : await this.apiKeyProvider();
+        assertCredential(apiKey, 'apiKey');
         if (apiKey) {
             return { headers: { 'X-API-Key': apiKey } };
         }
@@ -371,7 +388,13 @@ export class HttpClient {
     private async send<T>(opts: RequestOptions): Promise<{ status: number; data: T }> {
         // A token of this one request replaces the client's own credential:
         // the two never travel together.
-        const bearer = typeof opts.bearer === 'string' && opts.bearer !== '' ? opts.bearer : undefined;
+        const bearer = opts.bearer;
+        if (bearer !== undefined) {
+            if (typeof bearer !== 'string' || bearer.trim() === '') {
+                throw new LumoAuthValidationError('The token of this request is empty.', [{ field: 'bearer' }]);
+            }
+            assertCredential(bearer, 'The token of this request');
+        }
         const anonymous = opts.anonymous === true || bearer !== undefined;
         // A path from `path()` is already in the right form. A path that the
         // caller wrote with its own organization's segment is fixed here.

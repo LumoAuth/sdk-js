@@ -105,7 +105,9 @@
  * - A tool that the model provider runs on its own servers, and a tool
  *   without `execute`.
  * - The tool calls inside a sub-agent. The hook checks the one call that
- *   starts the sub-agent. Give the sub-agent its own hooks.
+ *   starts the sub-agent. Give the sub-agent its own hooks. Its calls then
+ *   belong to the session of the outer agent. When you call these hooks from
+ *   hooks of your own, call `beforeToolCall` before your first `await`.
  * - Without the `tools` option the hook has only the name of a tool. It
  *   cannot tell that a tool comes from an MCP server, so give `tools`, or
  *   wrap MCP tools with `guardTools`.
@@ -121,7 +123,7 @@ import type { ToolInfo, ToolLabel } from '../core/classify';
 import { ApprovalPending, GuardError, errorFor } from '../errors';
 import { MARK } from '../plain';
 import { Guard, INTERRUPT_TYPE, approve, deny, type CheckOptions, type PendingApproval, type Ticket } from '../runtime';
-import { shared } from '../shared-state';
+import { shared, type OuterCall } from '../shared-state';
 
 /** What Mastra gives to a tool or to a hook about one call, as far as this adapter reads it. */
 export interface ToolCall {
@@ -343,6 +345,7 @@ function toolInfo(guard: Guard, name: string, tool: unknown, label: ToolLabel | 
         annotations,
         label: named,
         server: from ?? null,
+        parameters: source.inputSchema,
     });
 }
 
@@ -477,11 +480,6 @@ function shown(error: GuardError): GuardError {
     return copy;
 }
 
-function stop(reason: string, message: string, pending: PendingApproval, detail: string): GuardError {
-    const request = pending.request;
-    return errorFor(reason, `${message}: ${detail}.`, { tool: pending.tool, capability: request.capability, risk: request.risk, detail });
-}
-
 function isRefusal(answer: unknown): boolean {
     return answer === false || (isRecord(answer) && answer.approved === false);
 }
@@ -536,43 +534,12 @@ async function admit(
         return ticket;
     }
 
-    let ticket: Ticket | undefined;
-    let waiting: PendingApproval | undefined;
-    try {
-        ticket = await guard.begin(info, input, options);
-    } catch (error) {
-        if (!(error instanceof ApprovalPending)) {
-            if (kept !== undefined) guard.release(kept);
-            throw error;
-        }
-        waiting = (error as ApprovalPending<PendingApproval>).pending;
-    }
-    if (ticket !== undefined || waiting === undefined) {
-        const decided = ticket as Ticket;
-        if (kept !== undefined) guard.release(kept);
-        if (resumed && isRefusal(resumeData)) {
-            // The call needs no approval any more, but a person refused it.
-            guard.release(decided);
-            throw errorFor('approval_refused', 'A person refused this call.', {
-                tool: info.name,
-                capability: decided.classification.capability,
-                risk: decided.classification.risk,
-            });
-        }
-        consume();
-        return decided;
-    }
-    const pending = waiting;
-
-    const again = async (): Promise<typeof PAUSED> => {
-        await (suspend as Suspend).call(holder, pending.asInterrupt());
-        return PAUSED;
-    };
-
     if (resumed) {
+        // The answer is read before the call is decided: a grant or an ended taint window can make it a
+        // call that needs no approval, and a person may have refused it.
         if (kept !== undefined) guard.release(kept);
         const callId = call.toolCallId ?? '';
-        const resolving = { ...options, callId, channel: 'mastra' };
+        const resolving = { ...options, callId, channel: 'mastra', returned: true };
         let answer: unknown = resumeData;
         let proven = false;
         if (isRefusal(answer)) {
@@ -581,7 +548,17 @@ async function admit(
         } else if (isRecord(answer) && answer.type === INTERRUPT_TYPE && typeof answer.id === 'string') {
             // A resume without `toolCallId` gives one answer to every suspended call of the step.
             // An answer for another call releases nothing here: this call keeps waiting.
-            if (answer.id !== callId && typeof suspend === 'function') return again();
+            if (answer.id !== callId && typeof suspend === 'function') {
+                try {
+                    const ticket = await guard.begin(info, input, options);
+                    consume();
+                    return ticket; // nobody answered this call, and it needs no approval any more
+                } catch (error) {
+                    if (!(error instanceof ApprovalPending)) throw error;
+                    await (suspend as Suspend).call(holder, (error as ApprovalPending<PendingApproval>).pending.asInterrupt());
+                    return PAUSED;
+                }
+            }
             // The runtime accepts an answer without a digest from the process that asked. This adapter
             // does not: the answer must be for the request that the person saw.
             proven = answer.id === callId && typeof answer.call_sha256 === 'string' && answer.call_sha256 !== '' && typeof answer.seal === 'string';
@@ -594,19 +571,37 @@ async function admit(
                 // An answer that names no digest: the runtime ends the request and records the stop.
                 approved = await guard.resolve({ type: INTERRUPT_TYPE, id: callId, approved: false, call_sha256: '' }, info, input, resolving);
             } catch (error) {
-                if (error instanceof GuardError && error.reason === 'call_changed') throw stop('call_changed', CHANGED, pending, NO_PROOF);
-                throw error;
+                if (!(error instanceof GuardError) || error.reason !== 'call_changed') throw error;
+                const { capability, risk } = error as GuardError;
+                throw errorFor('call_changed', `${CHANGED}: ${NO_PROOF}.`, { tool: info.name, capability, risk, detail: NO_PROOF });
             }
         }
         consume();
         return approved;
     }
 
+    let pending: PendingApproval;
+    try {
+        const ticket = await guard.begin(info, input, options);
+        if (kept !== undefined) guard.release(kept);
+        consume();
+        return ticket;
+    } catch (error) {
+        if (!(error instanceof ApprovalPending)) {
+            if (kept !== undefined) guard.release(kept);
+            throw error;
+        }
+        pending = (error as ApprovalPending<PendingApproval>).pending;
+    }
+
     // The tool suspended the run itself after the Guard let the call through, and Mastra
     // runs the call again. `begin` decided it again; the person is not asked twice.
     if (kept !== undefined && kept.decision === 'approved' && kept.callSha256 === pending.callSha256) return kept;
     if (kept !== undefined) guard.release(kept);
-    if (pausable) return again();
+    if (pausable) {
+        await (suspend as Suspend).call(holder, pending.asInterrupt());
+        return PAUSED;
+    }
     const asked = await guard.check(info, input, options);
     consume();
     return asked;
@@ -713,7 +708,8 @@ export function guardTools<T extends Record<string, unknown>>(tools: T, options:
             let output: unknown;
             try {
                 // Only the private copy of the input runs, never the object that Mastra holds.
-                output = await original.call(tool, toolArguments(ticket, decided.member, facts.holder), context, ...rest);
+                const args = toolArguments(ticket, decided.member, facts.holder);
+                output = await guard.inside(ticket, () => original.call(tool, args, context, ...rest));
             } catch (error) {
                 settle(guard, state, open, true, error, undefined);
                 throw error;
@@ -765,7 +761,7 @@ export function guardHooks(options: GuardHooksOptions = {}): GuardHooks {
     const tools = isRecord(options.tools) ? options.tools : undefined;
     const infos = new Map<string, ToolInfo>();
     /** The calls between `beforeToolCall` and `afterToolCall`, by the context object of the call. */
-    const running = new WeakMap<object, Open>();
+    const running = new WeakMap<object, Open & { outer: OuterCall }>();
 
     const infoFor = (name: string): ToolInfo => {
         const tool = tools && Object.prototype.hasOwnProperty.call(tools, name) ? tools[name] : undefined;
@@ -797,15 +793,22 @@ export function guardHooks(options: GuardHooksOptions = {}): GuardHooks {
             const facts = readFacts(name, hook.context);
             const checked = checkOptions(options, facts.call);
             const decided = decidedInput(hook.input, facts.holder);
+            // Mastra runs the tool in the scope of this function: a sub-agent then finds the session of this call.
+            const outer = guard.enter();
             let ticket: Ticket | typeof PAUSED;
             try {
                 ticket = await admit(guard, state, info, decided.input, facts, checked, mayPause(name));
             } catch (error) {
+                outer.over = true;
                 if (!(error instanceof GuardError)) throw error;
                 if (onBlock === 'return') return { proceed: false, output: (error as GuardError).forModel() };
                 throw shown(error as GuardError);
             }
-            if (ticket === PAUSED) return { proceed: false, output: undefined };
+            if (ticket === PAUSED) {
+                outer.over = true;
+                return { proceed: false, output: undefined };
+            }
+            outer.session = ticket.session;
             // Mastra runs the tool with the object that it gave to this hook. That object
             // now holds the arguments that were decided, and nothing else.
             const target = hook.input;
@@ -822,8 +825,12 @@ export function guardHooks(options: GuardHooksOptions = {}): GuardHooks {
                 key: toolCallId !== undefined ? `${checked.session ?? ''}\n${toolCallId}` : undefined,
                 watch: watchSuspend(facts.holder),
             };
-            if (isRecord(hook.context)) running.set(hook.context, open);
-            else guard.finish(ticket); // no context to find the call by afterwards
+            if (isRecord(hook.context)) running.set(hook.context, { ...open, outer });
+            else {
+                // no context to find the call by afterwards
+                outer.over = true;
+                guard.finish(ticket);
+            }
             if (toolCallId !== undefined && facts.messages !== undefined && isRecord(hook.context)) {
                 // A tool that guardTools wrapped with this Guard does not check this call again.
                 let calls = state.decided.get(facts.messages);
@@ -842,6 +849,7 @@ export function guardHooks(options: GuardHooksOptions = {}): GuardHooks {
             const open = running.get(context);
             if (open === undefined) return;
             running.delete(context);
+            open.outer.over = true;
             if (open.toolCallId !== undefined && open.messages !== undefined) state.decided.get(open.messages)?.delete(open.toolCallId);
             const failed = isRecord(hook) && 'error' in hook && hook.error !== undefined;
             settle(guard, state, open, failed, hook.error, hook.output);

@@ -14,6 +14,7 @@ import {
     type PoppyVerified,
     type PoppyVerifyOptions,
     pickEnv,
+    assertCredentialGiven,
 } from '@lumoauth/shared';
 import { DEFAULT_DOMAIN } from './defaults';
 
@@ -248,6 +249,7 @@ function poppyVerifier(opts: PoppyRequestOptions): PoppyVerifier {
     }
     const env = process.env;
     const customDomain = normalizeCustomDomain(opts.customDomain || env.NEXT_PUBLIC_LUMOAUTH_CUSTOM_DOMAIN);
+    assertCredentialGiven(opts.clientSecret, '@lumoauth/nextjs: clientSecret');
     const orgId = opts.orgId || env.NEXT_PUBLIC_LUMOAUTH_ORG_ID || '';
     const clientId = opts.clientId || env.NEXT_PUBLIC_LUMOAUTH_CLIENT_ID || '';
     const clientSecret = opts.clientSecret || pickEnv('LUMOAUTH_CLIENT_SECRET', env.LUMOAUTH_CLIENT_SECRET, ['LUMO_CLIENT_SECRET', env.LUMO_CLIENT_SECRET]) || '';

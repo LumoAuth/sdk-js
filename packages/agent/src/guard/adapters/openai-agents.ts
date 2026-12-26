@@ -182,6 +182,7 @@ interface FunctionToolShape {
     description?: unknown;
     invoke: Invoke;
     needsApproval?: unknown;
+    parameters?: unknown;
 }
 
 /** A call that the SDK paused because the Guard asks a person. */
@@ -431,6 +432,7 @@ export function guardTools<T extends readonly unknown[]>(tools: T, options: Guar
             name: original.name,
             description: typeof original.description === 'string' ? original.description : '',
             label,
+            parameters: original.parameters,
         });
         state.infos.set(original.name, info);
         return wrapFunctionTool(guard, state, original, info, interrupts, options.session);
@@ -468,16 +470,17 @@ function wrapFunctionTool(
             state.sessions.set(run, paused.session);
         }
         const options = checkOptions(sessionOf(state, session, runContext, run), run, callId);
+        if (answer !== undefined) {
+            // The Guard takes the answer only for the call that the person was shown: the same digest.
+            // The answer is the object of approve(), which names the call by id and digest. It is read
+            // also when the call needs no approval any more.
+            return guard.resolve(answer, info, args, { ...options, requireDigest: true, returned: true });
+        }
         try {
             return await guard.begin(info, args, options);
         } catch (error) {
             if (!(error instanceof ApprovalPending)) throw error;
             const pending = (error as ApprovalPending<PendingApproval>).pending;
-            if (answer !== undefined) {
-                // The Guard takes the answer only for the call that the person was shown: the same digest.
-                // The answer is the object of approve(), which names the call by id and digest.
-                return guard.resolve(answer, info, args, { ...options, requireDigest: true });
-            }
             // The SDK runs the call, and the Guard has no answer of a person for it.
             try {
                 const ticket = await guard.resolve(undefined, info, args, options);
@@ -512,7 +515,7 @@ function wrapFunctionTool(
         let output: unknown;
         try {
             // Only the private copy of the arguments runs, never the text that the SDK holds.
-            output = await original.invoke.call(original, runContext, JSON.stringify(ticket.arguments), details);
+            output = await guard.inside(ticket, () => original.invoke.call(original, runContext, JSON.stringify(ticket.arguments), details));
         } catch (error) {
             guard.finish(ticket, { outcome: 'failed', errorCode: errorName(error) });
             throw error;
@@ -644,13 +647,11 @@ export async function reject(state: RunStateLike, item: InterruptionLike, option
     if (!known) return;
     const args = paused !== undefined ? paused.arguments : parse(isRecord(raw) ? raw.arguments : undefined);
     try {
-        const ticket = await guard.resolve(denyValue(value), info, args, {
+        await guard.resolve(denyValue(value), info, args, {
             callId,
             ...(paused !== undefined ? { session: paused.session, run: paused.run } : {}),
             channel: 'openai-agents',
         });
-        // The call needs no approval any more. The person still refused it, and the SDK does not run it.
-        guard.release(ticket);
     } catch (error) {
         if (!(error instanceof GuardError)) throw error;
     }
@@ -733,6 +734,7 @@ export function guardMcpServer<T extends McpServerLike>(guard: Guard, server: T,
             annotations: isRecord(definition?.annotations) ? definition.annotations : null,
             label,
             server: String(server.name),
+            parameters: definition?.inputSchema,
         });
     };
 
@@ -780,7 +782,9 @@ export function guardMcpServer<T extends McpServerLike>(guard: Guard, server: T,
         }
         let result: unknown;
         try {
-            result = await INSIDE.run({ server, name: toolName, ticket }, () => inner.call(server, toolName, ticket.arguments, ...rest));
+            result = await guard.inside(ticket, () =>
+                INSIDE.run({ server, name: toolName, ticket }, () => inner.call(server, toolName, ticket.arguments, ...rest)),
+            );
         } catch (error) {
             guard.finish(ticket, { outcome: 'failed', errorCode: errorName(error) });
             throw error;

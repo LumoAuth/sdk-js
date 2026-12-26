@@ -4,6 +4,7 @@
 // approve this call even when the capability is granted). The shell and code
 // scan (§5.3) is a tripwire, not a sandbox.
 
+import { existsSync } from 'node:fs';
 import type { Classification } from './classify';
 import { sdkCatalog } from './contract';
 import type { Env } from './environment';
@@ -12,6 +13,7 @@ import {
     COLUMNS,
     baseName,
     expandVariables,
+    isProcessSecret,
     isSecretFileName,
     pathRules,
     resolvePath,
@@ -23,11 +25,12 @@ import { BOUNDARY, SPACE, WORD, escapeRegExp, strip } from './text';
 
 const MAX_TOKENS = 20000;
 const MAX_PATH_TOKENS = 4000;
+const LIMIT = 'the call holds more than the Guard can check';
 
 export interface HardRule {
     /** "deny", "approve" or null. */
     rule: RuleLevel | null;
-    /** A path class, "command" or "tool". */
+    /** A path class, "command", "tool", "tree" or "limit". */
     cls: string | null;
     detail: string;
 }
@@ -53,7 +56,8 @@ export function strictest(results: Iterable<HardRule>): HardRule {
 const S = SPACE;
 const NOT_SPACE = `[^${S}]`;
 const TOKEN_SPLIT = new RegExp(`[${S};|&<>()'"\`=]+`, 'u');
-const TILDE = new RegExp(`(^|[${S};|&<>()'"\`=:,\\[{])~(?=[/${S};|&<>()'"\`,\\]}]|$)`, 'gu');
+// `~name/` counts as the owner's home too, whatever the name is (SPEC §4.4).
+const TILDE = new RegExp(`(^|[${S};|&<>()'"\`=:,\\[{])~(?:(?=[/\\\\${S};|&<>()'"\`,\\]}]|$)|[A-Za-z0-9._+-]+(?=[/\\\\]))`, 'gu');
 
 /** Expand `$HOME`, `${HOME}` (and the other known variables) and `~` at word starts. */
 export function expandShellText(text: string, env: Env): string {
@@ -62,7 +66,7 @@ export function expandShellText(text: string, env: Env): string {
 }
 
 function pathLike(token: string, env: Env): boolean {
-    if (token.includes('/') || token.startsWith('~') || token.startsWith('.')) return true;
+    if (token.includes('/') || (env.windows && token.includes('\\')) || token.startsWith('~') || token.startsWith('.')) return true;
     return isSecretFileName(baseName(token), env.caseInsensitive);
 }
 
@@ -70,7 +74,16 @@ function pathResults(forms: Iterable<string>, rules: PathRules, column: Column):
     const out: HardRule[] = [];
     for (const form of forms) {
         const cls = rules.classify(form);
-        if (cls === null) continue;
+        if (column === 'shell' && cls === 'secretFile' && isProcessSecret(form)) {
+            out.push(rule('approve', 'command', "reads a process's environment or open files"));
+            continue;
+        }
+        if (cls === null) {
+            // A wildcard that can match a protected path: a person looks at it.
+            const reached = rules.reaches(form, false);
+            if (reached !== null) out.push(rule('approve', 'tree', `can match ${CLASS_TEXT[reached]} (${form})`));
+            continue;
+        }
         const level = COLUMNS[column][cls];
         if (level !== null) out.push(rule(level, cls, `${CLASS_TEXT[cls]} (${form})`));
     }
@@ -146,7 +159,7 @@ function host(): HostRules {
     return hostRules;
 }
 
-const PROC_ENVIRON = new RegExp(`/proc/[^/${S}'"]+/environ`, 'u');
+const PROC_ENVIRON = new RegExp(`/proc/[^/${S}'"]+/(?:task/[^/${S}'"]+/)?(?:environ|fd/)`, 'u');
 const PIPE_TO_SHELL = new RegExp(
     `\\|[${S}]*(?:sudo[${S}]+(?:-${NOT_SPACE}+[${S}]+)*)?(?:env[${S}]+(?:${NOT_SPACE}+=${NOT_SPACE}*[${S}]+)*)?(?:${NOT_SPACE}*/)?` +
         `(?:sh|bash|zsh|dash|ksh|fish|python[0-9.]*|node|perl|ruby|php|pwsh)(?![${WORD}.\\-])`,
@@ -160,12 +173,13 @@ const DECODE = new RegExp(
 );
 const RUN_WORD = new RegExp(`${BOUNDARY}(?:sh|bash|eval|exec)${BOUNDARY}`, 'u');
 
-function simpleCommands(text: string): string[][] {
+/** The simple commands of a text, and whether that is all of them. */
+function simpleCommands(text: string): [string[][], boolean] {
     const commands: string[][] = [];
     let current: string[] = [];
     let index = 0;
     for (const match of text.matchAll(LEX)) {
-        if (index > MAX_TOKENS) break;
+        if (index >= 2 * MAX_TOKENS) return [commands, false];
         index += 1;
         const word = match[0];
         if (SEPARATORS.has(word)) {
@@ -176,7 +190,7 @@ function simpleCommands(text: string): string[][] {
         }
     }
     if (current.length > 0) commands.push(current);
-    return commands;
+    return [commands, true];
 }
 
 function base(word: string): string {
@@ -238,11 +252,34 @@ function count(text: string, mark: string): number {
     return text.split(mark).length - 1;
 }
 
+const SHORT_RECURSIVE = /^-[A-Za-z]*[rRa]/;
+const ALWAYS_TREE = new Set(['mv', 'shred', 'tar', 'zip', '7z', 'rsync', 'rg', 'ag', 'ack']);
+const INTO_LAST = new Set(['mv', 'cp', 'scp', 'rsync']);
+const RECURSIVE_TREE = new Set(['rm', 'cp', 'scp', 'chmod', 'chown', 'chgrp', 'grep', 'egrep', 'fgrep', 'zgrep']);
+const FIND_ACTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir', '-delete', '-x', '-X', '--exec', '--exec-batch']);
+
+/** SPEC §5.4: whether a command reads, copies, moves or deletes everything below its paths. */
+function worksOnTree(name: string, args: string[]): boolean {
+    if (ALWAYS_TREE.has(name)) return true;
+    if (name === 'find' || name === 'fd') return args.some((arg) => FIND_ACTIONS.has(arg));
+    if (!RECURSIVE_TREE.has(name)) return false;
+    return args.some((arg) => SHORT_RECURSIVE.test(arg) || arg === '--recursive' || arg === '--archive');
+}
+
+function treeResults(paths: Iterable<string>, rules: PathRules): HardRule[] {
+    const out: HardRule[] = [];
+    for (const path of paths) {
+        const reached = rules.reaches(path, true);
+        if (reached !== null) out.push(rule('approve', 'tree', `works on a folder that holds ${CLASS_TEXT[reached]} (${path})`));
+    }
+    return out;
+}
+
 /** SPEC §5.3 command patterns, on the expanded text. */
 export function commandPatterns(text: string, tainted: boolean): HardRule[] {
     const results: HardRule[] = [];
     const rules = host();
-    for (const words of simpleCommands(text)) {
+    for (const words of simpleCommands(text)[0]) {
         const [name, args] = program(words);
         if (!name) continue;
         const lowered = args.map((a) => a.toLowerCase());
@@ -275,7 +312,7 @@ export function commandPatterns(text: string, tainted: boolean): HardRule[] {
             results.push(rule('approve', 'command', 'schedules a command with `at`'));
         }
     }
-    if (PROC_ENVIRON.test(text)) results.push(rule('approve', 'command', "reads another process's environment"));
+    if (PROC_ENVIRON.test(text)) results.push(rule('approve', 'command', "reads a process's environment or open files"));
     if (tainted) {
         if (PIPE_TO_SHELL.test(text)) {
             results.push(rule('approve', 'command', 'pipes text into a shell or interpreter after untrusted input'));
@@ -294,19 +331,32 @@ export function scanCommand(text: string, env: Env, cwd: string, tainted: boolea
     }
     const expanded = expandShellText(text, env);
     let checked = 0;
-    let index = 0;
-    for (const token of expanded.split(TOKEN_SPLIT)) {
-        if (index > MAX_TOKENS || checked > MAX_PATH_TOKENS) break;
-        index += 1;
+    for (const [index, token] of expanded.split(TOKEN_SPLIT).entries()) {
+        if (index >= MAX_TOKENS || checked >= MAX_PATH_TOKENS) {
+            results.push(rule('approve', 'limit', LIMIT));
+            break;
+        }
         if (!token || !pathLike(token, env)) continue;
         checked += 1;
         results.push(...pathResults(resolvePath(token, env, cwd), rules, 'shell'));
     }
+    // On Windows a path in code can have `\\` twice for each separator.
+    const searched = env.windows ? expanded.replace(/[\\/]+/g, '/') : expanded;
     for (const root of rules.substringRoots) {
-        const found = root.regex.exec(expanded);
+        const found = root.regex.exec(searched);
         if (found) results.push(rule('deny', root.cls, `${CLASS_TEXT[root.cls]} (${found[0]})`));
     }
     results.push(...commandPatterns(expanded, tainted));
+    const [commands, complete] = simpleCommands(expanded);
+    if (!complete) results.push(rule('approve', 'limit', LIMIT));
+    for (const words of commands) {
+        const [name, args] = program(words);
+        if (!worksOnTree(name, args)) continue;
+        const operands = args.filter((arg) => !arg.startsWith('-'));
+        // The last operand of a copy or a move is the folder that gets the files.
+        if (INTO_LAST.has(name) && operands.length > 1) operands.pop();
+        for (const operand of operands) results.push(...treeResults(resolvePath(operand, env, cwd), rules));
+    }
     return results;
 }
 
@@ -343,14 +393,31 @@ export function evaluate(
     else if (classification.risk === 'read') column = 'read';
     else column = 'write';
     results.push(...pathResults(classification.pathForms, rules, column));
-    if (classification.commandNames.length > 0) {
-        const cwd = workdir(args, env);
-        for (const name of classification.commandNames) {
-            const value = args[name];
-            if (typeof value === 'string' && strip(value)) {
-                results.push(...scanCommand(value, env, cwd, options.tainted === true, rules));
-            }
+    // §4.4: a text that does not look like a path counts when it names a protected one below the working directory.
+    const found = new Map<string, boolean>();
+    /** Whether the first part of a relative text exists: only then can its real path differ. */
+    const exists = (text: string): boolean => {
+        const first = text.split(/[\\/]/, 1)[0];
+        let known = found.get(first);
+        if (known === undefined) {
+            known = first !== '' && existsSync(`${env.cwd}/${first}`);
+            found.set(first, known);
         }
+        return known;
+    };
+    const lexical = { ...env, resolveSymlinks: false };
+    const here = rules.classify(env.cwd);
+    for (const text of classification.otherTexts) {
+        const forms = resolvePath(text, env.resolveSymlinks && exists(strip(text)) ? env : lexical);
+        const strict = pathResults(forms, rules, column).filter((item) => item.cls === 'guard' || item.cls === 'hostConfig' || item.cls === 'secrets');
+        // In a working directory that is protected itself, every such text would be below a protected path.
+        results.push(...strict.filter((item) => item.cls !== here));
+    }
+    results.push(...treeResults(classification.treePaths, rules));
+    if (classification.incomplete) results.push(rule('approve', 'limit', LIMIT));
+    if (classification.commandTexts.length > 0) {
+        const cwd = workdir(args, env);
+        for (const text of classification.commandTexts) results.push(...scanCommand(text, env, cwd, options.tainted === true, rules));
     }
     return strictest(results);
 }

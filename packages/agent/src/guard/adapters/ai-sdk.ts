@@ -235,6 +235,10 @@ function readApprovals(messages: readonly unknown[] | undefined): Approvals {
     return { answers, refusals, calls };
 }
 
+function refused(tool: string): GuardError {
+    return errorFor('approval_refused', 'A person refused this call.', { tool });
+}
+
 /**
  * Wrap the tools of the Vercel AI SDK so that the Guard checks every call.
  *
@@ -331,6 +335,7 @@ export function guardTools<T extends Record<string, unknown>>(tools: T, options:
             annotations: isRecord(tool.annotations) ? tool.annotations : null,
             label,
             server: options.server ?? null,
+            parameters: tool.inputSchema ?? tool.parameters,
         });
         infos.set(name, info);
         const original = execute as Execute;
@@ -349,6 +354,8 @@ export function guardTools<T extends Record<string, unknown>>(tools: T, options:
                 }
                 return decided.ticket;
             }
+            // A person refused this call in the message history: a grant that came later does not run it.
+            if (typeof call.toolCallId === 'string' && readApprovals(call.messages).refusals.has(call.toolCallId)) throw refused(info.name);
             try {
                 return await guard.begin(info, input, checkOptions(call));
             } catch (error) {
@@ -374,7 +381,7 @@ export function guardTools<T extends Record<string, unknown>>(tools: T, options:
                     return;
                 }
                 try {
-                    yield* original.call(tool, ticket.arguments, raw, ...rest) as AsyncIterable<unknown>;
+                    yield* guard.insideStream(ticket, () => original.call(tool, ticket.arguments, raw, ...rest) as AsyncIterable<unknown>);
                 } catch (error) {
                     guard.finish(ticket, { outcome: 'failed', errorCode: errorName(error) });
                     throw error;
@@ -393,12 +400,13 @@ export function guardTools<T extends Record<string, unknown>>(tools: T, options:
                 let output: unknown;
                 try {
                     // Only the private copy of the input runs, never the object that the AI SDK holds.
-                    output = await original.call(tool, ticket.arguments, raw, ...rest);
-                    if (isAsyncIterable(output)) {
+                    output = await guard.inside(ticket, async () => {
+                        const given = await original.call(tool, ticket.arguments, raw, ...rest);
+                        if (!isAsyncIterable(given)) return given;
                         let lastOutput: unknown;
-                        for await (const value of output) lastOutput = value;
-                        output = lastOutput;
-                    }
+                        for await (const value of given) lastOutput = value;
+                        return lastOutput;
+                    });
                 } catch (error) {
                     guard.finish(ticket, { outcome: 'failed', errorCode: errorName(error) });
                     throw error;
@@ -446,6 +454,7 @@ export function guardTools<T extends Record<string, unknown>>(tools: T, options:
                         kept.set(toolCallId, { ticket });
                         return { type: 'approved' };
                     }
+                    if (history.refusals.has(toolCallId)) return stopped(refused(info.name));
                     const ticket = await guard.begin(info, input, checkOptions(call));
                     kept.set(toolCallId, { ticket });
                     return undefined;

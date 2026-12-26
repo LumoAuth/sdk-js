@@ -17,11 +17,16 @@ import { failureResponse, renewServerSession } from './refresh';
 import { authorizationErrorCode, signInErrorLocation, type SignInErrorCode } from './sign-in-error';
 import {
     SESSION_COOKIE,
-    PKCE_COOKIE,
+    REFRESHED_SESSION_HEADER,
     cookieOptions,
+    deletionOptions,
     isSessionLive,
     isTokenStale,
+    pkceCookieName,
+    readSession,
     seal,
+    sealSession,
+    sessionCookieName,
     unseal,
     type PkceState,
     type ServerSession,
@@ -84,8 +89,29 @@ function signInFailure(cause: unknown, where: 'sign-in callback' | 'sign-in call
 /** Same-origin relative paths only — never trust a caller-supplied absolute URL. */
 function safeReturnTo(raw: string | null, fallback: string): string {
     if (!raw) return fallback;
-    if (!raw.startsWith('/') || raw.startsWith('//')) return fallback;
-    return raw;
+    // eslint-disable-next-line no-control-regex
+    if (!raw.startsWith('/') || /[\u0000-\u001f\u007f\\]/.test(raw)) return fallback;
+    try {
+        // Through URL, so that the value is valid in a Location header: it
+        // percent-encodes a character outside ASCII.
+        const app = new URL('http://app.invalid');
+        const target = new URL(raw, app);
+        if (target.origin !== app.origin || target.pathname.startsWith('//')) return fallback;
+        return `${target.pathname}${target.search}${target.hash}`;
+    } catch {
+        return fallback;
+    }
+}
+
+/**
+ * The session of a request. When the middleware renewed the tokens during
+ * this same request, the header has the new session; the refresh token of the
+ * cookie is then spent.
+ */
+async function sessionOf(request: Request, secure: boolean, secret: string): Promise<{ session: ServerSession | null; sent: string[] }> {
+    const fromCookies = await readSession((name) => readCookie(request, name), secure, secret);
+    const renewed = await unseal<ServerSession>(request.headers.get(REFRESHED_SESSION_HEADER) ?? undefined, secret);
+    return renewed ? { ...fromCookies, session: renewed } : fromCookies;
 }
 
 export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) {
@@ -158,20 +184,20 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
             // to attach the cookie.
             return withCookie(
                 res,
-                `${PKCE_COOKIE}=${await seal(pkce, cfg.secret)}; ${serialize(cookieOptions(600, secure))}`,
+                `${pkceCookieName(secure)}=${await seal(pkce, cfg.secret)}; ${serialize(cookieOptions(600, secure))}`,
             );
         }
 
         if (action === 'callback') {
-            const pkce = await unseal<PkceState>(readCookie(request, PKCE_COOKIE), cfg.secret);
+            const pkce = await unseal<PkceState>(readCookie(request, pkceCookieName(secure)), cfg.secret);
             // A fixed code, never text of the URL; a session that the person
             // already had stays as it is.
             const failed = (reason: SignInErrorCode) =>
-                redirectTo(signInErrorLocation(origin, cfg, reason), [clearCookie(PKCE_COOKIE, secure)]);
+                redirectTo(signInErrorLocation(origin, cfg, reason), [clearCookie(pkceCookieName(secure), secure)]);
             if (!pkce) {
                 // The callback loaded again (the Back button, a reload) after a
                 // sign-in that worked: nothing failed.
-                if (isSessionLive(await unseal<ServerSession>(readCookie(request, SESSION_COOKIE), cfg.secret))) {
+                if (isSessionLive((await sessionOf(request, secure, cfg.secret)).session)) {
                     return redirectTo(origin + cfg.afterSignInUrl!, []);
                 }
                 return failed('sign_in_expired');
@@ -225,8 +251,8 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
                     ...(tokens.authorization_details ? { authorizationDetails: tokens.authorization_details } : {}),
                 };
                 return redirectTo(origin + pkce.returnTo, [
-                    `${SESSION_COOKIE}=${await seal(session, cfg.secret)}; ${serialize(cookieOptions(cfg.sessionMaxAge!, secure))}`,
-                    clearCookie(PKCE_COOKIE, secure),
+                    ...(await sessionCookies(session, request, secure, cfg)),
+                    clearCookie(pkceCookieName(secure), secure),
                 ]);
             } catch (cause) {
                 // The person lands on the application's own page with a fixed
@@ -242,7 +268,7 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
             // Read endpoint for `cookieStorageAdapter`. Returns the access token
             // only: the refresh token and the ID token never leave the server
             // (the sign-out goes through the logout route, which has both).
-            const session = await unseal<ServerSession>(readCookie(request, SESSION_COOKIE), cfg.secret);
+            const { session, sent } = await sessionOf(request, secure, cfg.secret);
             // Judged on the SESSION, not the access token: reporting "no
             // session" for a merely stale token would sign the client out every
             // hour despite a perfectly good session.
@@ -262,11 +288,11 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
                 if (!fresh) {
                     // The refresh token was refused: the session has ended.
                     const headers = new Headers({ 'Cache-Control': 'no-store' });
-                    headers.append('Set-Cookie', clearCookie(SESSION_COOKIE, secure));
+                    for (const name of sent) headers.append('Set-Cookie', clearCookie(name, secure));
                     return Response.json({ accessToken: null, expiresAt: null }, { headers });
                 }
                 const headers = new Headers({ 'Cache-Control': 'no-store' });
-                headers.append('Set-Cookie', `${SESSION_COOKIE}=${await seal(fresh, cfg.secret)}; ${serialize(cookieOptions(cfg.sessionMaxAge!, secure))}`);
+                for (const cookie of await sessionCookies(fresh, request, secure, cfg)) headers.append('Set-Cookie', cookie);
                 return Response.json({ accessToken: fresh.accessToken, expiresAt: fresh.expiresAt }, { headers });
             }
             return Response.json(
@@ -321,7 +347,7 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
                 { status: 403, headers: { 'Cache-Control': 'no-store' } },
             );
         }
-        const session = await unseal<ServerSession>(readCookie(request, SESSION_COOKIE), cfg.secret);
+        const { session, sent } = await sessionOf(request, secure, cfg.secret);
 
         // Best-effort revoke before dropping the cookie. A failure here must not
         // block sign-out — the local session is going away regardless. The
@@ -345,7 +371,8 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
         logout.searchParams.set('post_logout_redirect_uri', origin + safeReturnTo(returnTo, cfg.afterSignOutUrl!));
         if (session?.idToken) logout.searchParams.set('id_token_hint', session.idToken);
 
-        return redirectTo(logout.toString(), [clearCookie(SESSION_COOKIE, secure)]);
+        const names = new Set([sessionCookieName(secure), ...sent]);
+        return redirectTo(logout.toString(), [...names].map((name) => clearCookie(name, secure)));
     }
 
     return { GET, POST };
@@ -366,7 +393,14 @@ function serialize(o: ReturnType<typeof cookieOptions>): string {
 }
 
 function clearCookie(name: string, secure: boolean): string {
-    return `${name}=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly${secure ? '; Secure' : ''}`;
+    return `${name}=; ${serialize(deletionOptions(name, secure))}`;
+}
+
+/** The `Set-Cookie` values that store a session. A cookie of an earlier version, with the plain name, is deleted. */
+async function sessionCookies(session: ServerSession, request: Request, secure: boolean, cfg: LumoAuthNextConfig): Promise<string[]> {
+    const cookies = [`${sessionCookieName(secure)}=${await sealSession(session, cfg.secret)}; ${serialize(cookieOptions(cfg.sessionMaxAge!, secure))}`];
+    if (secure && readCookie(request, SESSION_COOKIE) !== undefined) cookies.push(clearCookie(SESSION_COOKIE, secure));
+    return cookies;
 }
 
 function readCookie(request: Request, name: string): string | undefined {
@@ -377,7 +411,8 @@ function readCookie(request: Request, name: string): string | undefined {
 }
 
 function redirectTo(location: string, cookies: string[]): Response {
-    const headers = new Headers({ Location: location });
+    // These answers set and delete cookies: no cache may keep one.
+    const headers = new Headers({ Location: location, 'Cache-Control': 'private, no-store' });
     cookies.forEach((c) => headers.append('Set-Cookie', c));
     return new Response(null, { status: 302, headers });
 }
@@ -385,5 +420,6 @@ function redirectTo(location: string, cookies: string[]): Response {
 function withCookie(res: Response, cookie: string): Response {
     const headers = new Headers(res.headers);
     headers.append('Set-Cookie', cookie);
+    headers.set('Cache-Control', 'private, no-store');
     return new Response(res.body, { status: res.status, headers });
 }

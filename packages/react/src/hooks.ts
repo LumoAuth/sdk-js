@@ -110,16 +110,20 @@ export function useLumoAuth(): LumoAuth {
 
 /**
  * Run one check and keep its answer with the question that it belongs to.
- * `key` names the question; `null` means that there is nothing to ask. While
+ * `question` names it; `null` means that there is nothing to ask. While
  * the answer for the current question is missing, nothing is allowed. A
  * failed check counts as a denial.
  */
 function useDecision(
-    key: string | null,
+    question: string | null,
     client: LumoAuth,
     check: () => Promise<unknown>,
 ): { allowed: boolean; pending: boolean } {
     const [answer, setAnswer] = useState<DecisionAnswer | null>(null);
+    // An answer is about one person: after a sign-in as someone else, also in
+    // another tab, the question is a new one.
+    const { sessionIdentity } = useLumoAuthContext();
+    const key = question === null ? null : `${sessionIdentity ?? 0}:${question}`;
 
     useEffect(() => {
         if (key === null) {

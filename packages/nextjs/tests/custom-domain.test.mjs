@@ -101,14 +101,14 @@ test('login, the code exchange and logout use the custom domain without the /org
     try {
         const state = authorize.searchParams.get('state');
         const callback = await GET(
-            req(`http://localhost:3000/api/auth/callback?code=abc&state=${state}`, { ...APP, cookie: `lumo_pkce=${setCookieValue(login, 'lumo_pkce')}` }),
+            req(`http://localhost:3000/api/auth/callback?code=abc&state=${state}`, { ...APP, cookie: `__Host-lumo_pkce=${setCookieValue(login, '__Host-lumo_pkce')}` }),
             ctx('callback'),
         );
         assert.equal(callback.status, 302);
-        const session = setCookieValue(callback, 'lumo_session');
+        const session = setCookieValue(callback, '__Host-lumo_session');
         assert.ok(session);
 
-        const logout = await GET(req('http://localhost:3000/api/auth/logout', { ...APP, cookie: `lumo_session=${session}`, 'sec-fetch-site': 'same-origin' }), ctx('logout'));
+        const logout = await GET(req('http://localhost:3000/api/auth/logout', { ...APP, cookie: `__Host-lumo_session=${session}`, 'sec-fetch-site': 'same-origin' }), ctx('logout'));
         const end = new URL(logout.headers.get('location'));
         assert.equal(end.origin + end.pathname, `${DOMAIN}/api/v1/oauth/logout`);
         assert.equal(end.searchParams.get('post_logout_redirect_uri'), 'https://app.example.com/');

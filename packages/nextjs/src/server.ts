@@ -68,6 +68,7 @@ export {
 } from '@lumoauth/shared';
 export {
     SESSION_COOKIE,
+    SECURE_SESSION_COOKIE,
     REFRESHED_SESSION_HEADER,
     isSessionLive,
     isTokenStale,

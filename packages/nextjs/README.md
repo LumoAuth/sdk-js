@@ -114,8 +114,12 @@ name it `middleware.ts`; the content is the same.
 import { lumoAuthMiddleware } from '@lumoauth/nextjs/server';
 
 export default lumoAuthMiddleware({ protect: ['/dashboard/:path*'] });
-export const config = { matcher: ['/((?!_next|.*\\..*).*)'] };
+export const config = { matcher: ['/((?!_next/static|_next/image).*)'] };
 ```
+
+The `matcher` decides which requests reach the middleware. Do not leave out every path that holds
+a dot: a page such as `/dashboard/john.doe` would then open without a session. Earlier versions of
+this README showed such a `matcher`, so check the one in your app.
 
 **4. Read the session in a server component.**
 
@@ -157,8 +161,9 @@ to a page after sign-in, add `?return_to=/path`.
 ## Core concepts
 
 **The server owns the session.** The route handler runs the OAuth 2.0 authorization-code flow
-with PKCE. It stores the tokens in a cookie named `lumo_session`. The cookie is encrypted, so the
-browser cannot read or change it. The refresh token never leaves your server.
+with PKCE. It stores the tokens in a cookie named `__Host-lumo_session` on `https://`, and
+`lumo_session` on `http://` (local development). The cookie is encrypted, so the browser cannot
+read or change it. The refresh token never leaves your server.
 
 **The callback path is fixed, the address is not.** The sign-in response always comes back to
 `/api/auth/callback` on the address that the browser used. No environment variable names that
@@ -240,7 +245,7 @@ const { isSignedIn, userId, getToken, expiresAt, isStale } = await auth();
 | `userId` | The user's OIDC subject (`sub`), or `null` |
 | `getToken()` | The access token, or `null` when it has expired and nothing refreshed it |
 | `tokenType` | `DPoP` for a DPoP-bound token, `Bearer` otherwise, `null` when signed out |
-| `fetch(url, init?)` | `fetch` with the session's token: `Authorization: Bearer`, or with DPoP `Authorization: DPoP` and a new proof for every request. Rejects with `LumoAuthAuthenticationError` when there is no fresh token |
+| `fetch(url, init?)` | `fetch` with the session's token: `Authorization: Bearer`, or with DPoP `Authorization: DPoP` and a new proof for every request. The token goes to LumoAuth and to the origins in `init.allowedOrigins`. Rejects with `LumoAuthAuthenticationError` when there is no fresh token |
 | `expiresAt` | When the access token expires, in epoch milliseconds |
 | `isStale` | `true` when the session is live but the access token has expired. This happens only on routes without the middleware. |
 | `authorizationDetails` | The RFC 9396 authorization details that LumoAuth granted at sign-in, or `null`. See [Ask for authorization details](#ask-for-authorization-details). |
@@ -333,9 +338,23 @@ Choose one of two ways, or use both.
 
 ```ts
 export default lumoAuthMiddleware({
-  protect: ['/dashboard/:path*', /^\/settings/],   // globs, regular expressions, or a function
+  protect: ['/dashboard/:path*', /^\/settings/],   // patterns, regular expressions, or a function
 });
 ```
+
+| In a pattern | Matches | Example |
+|---|---|---|
+| `:name` | one path segment | `/projects/:id/settings` |
+| `:name?` | no segment or one | `/docs/:page?` |
+| `:name+` | one segment or more | `/files/:path+` |
+| `:name*` | any number of segments | `/dashboard/:path*` includes `/dashboard` |
+| `*` | any text | `/admin/*` |
+
+A pattern that can match no path throws `LumoAuthConfigError` when the app starts. Examples are a
+pattern without `/` at the start, or with `(`, `{` or `[`. Use a regular expression for such a rule.
+
+A page that needs a session also calls `protectPage()`, above all a page on a dynamic route. That
+check runs in the page itself and does not depend on a pattern or on the `matcher`.
 
 **In the page.** `protectPage()` redirects a signed-out visitor to sign-in. Otherwise it returns
 the same object as `auth()`.
@@ -391,11 +410,17 @@ Middleware does not run on API routes unless your `matcher` includes them. If it
 above covers API routes.
 
 To call your own API, `auth().fetch()` adds the token for you, and a DPoP proof when the session
-is DPoP-bound:
+is DPoP-bound. List the origin of the API in `allowedOrigins`:
 
 ```ts
-const answer = await (await auth()).fetch('https://api.example.com/ledger');
+const answer = await (await auth()).fetch('https://api.example.com/ledger', {
+  allowedOrigins: ['https://api.example.com'],
+});
 ```
+
+Without the list, the token goes to LumoAuth only. A URL with another origin rejects with
+`LumoAuthValidationError`, and nothing is sent. An entry is an exact origin without a path, with
+`https`, or `http` for a loopback host.
 
 ### Use components and hooks in client components
 
@@ -817,7 +842,7 @@ scripts.
 be in the cookie because this package stored it there after a successful code exchange.
 
 The sign-in step stores the PKCE verifier, the `state` and the `return_to` path in a second
-encrypted cookie, `lumo_pkce`, for 10 minutes. `return_to` accepts only paths on your own site.
+encrypted cookie, `__Host-lumo_pkce` (`lumo_pkce` on `http://`), for 10 minutes. `return_to` accepts only paths on your own site.
 
 ## Sessions and access tokens
 
@@ -831,7 +856,8 @@ still signed in, and the token only needs replacing.
 
 The middleware replaces it. When the access token expires within 60 seconds, the middleware
 uses the refresh token to get a new one. It stores the result in the cookie before the page
-renders. Install it even when you protect no paths:
+renders. A response that sets or deletes the cookie has `Cache-Control: private, no-store` and
+`CDN-Cache-Control: no-store`, so no cache keeps it. Install it even when you protect no paths:
 
 ```ts
 export default lumoAuthMiddleware();   // refresh only
@@ -867,9 +893,10 @@ the build)
 | `currentUser(config?)` | Returns the UserInfo profile, or `null` |
 | `protectPage({ returnTo? })` | Redirects to sign-in without a session; otherwise returns `auth()` |
 | `createRouteHandler(config?)` | Returns `{ GET, POST }` for `app/api/auth/[...lumoauth]/route.ts` |
-| `lumoAuthMiddleware(options?)` | Refresh and route protection. Options: `protect` (globs such as `/dashboard/:path*`, regular expressions, or a function of the request) and `refresh` (default `true`), plus any config value. |
+| `lumoAuthMiddleware(options?)` | Refresh and route protection. Options: `protect` (patterns such as `/dashboard/:path*`, regular expressions, or a function of the request) and `refresh` (default `true`), plus any config value. |
 | `resolveConfig(overrides?)` | Merges overrides with the environment and checks the required values |
-| `SESSION_COOKIE` | `'lumo_session'` |
+| `SESSION_COOKIE` | `'lumo_session'`, the session cookie on `http://` |
+| `SECURE_SESSION_COOKIE` | `'__Host-lumo_session'`, the session cookie on `https://` |
 | `SIGN_IN_ERROR_PARAM` | `'sign_in_error'`, the query parameter with the reason of a failed sign-in |
 | `REFRESHED_SESSION_HEADER` | `'x-lumo-session'` |
 | `isSessionLive(session)`, `isTokenStale(session)` | Helpers for custom integrations |

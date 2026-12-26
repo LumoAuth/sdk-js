@@ -23,6 +23,8 @@
  */
 import {
     AuthModule,
+    LumoAuthAddress,
+    type TokenRequestInit,
     type TokenResponse,
     type UserInfo,
     LumoAuthConfigError,
@@ -31,6 +33,7 @@ import {
     checkAuthorizationDetails,
     checkClientAuthentication,
     signOutAllowedOrigins,
+    tokenDestination,
     signOutConfirmationPage,
     signOutDecision,
     logLumoAuthFailure,
@@ -44,8 +47,11 @@ import {
     type LumoAuthCredentialOwner,
     type LumoAuthFailureAnswer,
     type LumoAuthFailureLogger,
+    assertCredential,
+    assertCredentialGiven,
 } from '@lumoauth/shared';
 import { BackendAuthModule, type ServerSigningKey } from '@lumoauth/backend';
+import { EndedSignIns, replaceEndedSession, signInStillStored, storeSession } from './session-end';
 import { pathOf, recordLumoAuthFailure, recordedLumoAuthFailure, sendLumoAuthFailure } from './failure';
 
 // What the caller gets when LumoAuth gave no decision: the error handler
@@ -192,9 +198,11 @@ export interface LumoAuthRequestContext {
   /**
    * `fetch` with the session's access token: `Authorization: Bearer`, or for
    * a DPoP-bound token `Authorization: DPoP` and a new proof (with `ath`) for
-   * every request, retried once on `use_dpop_nonce`.
+   * every request, retried once on `use_dpop_nonce`. The token goes to
+   * LumoAuth only, unless `init.allowedOrigins` lists the origin of your API;
+   * another origin rejects with `LumoAuthValidationError`.
    */
-  fetch(input: string | URL, init?: RequestInit): Promise<Response>;
+  fetch(input: string | URL, init?: TokenRequestInit): Promise<Response>;
   /**
    * RFC 9396: the authorization details that LumoAuth granted with the
    * session's tokens (see the `authorizationDetails` option), as it sent
@@ -520,6 +528,7 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
   // One refresh per refresh token at a time. Parallel requests on the same
   // session share it, so a rotating refresh token is redeemed only once.
   const inflight = new Map<string, Promise<TokenResponse>>();
+  const ended = new EndedSignIns();
   const refresh = (refreshToken: string): Promise<TokenResponse> => {
     let pending = inflight.get(refreshToken);
     if (!pending) {
@@ -531,6 +540,8 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
     return pending;
   };
 
+  assertCredentialGiven(opts.clientSecret, 'clientSecret');
+  assertCredential(opts.clientSecret, 'clientSecret');
   // Throws LumoAuthConfigError now for a malformed `customDomain`, and when
   // neither it nor `baseUrl` is set. The backend's auth module, so that a
   // pushed request (`usePar`) authenticates with the client secret.
@@ -543,6 +554,7 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
     fetch: opts.fetch,
     dpop: opts.dpop,
   });
+  const lumoAuthUrl = new LumoAuthAddress({ baseUrl: opts.baseUrl, customDomain: opts.customDomain }).baseUrl;
   const usePar = opts.usePar === true;
   const { clientAuth, requestObjectSigning } = checkClientOptions(opts);
   // The application's credential for the code exchange, the refresh and the revocation.
@@ -572,7 +584,8 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
       return;
     }
 
-    const sessionState: LumoAuthSessionState = (req.session.__lumoAuth ?? {}) as LumoAuthSessionState;
+    let sessionState: LumoAuthSessionState = (req.session.__lumoAuth ?? {}) as LumoAuthSessionState;
+    if (ended.has(req, sessionState.tokens)) sessionState = dropEndedSignIn(req, sessionState);
     const path = req.path ?? req.url.split('?')[0];
     const isAuthRoute =
       path === `${prefix}/login` || path === `${prefix}/callback` || path === `${prefix}/logout`;
@@ -583,7 +596,14 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
     // one request has no user. `requireAuth` then answers 503 or 502, not 401.
     let renewalOutage = false;
     if (autoRefresh && !isAuthRoute) {
-      renewalOutage = await refreshIfNeeded(req, sessionState, refresh, opts.logger);
+      const outcome = await refreshIfNeeded(req, sessionState, refresh, ended, opts.logger);
+      renewalOutage = outcome === 'outage';
+      if (typeof outcome === 'object') {
+        // The person signed out while the renewal ran. Nobody uses the new
+        // tokens, so they are revoked, and this request has no user.
+        sessionState = dropEndedSignIn(req, sessionState);
+        await revoke(auth, outcome.unused, credential);
+      }
     }
 
     // Restore `req.user` from session so downstream handlers always see it.
@@ -594,8 +614,11 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
     if (tokens?.access_token) {
       req.lumoAuth = {
         tokenType: tokens.token_type ?? 'Bearer',
-        fetch: (input, init) =>
-          authorizedFetch({ accessToken: tokens.access_token, tokenType: tokens.token_type, dpop: opts.dpop, fetch: opts.fetch })(input, init),
+        fetch: async (input, { allowedOrigins, ...init } = {}) =>
+          authorizedFetch({ accessToken: tokens.access_token, tokenType: tokens.token_type, dpop: opts.dpop, fetch: opts.fetch })(
+            tokenDestination(input, lumoAuthUrl, allowedOrigins),
+            init,
+          ),
         ...(tokens.authorization_details ? { authorizationDetails: tokens.authorization_details } : {}),
       };
     }
@@ -650,6 +673,7 @@ export function lumoAuthMiddleware(opts: LumoAuthMiddlewareOptions): LumoAuthReq
       await handleLogout(req, res, auth, sessionState, postLogoutRedirect, {
         endSession: endSessionOnLogout,
         credential,
+        ended,
       });
       return;
     }
@@ -700,6 +724,8 @@ async function handleLogin(
   };
   saveSession(req, sessionState);
 
+  // The address holds this browser's state, and the answer sets its cookie.
+  res.setHeader('Cache-Control', 'no-store');
   res.redirect(flow.url);
 }
 
@@ -829,6 +855,7 @@ async function handleCallback(
   }
   saveSession(req, signedIn);
 
+  res.setHeader('Cache-Control', 'no-store');
   res.redirect(flow.returnTo);
 }
 
@@ -838,12 +865,14 @@ async function handleLogout(
   auth: AuthModule,
   sessionState: LumoAuthSessionState,
   postLogoutRedirect: string,
-  options: { endSession: boolean; credential: { clientAuth: ClientAuthentication } | { clientSecret?: string } },
+  options: { endSession: boolean; credential: { clientAuth: ClientAuthentication } | { clientSecret?: string }; ended: EndedSignIns },
 ): Promise<void> {
   const tokens = sessionState.tokens;
+  // First: a request of this session that is still running then knows it.
+  options.ended.add(req, tokens);
 
-  // Wipe LumoAuth-specific state. We DON'T destroy the whole session
-  // because the host app may store unrelated data on it. Hosts that want
+  // Wipe LumoAuth-specific state. The app's own data on the session stays,
+  // because it may have nothing to do with the sign-in. Hosts that want
   // a hard logout should call `req.session.destroy()` themselves.
   delete sessionState.user;
   delete sessionState.tokens;
@@ -851,22 +880,23 @@ async function handleLogout(
   saveSession(req, sessionState);
   req.user = undefined;
 
+  // A new session ID. The store forgets the old one, so a request that
+  // started before the sign-out cannot find its sign-in there again.
+  const { cookie: _cookie, __lumoAuth: _state, ...appData } = { ...req.session } as Record<string, unknown>;
+  try {
+    await regenerateSession(req);
+  } catch {
+    // The store did not answer. The session of this request holds no sign-in either way.
+  }
+  if (req.session) Object.assign(req.session, appData);
+
   // Revoke the refresh token (this also revokes the access tokens issued
   // with it), also when the LumoAuth session stays: this app has just
   // dropped its only copy, and a token that nobody holds must not stay
   // valid. Best-effort: a failure must not block sign-out.
-  const revocable = tokens?.refresh_token ?? tokens?.access_token;
-  if (revocable) {
-    try {
-      await auth.revokeToken(revocable, undefined, {
-        ...options.credential,
-        tokenTypeHint: tokens?.refresh_token ? 'refresh_token' : 'access_token',
-      });
-    } catch {
-      // ignored
-    }
-  }
+  await revoke(auth, tokens, options.credential);
 
+  res.setHeader('Cache-Control', 'no-store');
   if (!options.endSession) {
     res.redirect(postLogoutRedirect);
     return;
@@ -894,21 +924,60 @@ async function handleLogout(
   );
 }
 
+/** Revoke the tokens of a sign-in. Best effort: a failure is not reported. */
+async function revoke(
+  auth: AuthModule,
+  tokens: { access_token: string; refresh_token?: string } | undefined,
+  credential: { clientAuth: ClientAuthentication } | { clientSecret?: string },
+): Promise<void> {
+  const revocable = tokens?.refresh_token ?? tokens?.access_token;
+  if (!revocable) return;
+  try {
+    await auth.revokeToken(revocable, undefined, {
+      ...credential,
+      tokenTypeHint: tokens?.refresh_token ? 'refresh_token' : 'access_token',
+    });
+  } catch {
+    // ignored
+  }
+}
+
+/** The state of a request whose sign-in has ended: no user and no tokens. */
+function dropEndedSignIn(req: Req, sessionState: LumoAuthSessionState): LumoAuthSessionState {
+  req.user = undefined;
+  if (replaceEndedSession(req)) return {};
+  delete sessionState.user;
+  delete sessionState.tokens;
+  saveSession(req, sessionState);
+  return sessionState;
+}
+
 /** Seconds before expiry at which the access token is refreshed. */
 const REFRESH_LEEWAY_SECONDS = 60;
 
+/**
+ * Renew the session's tokens when the access token is about to expire.
+ *
+ * @returns `'outage'` when LumoAuth gave no new token and did not refuse the
+ *   refresh token, and the access token has expired. `{ unused }`, the new
+ *   tokens, when the person signed out while the renewal ran. Else `'done'`.
+ */
 async function refreshIfNeeded(
   req: Req,
   sessionState: LumoAuthSessionState,
   refresh: (refreshToken: string) => Promise<TokenResponse>,
+  ended: EndedSignIns,
   logger: LumoAuthFailureLogger | undefined,
-): Promise<boolean> {
+): Promise<'done' | 'outage' | { unused: TokenResponse }> {
   const tokens = sessionState.tokens;
-  if (!tokens?.refresh_token) return false;
-  if (tokens.expires_at - nowSeconds() >= REFRESH_LEEWAY_SECONDS) return false;
+  if (!tokens?.refresh_token) return 'done';
+  if (tokens.expires_at - nowSeconds() >= REFRESH_LEEWAY_SECONDS) return 'done';
 
+  let renewed = false;
   try {
     const fresh = await refresh(tokens.refresh_token);
+    if (ended.has(req, tokens) || !(await signInStillStored(req))) return { unused: fresh };
+    renewed = true;
     sessionState.tokens = {
       access_token: fresh.access_token,
       // Keep the old refresh token when the server does not rotate it.
@@ -931,10 +1000,10 @@ async function refreshIfNeeded(
       // that, this request has no user, and a guard answers 503 or 502.
       const failure = tokenRequestFailureAnswer(err);
       logLumoAuthFailure(failure, `session renewal ${req.method ?? ''} ${pathOf(req)}`, logger);
-      if (tokens.expires_at > nowSeconds()) return false;
+      if (tokens.expires_at > nowSeconds()) return 'done';
       recordLumoAuthFailure(req, failure);
       req.user = undefined;
-      return true;
+      return 'outage';
     }
     // The refresh token is no longer good: treat the request as signed out.
     delete sessionState.user;
@@ -942,7 +1011,11 @@ async function refreshIfNeeded(
     req.user = undefined;
   }
   saveSession(req, sessionState);
-  return false;
+  // Written now and not at the end of the response: a sign-out that comes
+  // while the app's handler runs must find these tokens, and must be last.
+  // When the store fails here, express-session writes again at the end.
+  if (renewed) await storeSession(req).catch(() => undefined);
+  return 'done';
 }
 
 /**

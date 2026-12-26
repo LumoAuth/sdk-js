@@ -45,7 +45,7 @@ async function startApp(options = {}) {
         postLogoutRedirect: 'http://localhost/bye',
         fetch: async (url, init) => {
             const u = String(url);
-            calls.push({ url: u, method: init?.method ?? 'GET', headers: init?.headers ?? {}, body: init?.body ? new URLSearchParams(String(init.body)) : undefined });
+            calls.push({ url: u, init: init ?? {}, method: init?.method ?? 'GET', headers: init?.headers ?? {}, body: init?.body ? new URLSearchParams(String(init.body)) : undefined });
             if (u.endsWith('/.well-known/openid-configuration')) return json({ issuer: ISSUER, jwks_uri: `${ISSUER}/.well-known/jwks.json` });
             if (u.endsWith('/.well-known/jwks.json')) return json({ keys: [ORG_PUBLIC] });
             if (u.endsWith('/oauth/par')) {
@@ -68,8 +68,12 @@ async function startApp(options = {}) {
         ...options,
     }));
     app.get('/api/reports', async (req, res) => {
-        const answer = await req.lumoAuth.fetch('https://api.example.com/reports?month=11');
+        const answer = await req.lumoAuth.fetch('https://api.example.com/reports?month=11', { allowedOrigins: ['https://api.example.com'] });
         res.json({ status: answer.status, tokenType: req.lumoAuth.tokenType, body: await answer.json() });
+    });
+    app.get('/api/unlisted', async (req, res) => {
+        await req.lumoAuth.fetch('https://api.example.com/reports', { allowedOrigins: ['https://other.example'] });
+        res.json({});
     });
     // eslint-disable-next-line no-unused-vars
     app.use((err, req, res, next) => res.status(500).json({ error: err.name, message: err.message }));
@@ -177,6 +181,13 @@ test('without dpop and clientAuth, nothing changes: a Bearer session and req.lum
         const resource = app.calls.find((c) => c.url.startsWith('https://api.example.com/'));
         assert.match(resource.headers.Authorization, /^Bearer at-/);
         assert.equal(resource.headers.DPoP, undefined);
+        assert.equal('allowedOrigins' in resource.init, false);
+
+        // An origin that the call does not list gets no request.
+        const before = app.calls.length;
+        const refused = await (await fetch(`${app.origin}/api/unlisted`, { headers: { cookie: cookieOf(cb) } })).json();
+        assert.equal(refused.error, 'LumoAuthValidationError');
+        assert.ok(!app.calls.slice(before).some((c) => c.url.startsWith('https://api.example.com/')));
     } finally {
         await app.close();
     }

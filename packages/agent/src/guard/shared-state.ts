@@ -8,10 +8,22 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+/** A guarded tool call that is running now. */
+export interface OuterCall {
+    /** The session of the call. Unset while the Guard still decides it. */
+    session?: string;
+    /** Set at the end of the call, where the scope cannot be put back. */
+    over?: boolean;
+    /** The running call around this one. */
+    parent?: OuterCall;
+}
+
 /** The run and the session of the code that is running now. */
 export interface Scope {
     run?: string;
     session?: string;
+    /** The tool call that this code runs in. */
+    outer?: OuterCall;
 }
 
 /** A Guard that has receipts to send before the process ends. */

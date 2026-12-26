@@ -722,6 +722,10 @@ The escape hatch sends an `lmk_…` key as `X-API-Key` and any other credential
 as `Authorization: Bearer`. The key's scopes (for example `admin:users:read`)
 determine which admin calls succeed.
 
+The generated classes follow no redirect, so the credential goes to LumoAuth only. A redirect
+answer rejects as an `AxiosError` with its status. Set `baseUrl` to the address that answers. A
+request ends after `timeout` (default 30 seconds), and an answer may have at most 32 MiB.
+
 `@lumoauth/api-client` is an **optional peer dependency**, because it is not
 published to npm yet. Until it is, install it from the `typescript/`
 directory of the [`LumoAuth/api-clients`](https://github.com/LumoAuth/api-clients)

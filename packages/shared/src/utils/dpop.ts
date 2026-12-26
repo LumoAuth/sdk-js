@@ -14,6 +14,7 @@
 import { serverFetch } from './redirect';
 import { LumoAuthConfigError } from '../errors';
 import { pinTrace } from './trace';
+import { assertCredential } from './credential';
 
 /** Input for one DPoP proof. */
 export interface DpopProofRequest {
@@ -88,6 +89,7 @@ export async function buildDpopHeaders(
     if (!proofInput.accessToken) {
         throw new Error('buildDpopHeaders needs an accessToken');
     }
+    assertCredential(proofInput.accessToken, 'accessToken');
     if (tokenType != null && tokenType.toLowerCase() !== DPOP_SCHEME.toLowerCase()) {
         return { Authorization: `Bearer ${proofInput.accessToken}` };
     }
@@ -139,6 +141,7 @@ export async function fetchWithDpop(
     options: FetchWithDpopOptions = {},
 ): Promise<Response> {
     let nonce: string | undefined;
+    assertCredential(options.accessToken, 'accessToken');
     // The retry after `use_dpop_nonce` carries the trace ID of the first attempt.
     fetchFn = pinTrace(fetchFn);
 
@@ -190,12 +193,17 @@ export interface AuthorizedFetchOptions {
  * `use_dpop_nonce` answer. An `Authorization` or `DPoP` header of `init` is
  * replaced.
  *
- * @throws {LumoAuthConfigError} for a `DPoP` token without `dpop`.
+ * @throws {LumoAuthConfigError} for a `DPoP` token without `dpop`, and for an
+ *   access token that is empty or that a header cannot carry.
  */
 export function authorizedFetch(options: AuthorizedFetchOptions): (input: string | URL, init?: RequestInit) => Promise<Response> {
     // The request holds a token: outside a browser page, a redirect to
     // another origin is an error.
     const fetchFn = serverFetch(options.fetch);
+    if (typeof options.accessToken !== 'string' || options.accessToken === '') {
+        throw new LumoAuthConfigError('The access token of the session is empty: the request is not sent.');
+    }
+    assertCredential(options.accessToken, 'accessToken');
     const bound = (options.tokenType ?? '').toLowerCase() === DPOP_SCHEME.toLowerCase();
     if (bound && !options.dpop) {
         throw new LumoAuthConfigError('The access token is DPoP-bound: a request needs the DPoP signer of the session.');

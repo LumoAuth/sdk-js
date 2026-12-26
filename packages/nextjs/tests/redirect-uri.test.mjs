@@ -137,7 +137,7 @@ test('login sends the derived callback URL and the default domain', async () => 
     assert.equal(location.searchParams.get('redirect_uri'), 'https://preview-123.example.net/api/auth/callback');
     // The origin is https, so the PKCE cookie is Secure even though Next.js
     // itself saw plain http.
-    assert.ok(res.headers.getSetCookie().some((c) => c.startsWith('lumo_pkce=') && c.includes('Secure')));
+    assert.ok(res.headers.getSetCookie().some((c) => c.startsWith('__Host-lumo_pkce=') && c.includes('Secure')));
 });
 
 test('the callback exchanges the code with the same redirect_uri and returns to the public origin', async () => {
@@ -147,7 +147,7 @@ test('the callback exchanges the code with the same redirect_uri and returns to 
         ctx('login'),
     );
     const state = new URL(login.headers.get('location')).searchParams.get('state');
-    const pkce = setCookieValue(login, 'lumo_pkce');
+    const pkce = setCookieValue(login, '__Host-lumo_pkce');
 
     const realFetch = globalThis.fetch;
     let tokenRequest;
@@ -167,7 +167,7 @@ test('the callback exchanges the code with the same redirect_uri and returns to 
         const res = await GET(
             req(`http://localhost:3000/api/auth/callback?code=abc&state=${state}`, {
                 ...PROXY_HEADERS,
-                cookie: `lumo_pkce=${pkce}`,
+                cookie: `__Host-lumo_pkce=${pkce}`,
             }),
             ctx('callback'),
         );
@@ -175,7 +175,7 @@ test('the callback exchanges the code with the same redirect_uri and returns to 
         assert.equal(tokenRequest.body.get('redirect_uri'), 'https://preview-123.example.net/api/auth/callback');
         assert.equal(res.status, 302);
         assert.equal(res.headers.get('location'), 'https://preview-123.example.net/dashboard');
-        assert.ok(setCookieValue(res, 'lumo_session'));
+        assert.ok(setCookieValue(res, '__Host-lumo_session'));
     } finally {
         globalThis.fetch = realFetch;
     }

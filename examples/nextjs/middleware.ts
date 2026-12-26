@@ -6,5 +6,5 @@ import { lumoAuthMiddleware } from '@lumoauth/nextjs/server';
 export default lumoAuthMiddleware({ protect: ['/ssr-protected'] });
 
 export const config = {
-    matcher: ['/((?!_next/static|_next/image|favicon.ico|.*\\..*).*)'],
+    matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'],
 };

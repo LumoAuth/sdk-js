@@ -9,7 +9,7 @@ import { z } from 'zod';
  */
 export const CheckSubjectSchema = z.object({
     type: z.enum(['user', 'agent']),
-    id: z.string().min(1, 'Subject id is required'),
+    id: z.string().regex(/\S/, 'Subject id is required'),
 });
 export type CheckSubject = z.infer<typeof CheckSubjectSchema>;
 

@@ -6,6 +6,9 @@ import { LumoAuthAddress, type RouteName } from '../routes';
 import { TOKEN_TYPES, type TokenType } from './delegation';
 import { authorizedFetch, fetchWithDpop, type DpopProofProvider } from '../utils/dpop';
 import { traceFetch, type TraceparentProvider } from '../utils/trace';
+import { assertCredential } from '../utils/credential';
+import { DOCUMENT_LIMITS, boundedFetch } from '../utils/bounded-fetch';
+import { KeySetCache } from '../utils/key-set';
 import {
     authorizationDetailsClaim,
     authorizationDetailsParameter,
@@ -36,8 +39,6 @@ import {
 } from '../utils/jose';
 
 const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
-/** Do not refetch the issuer's keys for unknown `kid`s more often than this. */
-const JWKS_REFETCH_INTERVAL_MS = 30_000;
 
 /** How long a best-effort token revocation waits for an answer. */
 const REVOKE_TIMEOUT_MS = 5_000;
@@ -771,8 +772,10 @@ export class AuthModule {
     // Protected so that @lumoauth/backend can add the server-only grants.
     protected readonly clientId: string;
     protected readonly fetchFn: typeof globalThis.fetch;
-    /** The issuer's signing keys for JARM, with the time of the last refetch for an unknown `kid`. */
-    private issuerKeys: { keys: JsonWebKey[]; missRefetchAt: number } | undefined;
+    /** For the discovery document and the key set. */
+    private readonly documentFetch: typeof globalThis.fetch;
+    /** The issuer's signing keys, for JARM and ID tokens. */
+    private readonly issuerKeys = new KeySetCache<JsonWebKey & { kid?: unknown }>();
     /** The DPoP signer of token-endpoint and PAR requests, when one is configured. */
     protected readonly dpop: DpopProofProvider | undefined;
 
@@ -781,15 +784,17 @@ export class AuthModule {
         this.clientId = config.clientId;
         // Outside a browser page, a redirect to another origin is an error: a
         // token request holds a client secret, an assertion or a DPoP proof.
-        this.fetchFn = serverFetch(config.fetch);
+        let fetchFn = serverFetch(config.fetch);
         if (config.traceparent) {
             // Only LumoAuth gets the header: the token endpoint of another
             // authorization server (a workload grant) gets none.
-            this.fetchFn = traceFetch(this.fetchFn, {
+            fetchFn = traceFetch(fetchFn, {
                 traceparentProvider: typeof config.traceparent === 'function' ? config.traceparent : undefined,
                 origin: this.address.baseUrl,
             });
         }
+        this.fetchFn = boundedFetch(fetchFn);
+        this.documentFetch = boundedFetch(fetchFn, DOCUMENT_LIMITS);
         this.dpop = config.dpop;
     }
 
@@ -956,7 +961,7 @@ export class AuthModule {
             { dpop: true },
         );
         if (typeof data.request_uri !== 'string' || data.request_uri === '' || typeof data.expires_in !== 'number') {
-            throw new LumoAuthValidationError('The pushed authorization request answer lacks request_uri or expires_in.', [data]);
+            throw new LumoAuthValidationError('The pushed authorization request answer lacks request_uri or expires_in.', [{ members: Object.keys(data ?? {}) }]);
         }
         return { requestUri: data.request_uri, expiresIn: data.expires_in };
     }
@@ -973,8 +978,8 @@ export class AuthModule {
      * `none` or HMAC) and that names a `kid`; `iss` is the organization's
      * issuer; `aud` is (or contains) the client ID; `exp` has not passed and
      * `nbf` has (60 s of clock skew); the signature, with the issuer's key of
-     * that `kid` (read from the discovery document's `jwks_uri`, cached, and
-     * read again once for an unknown `kid`); `state` when `expectedState` is
+     * that `kid` (read from the discovery document's `jwks_uri`, kept for 10
+     * minutes, and read again for an unknown `kid`); `state` when `expectedState` is
      * given.
      *
      * Browser-safe (Web Crypto). An error answer of LumoAuth is returned as
@@ -1000,6 +1005,8 @@ export class AuthModule {
         if (!parts) throw refuse('malformed', 'it is not a compact JWS');
         const alg = parts.header.alg;
         if (!isJwsAlgorithm(alg)) throw refuse('alg', `the algorithm ${String(alg)} is not accepted`);
+        // RFC 7515 §4.1.11: an extension that the reader must understand, and the SDK knows none.
+        if (parts.header.crit !== undefined) throw refuse('crit', 'the header has a crit member');
         const kid = parts.header.kid;
         if (typeof kid !== 'string' || kid === '') throw refuse('kid', 'the header names no kid');
 
@@ -1026,16 +1033,12 @@ export class AuthModule {
         return params as AuthorizationResponse;
     }
 
-    /** The issuer's key with this `kid`: cached, read again once for an unknown one (at most every 30 s). */
-    protected async issuerKey(kid: string): Promise<JsonWebKey | undefined> {
-        if (!this.issuerKeys) this.issuerKeys = { keys: await this.fetchIssuerKeys(), missRefetchAt: 0 };
-        const find = () => this.issuerKeys?.keys.find((k) => (k as { kid?: unknown }).kid === kid);
-        let jwk = find();
-        if (!jwk && Date.now() - this.issuerKeys.missRefetchAt >= JWKS_REFETCH_INTERVAL_MS) {
-            this.issuerKeys = { keys: await this.fetchIssuerKeys(), missRefetchAt: Date.now() };
-            jwk = find();
-        }
-        return jwk;
+    /**
+     * The issuer's key with this `kid`. The keys are kept for 10 minutes and
+     * read again for an unknown `kid` (see {@link KeySetCache}).
+     */
+    protected issuerKey(kid: string): Promise<JsonWebKey | undefined> {
+        return this.issuerKeys.find('issuer', kid, () => this.fetchIssuerKeys());
     }
 
     /** The organization's signing keys: discovery document → `jwks_uri`. */
@@ -1043,8 +1046,9 @@ export class AuthModule {
         const getJson = async (url: string, what: string): Promise<Record<string, unknown>> => {
             let res: Response;
             try {
-                res = await this.fetchFn(url, { headers: { Accept: 'application/json' } });
+                res = await this.documentFetch(url, { headers: { Accept: 'application/json' } });
             } catch (error) {
+                if (error instanceof LumoAuthError) throw error;
                 throw new LumoAuthNetworkError(`${what} failed: ${error instanceof Error ? error.message : String(error)}`, error);
             }
             const data = await readJsonBody(res);
@@ -1144,6 +1148,7 @@ export class AuthModule {
         clientAuth: ClientAuthentication | undefined,
     ): Promise<TokenResponse> {
         if (!clientAuth) {
+            assertCredential(clientSecret, 'clientSecret');
             if (clientSecret) body.set('client_secret', clientSecret);
             return this.postTokenRequest(body);
         }
@@ -1366,7 +1371,7 @@ export class AuthModule {
         const verificationUri = text('verification_uri');
         const expiresIn = seconds('expires_in');
         if (!deviceCode || !userCode || !verificationUri || expiresIn === undefined) {
-            throw new LumoAuthValidationError('The device authorization answer lacks device_code, user_code, verification_uri or expires_in.', [data]);
+            throw new LumoAuthValidationError('The device authorization answer lacks device_code, user_code, verification_uri or expires_in.', [{ members: Object.keys(data ?? {}) }]);
         }
         return {
             deviceCode,
@@ -1840,6 +1845,7 @@ export class AuthModule {
                     } else {
                         if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
                         body.set('client_id', this.clientId);
+                        assertCredential(options.clientSecret, 'clientSecret');
                         if (options.clientSecret) body.set('client_secret', options.clientSecret);
                     }
                     return { body, headers };

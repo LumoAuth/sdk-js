@@ -1,14 +1,15 @@
 // `.js`: Next.js has no `exports` map, so an ESM import outside its bundler
 // (Node, test runners) needs the file name. Its bundler resolves both forms.
 import { cookies, headers } from 'next/headers.js';
-import { AuthModule, type AuthorizationDetail, type UserInfo } from '@lumoauth/shared';
+import { AuthModule, type AuthorizationDetail, type TokenRequestInit, type UserInfo } from '@lumoauth/shared';
 import { resolveConfig, type LumoAuthNextConfig } from './config';
 import { dpopOf } from './client-auth';
+import { secureFromHeaders } from './origin';
 import { sessionFetch } from './session-fetch';
 import { LOGIN_PATH } from './defaults';
 import {
-    SESSION_COOKIE,
     REFRESHED_SESSION_HEADER,
+    readSession,
     isSessionLive,
     isTokenStale,
     unseal,
@@ -29,10 +30,12 @@ export interface AuthObject {
     /**
      * `fetch` with the session's access token, for calls to LumoAuth or your
      * own API: `Authorization: Bearer`, or with DPoP `Authorization: DPoP`
-     * and a new proof for every request. Rejects with
+     * and a new proof for every request. The token goes to LumoAuth only,
+     * unless `init.allowedOrigins` lists the origin of your API. Rejects with
+     * `LumoAuthValidationError` for another origin, and with
      * `LumoAuthAuthenticationError` when there is no fresh token.
      */
-    fetch: (input: string | URL, init?: RequestInit) => Promise<Response>;
+    fetch: (input: string | URL, init?: TokenRequestInit) => Promise<Response>;
     /**
      * Whether the user has a live SESSION — not whether the access token is
      * currently fresh. A stale access token with a valid refresh token is still
@@ -115,7 +118,7 @@ export async function auth(overrides: Partial<LumoAuthNextConfig> = {}): Promise
         cfg.secret,
     );
     const session =
-        fromHeader ?? (await unseal<ServerSession>(jar.get(SESSION_COOKIE)?.value, cfg.secret));
+        fromHeader ?? (await readSession((name) => jar.get(name)?.value, secureFromHeaders(hdrs, cfg), cfg.secret)).session;
 
     if (!isSessionLive(session)) return SIGNED_OUT;
 

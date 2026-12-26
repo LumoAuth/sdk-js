@@ -1,4 +1,5 @@
 import {
+    boundedFetch,
     LumoAuthApiError,
     LumoAuthConfigError,
     LumoAuthNetworkError,
@@ -90,7 +91,7 @@ export async function attestWorkload(options: AttestWorkloadOptions): Promise<At
         throw new LumoAuthConfigError('attestWorkload requires agentId (or LUMOAUTH_AGENT_ID) and attestationToken.');
     }
     const url = address.url('agents.attest', { agentId });
-    const fetchFn = traceFetch(options.fetch, { traceparentProvider: options.traceparentProvider, origin: address.baseUrl });
+    const fetchFn = boundedFetch(traceFetch(options.fetch, { traceparentProvider: options.traceparentProvider, origin: address.baseUrl }));
     const scope = Array.isArray(options.scope) ? options.scope.filter(Boolean).join(' ') : options.scope?.trim();
     // Built for every attempt, so a token function is asked again for the
     // retry after `use_dpop_nonce`.

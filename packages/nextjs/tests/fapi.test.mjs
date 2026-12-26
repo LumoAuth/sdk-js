@@ -12,7 +12,7 @@ import { createRouteHandler } from './.build/route-handler.mjs';
 import { resolveConfig } from './.build/config.mjs';
 import { refreshServerSession } from './.build/refresh.mjs';
 import { sessionFetch } from './.build/session-fetch.mjs';
-import { unseal, SESSION_COOKIE } from './.build/session-cookie.mjs';
+import { unseal, SECURE_SESSION_COOKIE } from './.build/session-cookie.mjs';
 import { signJws, decodeJws, verifyJwsSignature } from '@lumoauth/shared';
 
 const ISSUER = 'https://app.lumoauth.dev/orgs/acme-corp/api/v1';
@@ -95,7 +95,7 @@ test('the whole FAPI 2 sign-in, a refresh, a resource call and sign-out', async 
     assert.equal(await verifyJwsSignature(ro, CLIENT_PUBLIC, 'PS256'), true);
     assert.equal(ro.payload.response_mode, 'jwt');
 
-    const pkce = login.headers.getSetCookie().find((c) => c.startsWith('lumo_pkce=')).split(';')[0];
+    const pkce = login.headers.getSetCookie().find((c) => c.startsWith('__Host-lumo_pkce=')).split(';')[0];
     const jarm = await signJws({ kid: 'org-key' }, { iss: ISSUER, aud: 'treasury', exp: now() + 300, code: 'code-1', state: ro.payload.state }, orgKey.privateKey.export({ format: 'jwk' }), 'ES256');
     const cb = await handler.GET(new Request(`https://app.example.com/api/auth/callback?response=${jarm}`, { headers: { cookie: pkce } }), ctx('callback'));
     assert.equal(cb.headers.get('location'), 'https://app.example.com/ledger');
@@ -104,13 +104,13 @@ test('the whole FAPI 2 sign-in, a refresh, a resource call and sign-out', async 
     assert.ok(exchange.body.get('client_assertion'));
     assert.equal(exchange.body.has('client_secret'), false);
     assert.ok(exchange.headers.DPoP);
-    const session = await unseal(cookieValue(cb, SESSION_COOKIE), SECRET);
+    const session = await unseal(cookieValue(cb, SECURE_SESSION_COOKIE), SECRET);
     assert.equal(session.tokenType, 'DPoP');
     assert.equal(session.accessToken, 'at-1');
 
     // The session's resource calls carry a proof with ath; the nonce retry works.
     const cfg = resolveConfig({ usePar: true, responseMode: 'jwt', requestObject: true });
-    const answer = await sessionFetch(cfg, session)('https://api.example.com/ledger?page=2');
+    const answer = await sessionFetch(cfg, session)('https://api.example.com/ledger?page=2', { allowedOrigins: ['https://api.example.com'] });
     assert.equal(answer.status, 200);
     const api = calls.filter((c) => c.url.startsWith('https://api.example.com/'));
     assert.equal(api.length, 2);
@@ -128,7 +128,7 @@ test('the whole FAPI 2 sign-in, a refresh, a resource call and sign-out', async 
     assert.equal(fresh.idToken, 'idt-1', 'the ID token stays for the sign-out');
 
     // Sign-out: the refresh token is revoked with an assertion; id_token_hint is sent.
-    const out = await handler.GET(new Request('https://app.example.com/api/auth/logout', { headers: { cookie: `${SESSION_COOKIE}=${cookieValue(cb, SESSION_COOKIE)}`, 'sec-fetch-site': 'same-origin' } }), ctx('logout'));
+    const out = await handler.GET(new Request('https://app.example.com/api/auth/logout', { headers: { cookie: `${SECURE_SESSION_COOKIE}=${cookieValue(cb, SECURE_SESSION_COOKIE)}`, 'sec-fetch-site': 'same-origin' } }), ctx('logout'));
     const revoke = of('/oauth/revoke')[0];
     assert.equal(revoke.body.get('token'), 'rt-1');
     assert.equal(revoke.body.get('token_type_hint'), 'refresh_token');
@@ -165,13 +165,19 @@ test('without the keys nothing changes: a Bearer session and no proof', async ()
     const handler = createRouteHandler();
     const login = await handler.GET(new Request('https://app.example.com/api/auth/login'), ctx('login'));
     const state = new URL(login.headers.get('location')).searchParams.get('state');
-    const pkce = login.headers.getSetCookie().find((c) => c.startsWith('lumo_pkce=')).split(';')[0];
+    const pkce = login.headers.getSetCookie().find((c) => c.startsWith('__Host-lumo_pkce=')).split(';')[0];
     const cb = await handler.GET(new Request(`https://app.example.com/api/auth/callback?code=c&state=${state}`, { headers: { cookie: pkce } }), ctx('callback'));
     const exchange = of('/oauth/token')[0];
     assert.equal(exchange.body.get('client_secret'), 'app-secret');
     assert.equal(exchange.headers.DPoP, undefined);
-    const session = await unseal(cookieValue(cb, SESSION_COOKIE), SECRET);
+    const session = await unseal(cookieValue(cb, SECURE_SESSION_COOKIE), SECRET);
     assert.equal(session.tokenType, 'Bearer');
-    await sessionFetch(resolveConfig(), session)('https://api.example.com/x');
+    const call = sessionFetch(resolveConfig(), session);
+    const before = calls.length;
+    for (const init of [undefined, {}, { allowedOrigins: [] }, { allowedOrigins: ['https://other.example'] }]) {
+        await assert.rejects(call('https://api.example.com/x', init), { name: 'LumoAuthValidationError' });
+    }
+    assert.equal(calls.length, before, 'an origin that the call does not list gets no request');
+    await call('https://api.example.com/x', { allowedOrigins: ['https://api.example.com'] });
     assert.equal(calls.at(-1).headers.Authorization, 'Bearer at-1');
 });

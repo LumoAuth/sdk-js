@@ -42,7 +42,7 @@ import * as approvalText from './core/approval-text';
 import * as budgetRules from './core/budget';
 import { ApprovalMeter, type ApprovalLimits, type RunLimits } from './core/budget';
 import { argumentsSha256, callCanonical, callSha256 } from './core/canonical';
-import { classify, nameProblem, toolLabel, type Classification, type ToolInfo, type ToolLabel } from './core/classify';
+import { classify, declaredArguments, nameProblem, toolLabel, type Classification, type ToolInfo, type ToolLabel } from './core/classify';
 import { isPreset } from './core/contract';
 import { REASONS, decide, receiptDecision, type SnapshotView } from './core/decide';
 import { currentEnv, type Env } from './core/environment';
@@ -63,7 +63,7 @@ import {
     type GuardSettings,
     type GuardSettingsValues,
 } from './settings';
-import { flushAtExit, shared } from './shared-state';
+import { flushAtExit, shared, type OuterCall } from './shared-state';
 
 /** How long a failed snapshot refresh waits before the next try, in seconds. */
 export const RETRY_SECONDS = 5.0;
@@ -80,6 +80,13 @@ export const RUNS_KEPT = 2000;
 export const INTERRUPT_TYPE = 'lumoauth_guard_approval';
 
 export const SETUP_COMMAND = 'npx lumoauth-guard setup';
+
+/** The innermost guarded tool call that is still running in this scope. */
+function outerCall(): OuterCall | undefined {
+    let outer = shared().scope.getStore()?.outer;
+    while (outer !== undefined && (outer.over === true || outer.session === undefined)) outer = outer.parent;
+    return outer;
+}
 
 function hex(): string {
     return randomUUID().replace(/-/g, '');
@@ -122,6 +129,8 @@ interface SessionState {
     meter: ApprovalMeter;
     /** One approval request at a time for a session (SPEC §11.7). */
     gate: Promise<void>;
+    /** The calls that hold the turn or wait for it. */
+    queued: number;
     /**
      * Capabilities that a person allowed for this session (`not_granted` approvals only), with the
      * time of that answer. Kept in memory only, and for at most `REMEMBER_SECONDS`.
@@ -515,6 +524,8 @@ export class Guard implements hooks.OutcomeSource {
         annotations?: Readonly<Record<string, unknown>> | null;
         label?: ToolLabel | null;
         server?: string | null;
+        /** The schema of the arguments, as the framework holds it. The Guard reads only the names in it. */
+        parameters?: unknown;
     }): ToolInfo {
         const label = toolLabel(tool.label) ?? this.labels.get(tool.name) ?? null;
         return {
@@ -523,6 +534,7 @@ export class Guard implements hooks.OutcomeSource {
             annotations: { ...(tool.annotations ?? {}) },
             label,
             server: tool.server ?? null,
+            declared: declaredArguments(tool.parameters),
         };
     }
 
@@ -583,15 +595,64 @@ export class Guard implements hooks.OutcomeSource {
         const scope = shared().scope;
         const runKey = options.runId || hex();
         const session = options.session || scope.getStore()?.session || runKey;
+        // A block that names its session itself wins over the tool call around it.
+        const outer = options.session ? undefined : outerCall();
         if (!this.runs.has(runKey)) this.runs.set(runKey, { started: this.clock(), steps: 0, last: 0 });
         try {
-            return await scope.run({ run: runKey, session }, () => fn(runKey));
+            return await scope.run({ run: runKey, session, outer }, () => fn(runKey));
         } finally {
             if (!options.runId) {
                 this.runs.delete(runKey);
                 this.runTraces.delete(runKey);
             }
         }
+    }
+
+    /**
+     * Run the tool of a ticket in `fn`. The calls that the tool makes belong to the session of the
+     * ticket, also those of an agent that the tool runs (SPEC §11.11).
+     */
+    inside<T>(ticket: Ticket, fn: () => T): T {
+        const scope = shared().scope;
+        return scope.run({ ...scope.getStore(), outer: { session: ticket.session } }, fn);
+    }
+
+    /** `inside` for a tool that gives its results one by one: every step of the tool runs in the call. */
+    async *insideStream<T>(ticket: Ticket, start: () => AsyncIterable<T>): AsyncGenerator<T, void, undefined> {
+        const steps = this.inside(ticket, () => start()[Symbol.asyncIterator]());
+        let done = false;
+        try {
+            for (;;) {
+                const step = await this.inside(ticket, () => steps.next()).catch((error: unknown) => {
+                    done = true;
+                    throw error;
+                });
+                if (step.done === true) {
+                    done = true;
+                    return;
+                }
+                yield step.value;
+            }
+        } finally {
+            // The reader stopped early: the tool gets the chance to clean up.
+            if (!done) await this.inside(ticket, () => steps.return?.());
+        }
+    }
+
+    /**
+     * `inside` for a framework that calls one function before the tool and one after it. Call it
+     * before the first `await` of the first function. Set `session` on the result when the Guard let
+     * the call through, and `over` at the end of the call.
+     */
+    enter(): OuterCall {
+        const scope = shared().scope;
+        const outer: OuterCall = { parent: outerCall() };
+        try {
+            scope.enterWith({ ...scope.getStore(), outer });
+        } catch {
+            // A JavaScript runtime without `enterWith`: the calls of an inner agent keep their own session.
+        }
+        return outer;
     }
 
     /** Remove the counters of a run that an adapter named itself. */
@@ -675,14 +736,16 @@ export class Guard implements hooks.OutcomeSource {
     private keys(session: string | undefined, run: string | undefined): [string, string] {
         const scope = shared().scope.getStore();
         const runKey = run || scope?.run || 'process';
-        const sessionKey = session || scope?.session || runKey;
+        // SPEC §11.11: the agent that a tool runs keeps the session of the outer run, whatever the
+        // framework names for it. What the inner agent read counts for the outer one.
+        const sessionKey = outerCall()?.session || session || scope?.session || runKey;
         return [sessionKey, runKey];
     }
 
     private session(key: string): SessionState {
         let state = this.sessions.get(key);
         if (state === undefined) {
-            state = { meter: new ApprovalMeter(this.limits), gate: Promise.resolve(), remembered: new Map() };
+            state = { meter: new ApprovalMeter(this.limits), gate: Promise.resolve(), queued: 0, remembered: new Map() };
             this.sessions.set(key, state);
             if (this.sessions.size > 5000) {
                 for (const old of [...this.sessions.keys()].slice(0, 1000)) {
@@ -917,6 +980,7 @@ export class Guard implements hooks.OutcomeSource {
             mcpTool: cls.mcpTool,
             commandArgs: cls.commandNames,
             command: cls.command,
+            declared: tool.declared,
             hardRule: decision.reason === 'hard_rule_approve',
         });
         const request: ApprovalRequest = Object.freeze({
@@ -951,8 +1015,18 @@ export class Guard implements hooks.OutcomeSource {
         throw this.stop(reason, ticket.classification, budgetRules.REASONS[reason], ticket.arguments);
     }
 
-    /** Turn a person's answer into a ticket, or throw the stop. */
-    private async answered(ticket: Ticket, answer: ApprovalAnswer, mayRemember: boolean): Promise<Ticket> {
+    /**
+     * Turn a person's answer into a ticket, or throw the stop.
+     *
+     * `again` decides the same call once more. A caller that waited for the
+     * person gives it, because the machine and the agent can change meanwhile.
+     */
+    private async answered(
+        ticket: Ticket,
+        answer: ApprovalAnswer,
+        mayRemember: boolean,
+        asked?: { request: ApprovalRequest; again: () => Promise<Decided> },
+    ): Promise<Ticket> {
         const session = this.session(ticket.session);
         const status = isRecord(answer) ? answer.status : UNAVAILABLE;
         if (status === APPROVED || status === REFUSED || status === EXPIRED) {
@@ -961,6 +1035,17 @@ export class Guard implements hooks.OutcomeSource {
         const cls = ticket.classification;
         const detail = isRecord(answer) && typeof answer.detail === 'string' ? answer.detail : '';
         if (status === APPROVED) {
+            let rememberable = mayRemember;
+            if (asked !== undefined) {
+                // SPEC §11.7: a lock, a suspended agent, a hard rule or the budget stops the call after the
+                // wait too. The approval is not redeemed for a call that does not run.
+                const now = await asked.again();
+                rememberable = mayRemember && now.kind === 'ask' && now.mayRemember;
+                if (now.kind === 'ask' && now.reason === 'hard_rule_approve' && now.request.why !== asked.request.why) {
+                    throw this.stop('call_changed', cls, budgetRules.REASONS.call_changed, ticket.arguments,
+                        'a rule that the person was not shown protects this call now');
+                }
+            }
             const record: { actionId?: string } = { actionId: typeof answer.actionId === 'string' ? answer.actionId : '' };
             if (answer.token) {
                 // A LumoAuth approval is used for this exact call, once.
@@ -972,7 +1057,7 @@ export class Guard implements hooks.OutcomeSource {
                     throw this.stop('call_changed', cls, 'LumoAuth did not release the approval for this call', ticket.arguments, problem);
                 }
             }
-            if (mayRemember && answer.remember === true) session.remembered.set(cls.capability, this.clock());
+            if (rememberable && answer.remember === true) session.remembered.set(cls.capability, this.clock());
             return {
                 ...ticket,
                 decision: 'approved',
@@ -987,16 +1072,19 @@ export class Guard implements hooks.OutcomeSource {
     }
 
     /** One approval request at a time for a session: the next one waits for its turn. */
-    private async inTurn<T>(state: SessionState, work: () => Promise<T>): Promise<T> {
+    private async inTurn<T>(state: SessionState, work: (waited: boolean) => Promise<T>): Promise<T> {
         const previous = state.gate;
+        const waited = state.queued > 0;
+        state.queued += 1;
         let release: () => void = () => undefined;
         state.gate = new Promise<void>((resolve) => {
             release = resolve;
         });
         await previous;
         try {
-            return await work();
+            return await work(waited);
         } finally {
+            state.queued -= 1;
             release();
         }
     }
@@ -1009,21 +1097,24 @@ export class Guard implements hooks.OutcomeSource {
      * call must not run.
      */
     async check(tool: ToolInfo, args?: unknown, options: CheckOptions = {}): Promise<Ticket> {
-        const decided = await this.decideCall(tool, args, options.session, options.run, options.callId ?? null);
-        if (decided.kind === 'ticket') return this.admit(decided.ticket);
-        const { request, ticket, mayRemember } = decided;
-        const state = this.session(ticket.session);
-        return this.inTurn(state, async () => {
-            if (mayRemember && this.remembered(ticket.session, ticket.classification.capability)) {
-                return this.admit({ ...ticket, decision: 'approved', approvedOn: 'remembered' });
-            }
-            this.mayAsk(ticket.session, ticket);
+        const callId = options.callId ?? null;
+        const first = await this.decideCall(tool, args, options.session, options.run, callId);
+        if (first.kind === 'ticket') return this.admit(first.ticket);
+        const { session, run, arguments: frozen } = first.ticket;
+        /** The decision on the same frozen arguments, as the machine and the agent are now. */
+        const again = (): Promise<Decided> => this.decideCall(tool, frozen, session, run, callId);
+        return this.inTurn(this.session(session), async (waited) => {
+            // Another call of the session was asked about meanwhile: its answer or its result can change this decision.
+            const decided = waited ? await again() : first;
+            if (decided.kind === 'ticket') return this.admit(decided.ticket);
+            const { request, ticket, mayRemember } = decided;
+            this.mayAsk(session, ticket);
             let answer: ApprovalAnswer = { status: UNAVAILABLE, detail: 'no approval channel is configured' };
             for (const approver of this.channels.order()) {
                 answer = await approver.ask(request, { mayRemember });
                 if (!isRecord(answer) || answer.status !== UNAVAILABLE) break;
             }
-            return this.admit(await this.answered(ticket, answer, mayRemember));
+            return this.admit(await this.answered(ticket, answer, mayRemember, { request, again }));
         });
     }
 
@@ -1197,7 +1288,10 @@ export class Guard implements hooks.OutcomeSource {
      * works, because it carries the seal.
      *
      * The whole decision runs again first, so a lock, a suspended agent, a
-     * hard rule or the budget still stops the call after an approval.
+     * hard rule or the budget still stops the call after an approval. The
+     * answer counts also when the call needs no approval any more: a person
+     * who was asked and did not approve stops the call, whatever was granted
+     * meanwhile.
      */
     async resolve(
         answer: unknown,
@@ -1206,19 +1300,20 @@ export class Guard implements hooks.OutcomeSource {
         /**
          * `requireDigest: true` accepts an approval only as the object of `approve()`, which names
          * the call by id and digest. Use it where the framework does not tie an answer to one tool call id.
+         * `returned: true` states that the framework came back to this call, for an adapter that has the
+         * answer before it calls `begin` again.
          */
-        options: CheckOptions & { channel?: string; requireDigest?: boolean } = {},
+        options: CheckOptions & { channel?: string; requireDigest?: boolean; returned?: boolean } = {},
     ): Promise<Ticket> {
         const pendingId = options.callId || (isRecord(answer) ? String(answer.id || '') : '');
         // Taken out here, before the first await: of two answers for one request only the first has it.
         const stored = this.pending.get(pendingId);
         this.pending.delete(pendingId);
+        if (stored !== undefined && options.returned === true) stored.passes += 1;
         const decided: Decided = await this.decideCall(tool, args, options.session || stored?.session, options.run || stored?.run, pendingId);
-        if (decided.kind === 'ticket') {
-            // The call no longer needs approval (a grant arrived meanwhile).
-            return this.admit(decided.ticket);
-        }
-        const { ticket, mayRemember } = decided;
+        // Also when the call needs no approval any more, the answer is read: a refusal stays a refusal.
+        const { ticket } = decided;
+        const mayRemember = decided.kind === 'ask' && decided.mayRemember;
         const cls = ticket.classification;
         // From here to the mark of the seal nothing awaits, so one answer releases one call.
         let [expected, problem] = this.approvedDigest(answer, pendingId, stored, options.requireDigest === true);
@@ -1251,7 +1346,10 @@ export class Guard implements hooks.OutcomeSource {
             remember = Boolean(answer.remember);
         }
         const status = approved === true ? APPROVED : approved === false ? REFUSED : EXPIRED;
-        return this.admit(await this.answered(ticket, { status, detail: '', channel: options.channel ?? 'interrupt', remember }, mayRemember));
+        const given: ApprovalAnswer = { status, detail: '', channel: options.channel ?? 'interrupt', remember };
+        // The call was decided again above. A rule that the person was not shown stops it.
+        const asked = stored && { request: stored.request, again: () => Promise.resolve(decided) };
+        return this.admit(await this.answered(ticket, given, mayRemember, asked));
     }
 
     // ── After the call ─────────────────────────────────────────────────────

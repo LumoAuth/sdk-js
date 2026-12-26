@@ -387,7 +387,7 @@ test('a delegated request takes a prefix-less path, and loses the own /orgs segm
     m.delegation.setUserToken('s-1', 'user-at');
     await m.delegation.request('s-1', 'GET', '/api/v1/oauth/userinfo');
     await m.delegation.request('s-1', 'GET', `/orgs/${PLATFORM.org_id}/api/v1/oauth/userinfo`);
-    await m.delegation.request('s-1', 'GET', 'https://api.example.com/v1/data');
+    await m.delegation.request('s-1', 'GET', 'https://api.example.com/v1/data', { allowedOrigins: ['https://api.example.com'] });
     const urls = m.calls.map((c) => c.url).filter((u) => !u.includes('/oauth/token'));
     assert.deepEqual(urls, [`${DOMAIN}/api/v1/oauth/userinfo`, `${DOMAIN}/api/v1/oauth/userinfo`, 'https://api.example.com/v1/data']);
 });

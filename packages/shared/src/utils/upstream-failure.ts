@@ -60,15 +60,26 @@ function sdkError(error: unknown): ErrorLike | null {
     return { ...(error as ErrorLike), name, message: typeof message === 'string' ? message : '' };
 }
 
+/** The members of a request or an answer whose value is a credential. */
+const SECRET_NAMES =
+    'access_token|refresh_token|id_token|client_secret|client_assertion|code|code_verifier|password|api_key|token|subject_token|actor_token|assertion|device_code|auth_req_id';
+/** `name=value`, as in a form or a query string. */
+const SECRET_IN_FORM = new RegExp(`\\b(${SECRET_NAMES})=\\\\*["']?[^&\\s"'\\\\]+`, 'gi');
+/** `"name": "value"` of JSON, also inside a JSON string (`\"name\":\"value\"`) and when the text ends before the value does. */
+const SECRET_IN_JSON = new RegExp(`(\\\\*["'])(${SECRET_NAMES})\\1(\\s*:\\s*)(\\\\*["'])(?:\\\\{2,}["']|(?!\\4)(?:\\\\.|[^\\\\]))*(?:\\4|$)?`, 'gi');
+
 /** Text for a log line: one line, bounded, without anything that looks like a credential. */
 export function withoutCredentials(text: string, max = 300): string {
+    // A credential that this cut divides is still replaced below.
     const cleaned = text
+        .slice(0, Math.max(8192, max))
         // eslint-disable-next-line no-control-regex
         .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
         .replace(/\b(Bearer|DPoP|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
         .replace(/\beyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*){1,4}/g, '[redacted]')
         .replace(/\b(?:lmk|agk|lat|lrt|lmo|sk|rk)_[A-Za-z0-9._~+/=-]{4,}/g, '[redacted]')
-        .replace(/\b(access_token|refresh_token|id_token|client_secret|client_assertion|code|code_verifier|password|api_key|token|subject_token|assertion)=[^&\s"']+/gi, '$1=[redacted]');
+        .replace(SECRET_IN_JSON, '$1$2$1$3$4[redacted]$4')
+        .replace(SECRET_IN_FORM, '$1=[redacted]');
     return cleaned.length > max ? `${cleaned.slice(0, max)}…` : cleaned;
 }
 

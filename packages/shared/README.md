@@ -101,8 +101,8 @@ there is no credential.
 | `customDomain` | `string` | none | The organization's own domain. Every request then goes to it, and `baseUrl` is not used |
 | `orgId` | `string` | none | The client's organization slug. The transport never adds it to a path. On a custom domain it removes this organization's `/orgs/…` segment from a path that the caller wrote |
 | `token` | `string \| () => string \| Promise<string>` | `token` or `apiKey` | The bearer credential: a user access token, a machine token or an agent key. A function is called before each request. An `lmk_` value is sent in `X-API-Key` |
-| `apiKey` | `string \| () => string \| Promise<string>` | `token` or `apiKey` | An organization API key (`lmk_…`), sent in `X-API-Key`. It is used only when `token` gives no value |
-| `timeout` | `number` | 30 000 ms | Request timeout |
+| `apiKey` | `string \| () => string \| Promise<string>` | `token` or `apiKey` | An organization API key (`lmk_…`), sent in `X-API-Key`. It is used only when `token` is not set or gives no value (`null` or `undefined`). An empty text is an error |
+| `timeout` | `number` | 30 000 ms | Request timeout, the body of the answer included |
 | `fetch` | `typeof fetch` | global `fetch` | A custom `fetch` |
 | `headers` | `Record<string, string>` | none | Extra headers on every request |
 | `basic` | `{ username, password }` | none | HTTP Basic credentials. When set, they are the only credential: `token`, `apiKey` and `dpop` are not used, and a redirect is an error. `PoppyModule` uses it |
@@ -211,7 +211,7 @@ same in every LumoAuth SDK.
 | `LumoAuthRateLimitError` | HTTP 429. `retryAfter` holds the wait in seconds, from the `Retry-After` header (a number of seconds or an HTTP date), when the server sent one. The SDK does not retry a 429 by itself |
 | `LumoAuthValidationError` | A response did not match its Zod schema. It has `issues` |
 | `LumoAuthConfigError` | A constructor option is missing or invalid |
-| `LumoAuthNetworkError` | `fetch` failed or timed out |
+| `LumoAuthNetworkError` | `fetch` failed or timed out, or the answer is larger than 32 MiB (1 MiB for a discovery document or a key set) |
 | `LumoAuthApprovalDeniedError`, `LumoAuthApprovalTimeoutError` | A person declined an approval, or nobody answered in time. The device and CIBA polls raise them for `access_denied` and `expired_token` |
 | `LumoAuthApprovalNotDeliveredError` | An approval prompt reached no device. `reason` is `email_fallback_sent` (HTTP 202: the user was emailed a notice) or `no_enrolled_device` (HTTP 428) |
 | `LumoAuthBudgetExceededError` | The body code `budget_exceeded` (LumoAuth sends it with 429): an agent's budget is spent. It extends `LumoAuthRateLimitError`, so `retryAfter` is set and a `catch` for the rate-limit error catches it too |

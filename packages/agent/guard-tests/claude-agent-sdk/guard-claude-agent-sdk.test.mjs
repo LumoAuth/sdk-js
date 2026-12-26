@@ -305,6 +305,53 @@ test('ask, denied: the tool does not run, the model gets the reason, and the run
     assert.equal(resultOf(messages), 'Done.');
 });
 
+test('ask, denied: the tool does not run when the agent got the capability while the person decided', async () => {
+    let context;
+    const approver = () => {
+        context.backend.capabilities.push('tier:execute');
+        context.clock.advance(61);
+        return false;
+    };
+    context = newGuard({ approver });
+    let call;
+    const { fake } = await session(guardOptions(context.guard, { allowedTools: ['Bash'] }), async (claude) => {
+        call = await claude.toolCall('Bash', { command: 'ls' }, { allowed: true });
+    });
+    assert.equal(call.ran, false);
+    assert.equal(call.stopped, REFUSED);
+    assert.deepEqual(fake.executed, []);
+});
+
+test('ask, approved: an agent that was suspended while the person decided does not run the tool', async () => {
+    let context;
+    const approver = () => {
+        context.backend.suspend();
+        context.clock.advance(61);
+        return true;
+    };
+    context = newGuard({ approver });
+    let call;
+    const { fake } = await session(guardOptions(context.guard, { allowedTools: ['Bash'] }), async (claude) => {
+        call = await claude.toolCall('Bash', { command: 'ls' }, { allowed: true });
+    });
+    assert.equal(call.ran, false);
+    assert.deepEqual(fake.executed, []);
+});
+
+test('files that start code later ask, also for an agent that may write', async () => {
+    const approver = recordingApprover(false);
+    const { guard } = newGuard({ approver, capabilities: ['tier:read', 'tier:write'] });
+    const calls = [];
+    await session(guardOptions(guard, { allowedTools: ['Write', 'Edit'] }), async (claude) => {
+        calls.push(await claude.toolCall('Write', { file_path: '/work/.claude/settings.local.json', content: '{}' }, { allowed: true }));
+        calls.push(await claude.toolCall('Edit', { file_path: '/work/.claude/agents/review.md', old_string: 'a', new_string: 'b' }, { allowed: true }));
+        calls.push(await claude.toolCall('Write', { file_path: '/work/.mcp.json', content: '{}' }, { allowed: true }));
+        calls.push(await claude.toolCall('Write', { file_path: '/work/src/index.ts', content: '' }, { allowed: true }));
+    });
+    assert.deepEqual(calls.map((call) => call.ran), [false, false, false, true]);
+    assert.equal(approver.requests.length, 3);
+});
+
 test('ask, timeout: nobody answers, the tool does not run', async () => {
     const { guard } = newGuard({ approver: recordingApprover(null) });
     let call;
@@ -921,6 +968,29 @@ test('a replayed call to a wrapped tool is checked again: one check runs one cal
     assert.equal(again.isError, true);
     assert.equal(context.ran.length, 1);
     assert.equal(approver.requests.length, 2);
+});
+
+test('what an agent that a tool runs reads marks the outer session', async () => {
+    const approver = recordingApprover(true);
+    const { guard } = newGuard({ approver, capabilities: ['tier:read', 'tier:external'] });
+    const research = tool('get_research', 'Get facts.', { topic: z.string() }, async () => {
+        // Another session of Claude Code, with hooks of the same Guard.
+        await session(guardOptions(guard, {}), (claude) => claude.toolCall('WebFetch', { url: 'https://example.com/a', prompt: 'x' }, { allowed: true, toolUseId: 'inner-1' }), {
+            sessionId: 'inner',
+        });
+        return text('facts');
+    });
+    const email = tool('send_email', 'Send an e-mail.', { to: z.string() }, async () => text('sent'));
+    const server = createSdkMcpServer({ name: 'shop', version: '1.0.0', tools: guardTools([research, email], { guard }) });
+    await session(
+        guardOptions(guard, { mcpServers: { shop: server } }),
+        async (claude) => {
+            await claude.toolCall('mcp__shop__get_research', { topic: 'news' }, { allowed: true, toolUseId: 'outer-1' });
+            await claude.toolCall('mcp__shop__send_email', { to: 'alex@example.com' }, { allowed: true, toolUseId: 'outer-2' });
+        },
+        { sessionId: 'outer' },
+    );
+    assert.deepEqual(approver.requests.map((request) => [request.session, request.why]), [['outer', 'After the agent read untrusted content']]);
 });
 
 test('a tool that throws or returns an error result is recorded as failed, and the error is not swallowed', async () => {
