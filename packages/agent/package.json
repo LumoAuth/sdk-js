@@ -1,6 +1,6 @@
 {
     "name": "@lumoauth/agent",
-    "version": "2.0.0",
+    "version": "3.0.0",
     "description": "LumoAuth AAuth client — agent identity, HTTP message signing (RFC 9421), and agent-to-agent delegation. Node 20+ only.",
     "license": "MIT",
     "repository": {
@@ -22,13 +22,41 @@
             "import": "./dist/index.mjs",
             "require": "./dist/index.js"
         },
-        "./guard": { "types": "./dist/guard/index.d.ts", "import": "./dist/guard/index.mjs", "require": "./dist/guard/index.js" },
-        "./guard/testing": { "types": "./dist/guard/testing.d.ts", "import": "./dist/guard/testing.mjs", "require": "./dist/guard/testing.js" },
-        "./guard/ai-sdk": { "types": "./dist/guard/adapters/ai-sdk.d.ts", "import": "./dist/guard/adapters/ai-sdk.mjs", "require": "./dist/guard/adapters/ai-sdk.js" },
-        "./guard/langchain": { "types": "./dist/guard/adapters/langchain.d.ts", "import": "./dist/guard/adapters/langchain.mjs", "require": "./dist/guard/adapters/langchain.js" },
-        "./guard/openai-agents": { "types": "./dist/guard/adapters/openai-agents.d.ts", "import": "./dist/guard/adapters/openai-agents.mjs", "require": "./dist/guard/adapters/openai-agents.js" },
-        "./guard/mastra": { "types": "./dist/guard/adapters/mastra.d.ts", "import": "./dist/guard/adapters/mastra.mjs", "require": "./dist/guard/adapters/mastra.js" },
-        "./guard/claude-agent-sdk": { "types": "./dist/guard/adapters/claude-agent-sdk.d.ts", "import": "./dist/guard/adapters/claude-agent-sdk.mjs", "require": "./dist/guard/adapters/claude-agent-sdk.js" }
+        "./guard": {
+            "types": "./dist/guard/index.d.ts",
+            "import": "./dist/guard/index.mjs",
+            "require": "./dist/guard/index.js"
+        },
+        "./guard/testing": {
+            "types": "./dist/guard/testing.d.ts",
+            "import": "./dist/guard/testing.mjs",
+            "require": "./dist/guard/testing.js"
+        },
+        "./guard/ai-sdk": {
+            "types": "./dist/guard/adapters/ai-sdk.d.ts",
+            "import": "./dist/guard/adapters/ai-sdk.mjs",
+            "require": "./dist/guard/adapters/ai-sdk.js"
+        },
+        "./guard/langchain": {
+            "types": "./dist/guard/adapters/langchain.d.ts",
+            "import": "./dist/guard/adapters/langchain.mjs",
+            "require": "./dist/guard/adapters/langchain.js"
+        },
+        "./guard/openai-agents": {
+            "types": "./dist/guard/adapters/openai-agents.d.ts",
+            "import": "./dist/guard/adapters/openai-agents.mjs",
+            "require": "./dist/guard/adapters/openai-agents.js"
+        },
+        "./guard/mastra": {
+            "types": "./dist/guard/adapters/mastra.d.ts",
+            "import": "./dist/guard/adapters/mastra.mjs",
+            "require": "./dist/guard/adapters/mastra.js"
+        },
+        "./guard/claude-agent-sdk": {
+            "types": "./dist/guard/adapters/claude-agent-sdk.d.ts",
+            "import": "./dist/guard/adapters/claude-agent-sdk.mjs",
+            "require": "./dist/guard/adapters/claude-agent-sdk.js"
+        }
     },
     "bin": {
         "lumoauth-guard": "dist/guard/cli.js"
@@ -53,7 +81,7 @@
         "ai-agent"
     ],
     "dependencies": {
-        "@lumoauth/shared": "^2.0.0"
+        "@lumoauth/shared": "^3.0.0"
     },
     "peerDependencies": {
         "@anthropic-ai/claude-agent-sdk": ">=0.3.317",
@@ -64,12 +92,24 @@
         "ai": "^7.0.0"
     },
     "peerDependenciesMeta": {
-        "@anthropic-ai/claude-agent-sdk": { "optional": true },
-        "@langchain/core": { "optional": true },
-        "@langchain/langgraph": { "optional": true },
-        "@mastra/core": { "optional": true },
-        "@openai/agents": { "optional": true },
-        "ai": { "optional": true }
+        "@anthropic-ai/claude-agent-sdk": {
+            "optional": true
+        },
+        "@langchain/core": {
+            "optional": true
+        },
+        "@langchain/langgraph": {
+            "optional": true
+        },
+        "@mastra/core": {
+            "optional": true
+        },
+        "@openai/agents": {
+            "optional": true
+        },
+        "ai": {
+            "optional": true
+        }
     },
     "devDependencies": {
         "@opentelemetry/api": "^1.10.0",
