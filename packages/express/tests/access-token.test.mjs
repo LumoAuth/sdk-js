@@ -19,13 +19,29 @@ const CONTRACT = [process.env.LUMO_SDK_CONTRACT, resolve(HERE, '../../../../sdk-
     .filter(Boolean)
     .find((d) => existsSync(resolve(d, 'vectors/resource-server-bearer.json')));
 const skip = !CONTRACT && 'sdk-contract not found';
+// The token that the tests below change. Without the contract (the release workflow has none) they
+// still need a valid one; with it, a test checks that this copy is the same as the contract's.
+const TEMPLATE = {
+    audience: 'https://api.acme.com',
+    issuer: 'https://app.lumoauth.dev/orgs/acme/api/v1',
+    good_header: { alg: 'ES256', typ: 'at+jwt', kid: 'key-1' },
+    good_claims: {
+        iss: 'https://app.lumoauth.dev/orgs/acme/api/v1',
+        aud: 'https://api.acme.com',
+        sub: '0195f3c2-0000-7000-8000-000000000001',
+        client_id: 'client_abc',
+        scope: 'orders:read',
+        iat: '<now>',
+        exp: '<now + 600>',
+    },
+};
 const vector = CONTRACT
     ? JSON.parse(readFileSync(resolve(CONTRACT, 'vectors/resource-server-bearer.json'), 'utf8'))
-    : { startup_cases: [], request_cases: { accepted: [], refused: [], good_header: {}, good_claims: {} } };
+    : { startup_cases: [], request_cases: { ...TEMPLATE, accepted: [], refused: [] } };
 
 const CASES = vector.request_cases;
-const AUDIENCE = CASES.audience ?? 'https://api.acme.com';
-const ISSUER = CASES.issuer ?? 'https://app.lumoauth.dev/orgs/acme/api/v1';
+const AUDIENCE = CASES.audience;
+const ISSUER = CASES.issuer;
 const API = 'https://api.acme.com';
 const PATH = '/api/orders';
 
@@ -112,6 +128,11 @@ function tokenFor(c, proofSigner) {
     }
     return mint({ header, claims, key });
 }
+
+test('the token template of this file is the one of the contract', { skip }, () => {
+    const { audience, issuer, good_header, good_claims } = CASES;
+    assert.deepEqual({ audience, issuer, good_header, good_claims }, TEMPLATE);
+});
 
 // ── Start-up ──────────────────────────────────────────────────────────
 
