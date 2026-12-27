@@ -552,7 +552,7 @@ const approval = await agent.approvals.require({
   impact: 'critical',               // 'low' | 'medium' | 'high' | 'critical'; default 'medium'
   onBehalfOf: 'ada@acme.com',       // email or user ID
   meta: { count: 1204 },            // shown to the user
-  timeoutMs: 120_000,               // default 90 000
+  timeoutMs: 130_000,               // default: `expiresIn` (120 seconds) plus 5 seconds
 });
 await deleteInvoices();             // runs only after an approval
 console.log(approval.approvedBy, approval.respondedAt);
@@ -877,7 +877,7 @@ https://docs.lumoauth.dev/agents/guard
 |---|---|---|
 | `agents` | Agent identity | `ask`, `isAllowed`, `me`, `getCurrentAgent`, `capabilities`, `budget`, `reportUsage`, `reportToolCalls`, `startEnrollment`, `pollEnrollment`, `register`, `authorizeMcpTool(serverId, tool)` |
 | `approvals` | Push approval for agent actions | `require` (returns only an approval), `requestAndWait` (returns the outcome), `create`, `getStatus`, `wait` |
-| `jit` | Just-in-time permissions | `createTask` (`parentTaskId` names the task of the agent that handed the work over), `requestPermission`, `getRequestStatus`, `getToken`, `evaluateTask`, `completeTask`. `listPendingRequests` is the human reviewer's view. It needs a user token with `jit:approve`, so the server rejects an agent's own token |
+| `jit` | Just-in-time permissions | `createTask` (`parentTaskId` names the task of the agent that handed the work over), `requestPermission`, `getRequestStatus`, `getToken`, `completeTask`. `listPendingRequests` and `evaluateTask` (runs the risk evaluation of a task now) are the human reviewer's calls. They need a user token with `jit:approve`, so the server rejects an agent's own token |
 | `delegation` | Act for a user, or hand work to a sub-agent, with RFC 8693 token exchange | `buildConsentUrl`, `handleConsentCallback`, `setUserToken`, `exchange`, `request`, `delegateToSubAgent`, `revoke`, `revokeAll`, `hasDelegation`, `activeSessions`. `getConsentUrl` is deprecated and throws |
 | `mcp` | Secured MCP servers | `getToken`, `getTokenDetailed`. Pass the MCP server's https URL, such as `https://mcp.example.com/mcp`. The SDK sends it as the RFC 8707 `resource`, so the token's `aud` is that URL. Any other ID throws `LumoAuthValidationError`. The token works only at that MCP server. With a `dpop` signer the token is DPoP-bound (`tokenType: 'DPoP'`). `authorizeTool({ serverId, subject, tool })` lets an MCP server check one tool call with its own `mcp:authorize` token. A deny returns `allowed: false` |
 

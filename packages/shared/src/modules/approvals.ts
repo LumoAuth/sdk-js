@@ -88,7 +88,11 @@ export interface RequireApprovalRequest {
     expiresIn?: number;
     /** Polling cadence (ms). Default: 1500. */
     pollIntervalMs?: number;
-    /** Hard timeout (ms). Default: 90000 (PushAuthRequest TTL is 120s). */
+    /**
+     * Hard timeout (ms). Default: the time that the person has to answer
+     * plus 5 seconds, so `expiresIn` (at least 60) and 5 seconds, or 125000
+     * without `expiresIn`. An answer in the last second is still read.
+     */
     timeoutMs?: number;
     /** Stops the wait. The promise rejects with the signal's reason, and never resolves with a result. */
     signal?: AbortSignal;
@@ -230,7 +234,7 @@ export type ApprovalDelivery = 'push' | 'inbox' | 'slack' | 'discord' | (string 
 export interface ApprovalWaitOptions {
     /** Polling cadence (ms). Default: 1500. */
     pollIntervalMs?: number;
-    /** Hard timeout (ms). Default: 90000. */
+    /** Hard timeout (ms). Default: 125000, 5 seconds more than a request without `expiresIn` stays open. */
     timeoutMs?: number;
     /** Stops the wait. The promise rejects with the signal's reason. */
     signal?: AbortSignal;
@@ -250,7 +254,13 @@ interface CreateResponse {
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
-const DEFAULT_TIMEOUT_MS = 90_000;
+
+/** How long a request without `expires_in` stays open, and the shortest time that LumoAuth accepts (seconds). */
+const DEFAULT_EXPIRES_IN_S = 120;
+const MIN_EXPIRES_IN_S = 60;
+/** The wait outlasts the request by this much, so that its last answer or its expiry is read. */
+const EXPIRY_MARGIN_MS = 5_000;
+const DEFAULT_TIMEOUT_MS = defaultTimeoutMs();
 
 /** What one wait ended with: the last answer, and its status when the SDK knows it. */
 interface WaitOutcome {
@@ -550,7 +560,11 @@ export class ApprovalsModule {
         if (onCreated) await onCreated({ ...created });
         const outcome = await this.poll(
             created.token,
-            { pollIntervalMs: req.pollIntervalMs, timeoutMs: req.timeoutMs, signal: req.signal },
+            {
+                pollIntervalMs: req.pollIntervalMs,
+                timeoutMs: milliseconds(req.timeoutMs, defaultTimeoutMs(req.expiresIn)),
+                signal: req.signal,
+            },
             http,
             req.taskId,
         );
@@ -776,6 +790,11 @@ function factsToSend(details: ApprovalAuthorizationDetails | undefined, call: un
         );
     }
     return { details: { ...details, call_sha256: digest }, redeem: { callSha256: digest } };
+}
+
+/** How long to wait for the answer to a request with this `expires_in` when the caller names no time. */
+function defaultTimeoutMs(expiresIn?: number | null): number {
+    return Math.max(expiresIn ?? DEFAULT_EXPIRES_IN_S, MIN_EXPIRES_IN_S) * 1_000 + EXPIRY_MARGIN_MS;
 }
 
 /** A number of milliseconds that is not negative; otherwise the default. */

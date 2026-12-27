@@ -75,6 +75,23 @@ test('403 scope refusal → requiredScopes from details.required_scopes', async 
     });
 });
 
+test('the message of a refusal has the code and the reason; the class, the code and the status stay', async () => {
+    for (const status of [400, 403, 404, 409, 429]) {
+        const { constructor, code } = await clientReturning(status, { error: 'refused' }).get('/x').catch((e) => e);
+        for (const [body, message] of [
+            [{ error: 'refused' }, 'refused'],
+            [{ error: 'refused', error_description: 'The agent is suspended.', message: 'other' }, 'refused: The agent is suspended.'],
+            [{ error: 'refused', message: 'The agent is suspended.' }, 'refused: The agent is suspended.'],
+            [{ error: 'refused', error_description: '', message: 7, detail: 'refused' }, 'refused'],
+            [{ message: 'The agent is suspended.' }, 'The agent is suspended.'],
+        ]) {
+            const err = await clientReturning(status, body).get('/x').catch((e) => e);
+            assert.equal(err.message, message);
+            assert.deepEqual([err.constructor, err.code, err.statusCode, err.body], [constructor, code, status, body]);
+        }
+    }
+});
+
 test('plain 403 → empty requiredScopes', async () => {
     await assert.rejects(clientReturning(403, { error: 'nope' }).get('/x'), (err) => {
         assert.deepStrictEqual(err.requiredScopes, []);

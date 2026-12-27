@@ -67,6 +67,19 @@ test('signRequest reproduces the Python SDK signature byte-for-byte', () => {
     assert.equal(headers['Agent-Auth'], `agent_token=${PYTHON_VECTOR.agentToken}`);
 });
 
+test('signRequest covers the query string of the URL (with_query of the contract vector)', () => {
+    const headers = signRequest(PYTHON_VECTOR.privateKeyPem, 'POST', `${PYTHON_VECTOR.url}?limit=10&q=a%20b`, {
+        body: PYTHON_VECTOR.body,
+        created: PYTHON_VECTOR.created,
+        nonce: PYTHON_VECTOR.nonce,
+    });
+    assert.equal(
+        headers['Signature-Input'],
+        'sig1=("@method" "@authority" "@path" "@query" "signature-key" "content-digest" "content-type" "authorization");created=1750000000;nonce="AAECAwQFBgcICQoLDA0ODw"',
+    );
+    assert.equal(headers['Signature'], 'sig1=:fXZ6oOaqTCxuq9AEQHRXpEdxX8MYdvKkT68rBVLs444xbsaR4SsomYDV4rDynDzZLdkmUB2l2-AAzL-52gqJDA:');
+});
+
 test('buildSignatureBase matches the Python/server signature base exactly', () => {
     const components = [
         '@method', '@authority', '@path',

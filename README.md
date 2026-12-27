@@ -728,7 +728,8 @@ await sendWire(); // runs only after an approval
 | No prompt reached a device | Throws `LumoAuthApprovalNotDeliveredError` |
 | A call failed | Throws the usual error (`LumoAuthApiError`, `LumoAuthNetworkError`) |
 
-By default the SDK polls every 1.5 seconds for up to 90 seconds; set
+By default the SDK polls every 1.5 seconds until 5 seconds after the request
+expires: 125 seconds without `expiresIn`, and `expiresIn` plus 5 seconds with it. Set
 `pollIntervalMs` and `timeoutMs` to change that. Pass `signal` (an
 `AbortSignal`) to stop the wait.
 
@@ -897,8 +898,7 @@ await agent.jit.completeTask(); // ends the task and revokes its tokens
 LumoAuth approves low-risk requests at once. A high-risk request stays
 pending until a person answers it. By default `requestPermission()` polls
 every 5 seconds for up to 5 minutes; pass `waitForApproval: false` to return
-at once. A token expires after at most 900 seconds (`JIT_MAX_TTL`). To close a task with an outcome, call
-`evaluateTask(taskId, { result: 'failed', notes })`.
+at once. A token expires after at most 900 seconds (`JIT_MAX_TTL`).
 
 A valid JIT token shows that the action was approved. It does not show whether the action was
 done already. The API or MCP server that is about to act calls `jit.redeem()` first, and it acts
@@ -917,8 +917,10 @@ A refusal keeps the server's code in `error.code`, such as `grant_used` or `call
 SDK sends one request and never repeats it. With `token`, the request carries the JIT token and
 no credential of the client.
 
-The reviewer side, `jit.listPendingRequests()`, needs a user access token
-with the `jit:approve` scope. The server rejects an agent token there.
+The reviewer side needs a user access token with the `jit:approve` scope. The server rejects an
+agent token there. `jit.listPendingRequests()` lists the requests that wait for a person, and
+`jit.evaluateTask(taskId)` runs the risk evaluation of a task now. LumoAuth then suspends the task
+when a risk rule applies; the call does not close it.
 
 ### Act on a user's behalf (delegation)
 
@@ -1593,7 +1595,7 @@ the server's reason for a refusal, such as `grant_not_found`, is in
 | `getRequestStatus(requestId)` | `JitPermissionResult` | agent |
 | `getToken(requestId)` | `string` | agent |
 | `redeem({ token } \| { grantId }, plus callSha256? or call?, amount?, currency?, signal?)` | `JitRedemption` (`redeemed: true`, `grantId`, `use`, `maxUses`, `usesRemaining`, `expiresAt`), only for `200` with `redeemed: true`. Throws in every other case, and is never repeated by the SDK | `token`: the JIT token alone, with no credential of the agent. `grantId`: agent |
-| `evaluateTask(taskId?, { result?, notes? })` | the server response | agent |
+| `evaluateTask(taskId?)` | the result of the risk evaluation (`action` is `continue`, `suspended` or `none`) | user token with `jit:approve` |
 | `completeTask(taskId?)` | `boolean` | agent |
 | `listPendingRequests()` | pending requests | user token with `jit:approve` |
 

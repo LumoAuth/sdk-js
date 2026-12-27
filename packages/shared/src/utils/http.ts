@@ -476,9 +476,7 @@ export class HttpClient {
                 }
 
                 const errorMessage =
-                    typeof parsedBody === 'object' && parsedBody !== null && 'error' in parsedBody
-                        ? String((parsedBody as Record<string, unknown>).error)
-                        : `LumoAuth API error: ${response.status} ${response.statusText}`;
+                    refusalMessage(parsedBody) ?? `LumoAuth API error: ${response.status} ${response.statusText}`;
 
                 // A body code of the contract's `body_code_map` wins over the
                 // status (429 `budget_exceeded` is the budget error).
@@ -571,4 +569,20 @@ export class HttpClient {
             );
         }
     }
+}
+
+/**
+ * The message of an error answer: the server's `error` code, then the
+ * server's own sentence about the reason when the body has one, for example
+ * `insufficient_scope: The token does not hold the scope agents:ask.`
+ */
+function refusalMessage(body: unknown): string | undefined {
+    if (typeof body !== 'object' || body === null) return undefined;
+    const answer = body as Record<string, unknown>;
+    const why = [answer.error_description, answer.message, answer.detail].find(
+        (value): value is string => typeof value === 'string' && value !== '',
+    );
+    if (!('error' in answer)) return why;
+    const code = String(answer.error);
+    return why === undefined || why === code ? code : `${code}: ${why}`;
 }

@@ -71,9 +71,9 @@ export interface JitPermissionResult {
 }
 
 export interface EvaluateTaskOptions {
-    /** Outcome label — `"completed"`, `"failed"`, or `"cancelled"`. Default: `"completed"`. */
+    /** Has no effect: LumoAuth does not read it. */
     result?: 'completed' | 'failed' | 'cancelled';
-    /** Human-readable notes attached to the audit record. */
+    /** Has no effect: LumoAuth does not read it. */
     notes?: string;
 }
 
@@ -192,8 +192,14 @@ export class JitModule {
     }
 
     /**
-     * Evaluate and close a task with an outcome (`completed` / `failed` /
-     * `cancelled`) plus optional audit notes.
+     * Run the risk evaluation of a task now. This is a reviewer call, as
+     * {@link listPendingRequests} is: it needs a user access token with the
+     * `jit:approve` scope, never an agent or JIT token.
+     *
+     * LumoAuth suspends the task and revokes its tokens when a risk rule
+     * applies, and answers `action`: `continue`, `suspended` or `none`. The
+     * call does not close the task: an agent ends its own task with
+     * {@link completeTask}.
      */
     async evaluateTask(
         taskId?: string,

@@ -119,6 +119,32 @@ for (const c of vector.cases) {
     });
 }
 
+test('the default wait outlasts the request', async (t) => {
+    // The clock moves with each sleep, and nothing waits for real.
+    let now = 1_000_000;
+    t.mock.method(Date, 'now', () => now);
+    t.mock.method(globalThis, 'setTimeout', (done, ms) => {
+        // The poll sleeps for 1,000 ms; any other timer is a request timeout.
+        if (ms === 1_000) {
+            now += ms;
+            queueMicrotask(done);
+        }
+        return 0;
+    });
+    const pending = { create: { status: 201, body: { approval_token: 'apt_1', status: 'pending' } }, polls: [{ status: 200, body: { status: 'pending' } }] };
+    const waited = async (run) => {
+        const start = now;
+        assert.equal((await run()).status, 'pending');
+        return now - start;
+    };
+    const { mod } = play(pending);
+    assert.equal(await waited(() => mod.requestAndWait({ ...REQ, pollIntervalMs: 1_000 })), 125_000);
+    assert.equal(await waited(() => mod.requestAndWait({ ...REQ, pollIntervalMs: 1_000, expiresIn: 300 })), 305_000);
+    // LumoAuth raises a value below 60 to 60.
+    assert.equal(await waited(() => mod.requestAndWait({ ...REQ, pollIntervalMs: 1_000, expiresIn: 30 })), 65_000);
+    assert.equal(await waited(() => mod.wait('apt_1', { pollIntervalMs: 1_000 })), 125_000);
+});
+
 test('require: the errors carry the last result and name the status', { skip }, async () => {
     const byName = Object.fromEntries(vector.cases.map((c) => [c.name, c]));
 
