@@ -1806,5 +1806,5 @@ in the `LumoAuth/playbooks` repo, checked out next to this repo as
 
 ## License
 
-The `@lumoauth/*` packages are released under the [MIT License](./LICENSE).
-`create-lumo-agent` has its own `LICENSE` file in its package directory.
+The `@lumoauth/*` packages and `create-lumo-agent` are released under the [MIT License](./LICENSE).
+Each package also carries the same `LICENSE` file in its own directory.

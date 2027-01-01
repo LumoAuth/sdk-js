@@ -655,3 +655,5 @@ It is not a sandbox, and it does not detect injected text.
   and `<SignInButton>` in password mode used `afterSignInUrl`.
 - `@lumoauth/nextjs`: a declined or failed sign-in adds `?sign_in_error=<code>` to
   the address it ends on.
+- `create-lumo-agent`: the `license` field of `package.json` says MIT, as the `LICENSE` file
+  of the package always did. Version 3.0.0 on npm states Apache-2.0 in that field.
