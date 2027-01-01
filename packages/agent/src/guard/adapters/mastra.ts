@@ -112,6 +112,11 @@
  *   cannot tell that a tool comes from an MCP server, so give `tools`, or
  *   wrap MCP tools with `guardTools`.
  *
+ * **Support level: experimental.** This adapter works and has a test suite
+ * against the real framework (`guard-tests/`). Its interface can change in
+ * a minor version, and it has no reference application. The supported
+ * adapter is the one for the Vercel AI SDK (`@lumoauth/agent/guard/ai-sdk`).
+ *
  * This module imports nothing from `@mastra/core`. It was written for and
  * tested with `@mastra/core` 1.91.0, with the agent loop of `generate` and
  * `stream`. The durable agent was not tested.

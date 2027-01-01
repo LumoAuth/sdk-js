@@ -1,87 +1,138 @@
-# {{projectName}}
+# Next.js agent
 
-A LumoAuth-secured AI agent demo, built with Next.js, `@lumoauth/nextjs` and `@lumoauth/agent`.
+A Next.js application with a chat and an agent that has three tools. LumoAuth decides about each tool call before the tool runs: one call is allowed, one is blocked, and one asks a person.
 
-- People sign in with LumoAuth. The server runs the sign-in and keeps the tokens in an encrypted, httpOnly cookie. No token reaches the browser.
-- The agent has an identity of its own. The machine enrolls once, and no token or secret of the agent is in an environment file.
-- `/api/agent` checks that the agent has the capability `reports:send` before it works.
-- `/api/approval` asks the signed-in person to approve a wire transfer on their phone before the agent makes it.
+## What you get
 
-## Set it up
+- A chat route at `/api/chat`, built with the Vercel AI SDK. The model chooses the tool calls.
+- Three tools behind LumoAuth Guard, through its AI SDK adapter (`@lumoauth/agent/guard/ai-sdk`).
+- A page that shows each decision as it happens: the tool, the answer, the reason, and the capability that the call needs.
+- Sign-in for the person, with the Starter App of your organization. The tokens of the person stay in an encrypted, httpOnly cookie.
+- An agent with an identity of its own. Its private key is in `.lumoauth/`, and no token or secret of the agent is in an environment file.
+- A scripted model, so the application runs without a model key.
 
-You need Node 20.9 or newer. In the portal of your organization:
+## Run it
 
-1. **The application.** Open **Applications** and copy the client ID of the **Starter App** into `NEXT_PUBLIC_LUMOAUTH_CLIENT_ID` in `.env.local`. The application already allows the redirect URI `http://localhost:3000/auth/callback`. On its **Configuration** tab, expand **Logout**, enter `http://localhost:3000/` under **Post-logout redirect URIs**, and click **Save configuration**. The browser then comes back to this app after a sign-out. To use an application of your own, create a **Single-page or mobile app** with that redirect URI.
-2. **The approver.** Only a person with the permission `wires.approve` may approve a wire. The administrators of your organization have it, so you can try the demo with your own account. To let other people approve, open **Roles & permissions** in the portal and add **Approve wires** to a role that they have.
-
-Then start the app:
+You need Node.js 22 or newer and a LumoAuth organization. The Developer plan is enough.
 
 ```bash
-npm install
+npx create-lumo-agent my-agent
+cd my-agent
+npx lumoauth init
 npm run dev
 ```
 
-## The first run
+In a checkout of the examples repository, the first two lines are `cd starters/nextjs-agent` and `npm install`.
 
-The agent needs an identity before the app starts. On the first run, `npm run dev` prints three values and waits:
+`npx lumoauth init` is the only setup step. It registers the agent and writes the settings:
 
-```text
-This machine has no agent identity yet. Approve it once:
+1. It shows what it will do and asks before it writes. `--yes` skips the question.
+2. It opens your browser. You choose the organization, and LumoAuth shows the approval page of the agent.
+3. The terminal prints a code and a key fingerprint. Approve only when the page shows the same two values.
+4. The approval page lists the capability that the agent asks for: `invoices:read`. Approve the agent. You are now its owner.
+5. The command stores the agent's private key in `.lumoauth/`, readable by you only, and adds the LumoAuth entries to `.env.local`.
 
-  1. Open   https://app.lumoauth.dev/orgs/acme-corp/portal/agents/enroll?code=BCDF-GHJK
-  2. Code   BCDF-GHJK
-  3. Key    0wrS-NmDS-VqtN-9lFD
+The command is safe to run again. It keeps the stored agent, every value that is set, and every file that exists.
 
-Approve only when the page shows the same key fingerprint.
+Then open `http://localhost:3000`, sign in, and click **Run the three tool calls**.
+
+| Tool | Answer | Why |
+|---|---|---|
+| `list_invoices` | Allowed | The agent holds `invoices:read`. |
+| `delete_customer_records` | Blocked | The agent does not hold `customers:delete`, and the Guard blocks a deleting call that is not granted. |
+| `refund_invoice` | Asks a person | The agent does not hold `refunds:create`, so the Guard asks the owner of the agent. |
+
+For `refund_invoice` the page shows the link **Answer in LumoAuth**. The owner of the agent opens it, signs in to LumoAuth, and approves or denies the request. The call waits for the answer. After an approval the tool runs, and the agent continues. After a denial, or without an answer in time, the tool does not run.
+
+This check is made by the agent's own code through LumoAuth Guard: the tool calls do not pass through LumoAuth.
+
+## Change what the agent may do
+
+Open the page of the agent in the portal. `npx lumoauth init` prints its address, and the page of this application links to it.
+
+- Add `refunds:create` to the capabilities. `refund_invoice` is then allowed, and no person is asked.
+- Add `customers:delete`. `delete_customer_records` is then allowed.
+- Remove `invoices:read`. `list_invoices` then asks the owner.
+
+You change no code for this. The Guard reads the capabilities of the agent from LumoAuth again after 60 seconds at most.
+
+The three tools work on sample data in `lib/tools/data.ts`. Replace it with your own system.
+
+## Use a real model
+
+Without a model key, a scripted model calls the three tools in the same order for every message. To use a real model, add a key of the Vercel AI Gateway to `.env.local`:
+
+```bash
+AI_GATEWAY_API_KEY=your_key
+# Optional. This is the default:
+AGENT_MODEL=anthropic/claude-sonnet-5.5
 ```
 
-1. Open the link and sign in to the portal.
-2. Check that the page shows the same code and the same key fingerprint as your terminal. The fingerprint names the key that this machine created. When it differs, do not approve.
-3. Check the capabilities that the agent asks for (`reports:send`, and acting on behalf of users for the approvals), and approve.
+Restart the application. The model then chooses the tool calls from your message, and each call takes the same path through the Guard. To use the package of one model provider, install it and return its model in `lib/model.ts`.
 
-The terminal then prints `Agent agt_… is enrolled on this machine`, and the app starts. Open <http://localhost:3000> and sign in.
+## Keep your own sign-in
 
-- **Run agent task** shows `"ok": true`. For an agent without the capability, the answer is `"error": "denied"`.
-- **Run risky task** sends "Wire $4,500 to vendor INV-7741" to your phone. You need the LumoAuth app on the phone, set up under **Sign-in & security** in your account. Without it, the answer is `"error": "approval_not_delivered"`, and LumoAuth sends you an email.
+This section needs the feature **Users from your identity provider**. An administrator of your organization registers your identity provider on that page of the portal first, and allows this agent to use it. The agent must also be allowed to act on behalf of users.
 
-Every later run finds the stored enrollment and starts at once. The enrollment is two files in `~/.lumoauth/agents/`, outside this folder: a record without a secret, and the private key, which only your user can read. The private key never leaves the machine. To enroll again with a new key, run `npm run enroll -- --replace`. To change what the agent asks for, edit `lib/agent-config.mjs` and enroll again.
+An application that signs people in with its own identity provider keeps that sign-in. The agent then acts for the user who is signed in there. `agentTokenForUser()` takes a function that returns the user's JWT from your sign-in library, and returns the agent's token for that user:
 
-## Who may do what
+```ts
+import { agentTokenForUser } from '@lumoauth/nextjs/server';
 
-Each API route first calls `requirePerson()` from `lib/session.ts`. Keep that line in every route that you add.
+const token = await agentTokenForUser(() => userJwtOfYourSignInLibrary(), { scope: 'invoices:read' });
+if (!token) return new Response('Sign in first', { status: 401 });
+// The agent calls your API or your MCP server with this token.
+```
+
+`userJwtOfYourSignInLibrary` stands for the call of your own library that returns the session token of the user as a JWT, or `null` when nobody is signed in. In the token, `sub` is LumoAuth's ID of the user, `act` is the agent, and `subject_origin` names the user at your identity provider.
+
+`npx lumoauth init` reads the sign-in library from `package.json`. When it finds Clerk, Auth.js, Auth0, Supabase or Firebase, it writes no sign-in entries of LumoAuth, and it asks that the agent may act on behalf of users. In this starter you then replace `requirePerson()` in `lib/session.ts` with the session check of your library. You also remove `lib/auth.ts`, `proxy.ts`, `app/api/auth` and `app/auth`.
+
+## Who may call the chat route
+
+`/api/chat` first calls `requirePerson()` from `lib/session.ts`. Keep that line in every route that you add.
 
 | Request | Answer |
 |---|---|
-| Not from a page of this app (the `Origin` header is not the origin of `NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI`) | `403 forbidden_origin` |
+| Not from a page of this application (the `Origin` header is not the origin of `NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI`) | `403 forbidden_origin` |
 | Nobody is signed in, or LumoAuth no longer accepts the session | `401 sign_in_required` |
-| `/api/agent`, and the agent lacks `reports:send` | `403 denied` |
-| `/api/approval`, and the person lacks `wires.approve` | `403 not_an_approver` |
-| `/api/approval`, and the person has no phone enrolled | `409 approval_not_delivered` |
-| The machine is not enrolled | `503 agent_not_enrolled`. Run `npm run enroll` |
-| LumoAuth refuses the agent's call | `502 lumoauth_call_refused` with the reason. `delegation_not_permitted` means that the approver did not let the agent act on behalf of users. |
+| The project has no stored agent | `503 agent_not_registered` |
+| The messages do not have the form of the AI SDK | `400 invalid_request` |
 
-The approver is always the person in the session. The route ignores an approver that the request names, and it keeps the approval token on the server.
+## Settings
+
+`npx lumoauth init` writes these entries to `.env.local`. `.env.example` lists them for a deployment.
+
+| Variable | Value |
+|---|---|
+| `LUMOAUTH_URL` | The root address of LumoAuth, such as `https://app.lumoauth.dev`, without `/orgs/...`. |
+| `LUMOAUTH_ORG_ID` | Your organization ID, for example `acme-corp`. |
+| `LUMOAUTH_HOME` | The folder of the agent's private key: `.lumoauth`. |
+| `NEXT_PUBLIC_LUMOAUTH_URL`, `NEXT_PUBLIC_LUMOAUTH_ORG_ID` | The same two values, for the sign-in of the person. |
+| `NEXT_PUBLIC_LUMOAUTH_CLIENT_ID` | The client ID of the Starter App of your organization. |
+| `NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI` | `http://localhost:3000/auth/callback`. The Starter App allows exactly this address, so the application runs on port 3000. |
+| `LUMOAUTH_SECRET` | Server only. It encrypts the session cookie. |
+| `AI_GATEWAY_API_KEY`, `AGENT_MODEL` | Optional. A real model in place of the scripted one. |
 
 ## Files
 
 | File | What it does |
 |---|---|
-| `lib/auth.ts` | Sets up sign-in and sign-out on the server |
-| `lib/session.ts` | `requirePerson()`: the signed-in person, or the refusal |
-| `lib/agent-config.mjs` | The agent's name and the capabilities that it asks for |
-| `scripts/enroll.mjs` | Enrolls this machine with `LumoAgent.enroll()`. `npm run dev` runs it first |
-| `lib/lumo.ts` | The agent (`LumoAgent`), which loads the stored enrollment, and the permission check for a person |
-| `app/api/agent/route.ts` | The agent's task |
-| `app/api/approval/route.ts` | The approval on the phone |
-| `app/api/auth/[...lumoauth]/route.ts` | `/api/auth/login` and `/api/auth/logout` |
-| `app/auth/callback/route.ts` | Where LumoAuth sends the person back after the sign-in |
-| `proxy.ts` | Replaces an access token that is about to expire |
-| `app/page.tsx`, `app/agent-demo.tsx` | The page, and its two buttons |
-| `next.config.js` | Security headers. No other site may show the app in a frame. |
+| `lib/lumoauth.ts` | Creates the agent from the stored key, and the Guard with its three answers. |
+| `lib/tools/index.ts` | Names the three tools and puts each behind the Guard. |
+| `lib/tools/list-invoices.ts`, `lib/tools/delete-customer-records.ts`, `lib/tools/refund-invoice.ts` | One tool each, with the capability that it needs and its risk. |
+| `lib/tools/data.ts` | Sample invoices and customers in the memory of the server. |
+| `app/api/chat/route.ts` | Runs the conversation and sends each decision of the Guard to the page. |
+| `lib/decisions.ts` | The form of a decision, for the route and the page. |
+| `lib/model.ts`, `lib/scripted-model.ts` | Choose the model: a real one with a key, else the scripted one. |
+| `app/page.tsx`, `app/chat.tsx`, `app/globals.css` | The page: sign-in, the chat, and one card for each tool call. |
+| `lib/auth.ts`, `app/api/auth/[...lumoauth]/route.ts`, `app/auth/callback/route.ts` | Sign-in and sign-out of the person, run by the server. |
+| `lib/session.ts` | `requirePerson()`: the signed-in person, or the refusal. |
+| `proxy.ts` | Replaces an access token of the person that is about to expire. |
+| `next.config.js` | Security headers. No other site may show the application in a frame. |
 
 ## In production
 
-- Set `NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI` to `https://your-app.example.com/auth/callback`, with your own address, and build again. Register it as a redirect URI, and `https://your-app.example.com/` as a post-logout redirect URI. The session cookie is then limited to HTTPS.
-- Set `LUMOAUTH_SECRET` to a new random value, for example from `openssl rand -base64 32`. Use the same value on every instance. A new value signs everybody out.
-- Enroll the server once, in a set-up step with a person present: run `npm run enroll` there and approve the code. Mount the store directory for the service, and set `LUMOAUTH_HOME` when it is not `~/.lumoauth`. `npm start` does not enroll, because a service without a terminal would wait for a person who is not there. A route answers `503 agent_not_enrolled` until the machine is enrolled.
-- Keep the store directory out of the container image and out of version control. Each machine has its own key.
+- Register an application of your own in the portal, with the address of your deployment as redirect URI. The Starter App allows `localhost` addresses only. Set `NEXT_PUBLIC_LUMOAUTH_CLIENT_ID` and `NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI` to its values, and build again.
+- Set `LUMOAUTH_SECRET` to a new random value of at least 32 characters. Use the same value on every instance.
+- Run `npx lumoauth init` once on the server, or in a setup step with a person present. Each machine has its own key. Keep `.lumoauth/` out of the container image and out of version control.

@@ -1,0 +1,30 @@
+{
+  "source": "examples/starters/nextjs-agent",
+  "files": {
+    ".env.example": "e0ed7b83936c9f666afdf5f20d8da6af1aae90ad3ee92f89c9209a500ea680ab",
+    "README.md": "d7b7253f7c67942c6454070707ad05c153aa46d05b1877a8d13b72c6b94fc52b",
+    "app/api/auth/[...lumoauth]/route.ts": "3e6f4e3dac3b8472c0b1681f2eb9831f909afa9eb0f8dca9cf41c34fa242c590",
+    "app/api/chat/route.ts": "251a0f0851d4f2ca49f606fd4129dd8fc6b054d788212d7f9d21e395b73d62a1",
+    "app/auth/callback/route.ts": "f819c132afa3f80273f6487c53c2c2d8fc19eab1ccf8638290551480c5cb3ca8",
+    "app/chat.tsx": "377717b6ba219d572f89ab2bdb4f5f05e6db7fbe93a36476e12c8d971a4af8e1",
+    "app/globals.css": "3a6f2ee7897025f67a7eea592a2cf026724c4cd94e9312930b00ba2245fc89a1",
+    "app/layout.tsx": "6c4da215ea08d3dc5585b67df1cc3b4e82f784321d4a63840c3ef0d69cb20256",
+    "app/page.tsx": "e048cdb3b34bc9d22c188b977f888ee5bfd24e6bf609b9b63e663014b99a1427",
+    "gitignore": "ec3496f40f1f154a05774568c629717cde1cfc5756f478f47e8455e03b039542",
+    "lib/auth.ts": "042dd96f81975bba37a34c7adce2dcd8f86acf23d023831ff677e9d23881214b",
+    "lib/decisions.ts": "748417cd00a8a87f9d38396d607291c636e0dfc632b855cfc648eeb172a854ff",
+    "lib/lumoauth.ts": "312e48448daa622971b34c857c3dd8819562a2ec8c91d65ba7ccd816083ea1a9",
+    "lib/model.ts": "3b2d0b01fb1ad67b31d4be5737c0825029bdecfe4e2ac11647d4398ce895190f",
+    "lib/scripted-model.ts": "ef891347791bd30a0c05de544bcea20233a0964a14bba0efb622e709992cdd77",
+    "lib/session.ts": "4c54b9e8bfc5a07164529825327e890caa16a8c2650aef36758e0ecaa8506952",
+    "lib/tools/data.ts": "a01285e2f3e077d8bd3a1a413b770e5d9168b10f818f701c0ae657412e22fb5d",
+    "lib/tools/delete-customer-records.ts": "4823427344ef0ebad482ce59babd72470f10a4d9fe9c844c7682f87a359d75d0",
+    "lib/tools/index.ts": "402af716f5e686d3311d4129221d2a5427bbe19f01d5a52c64d66c5884b035d5",
+    "lib/tools/list-invoices.ts": "7eb6105184099623df53caf162435f7dd33499eafd499a73525ab1606fabee77",
+    "lib/tools/refund-invoice.ts": "e362e9ed9df6ad80da776fd8ff04f50203fa3d92a9818e8209bebb14e23ba808",
+    "next.config.js": "899569e883fb86512b621c98b6e45f494c6cd12f651831aff44c91c3cb721be8",
+    "package.json": "e225db64df3e27817f7d1efb5f9c75196e4668634ef693f17c0736c59fb1b8e8",
+    "proxy.ts": "a0a0aa69a8f5fea7a8eab81edc0d662c7fa9a56c6b08b72e16c24b8706160962",
+    "tsconfig.json": "fd168811646896b14382ff98f5ef1d68e070926d8e2522fae4bb1f94cfdc4c6e"
+  }
+}

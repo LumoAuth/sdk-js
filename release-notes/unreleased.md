@@ -18,6 +18,47 @@ The sections after this one are part of version 3.0.0.
 - **JIT, documentation:** the calls that list pending requests and evaluate a task are calls of a
   reviewer. LumoAuth answers `401` to the credential of an agent. The evaluation does not close
   the task, and LumoAuth does not read `result` and `notes`.
+- **Act for a user of your own identity provider: `LumoAgent#tokenForUser()` (`@lumoauth/agent`).**
+  `await agent.tokenForUser({ subjectToken, scope?, resource? })` exchanges the JWT that your
+  identity provider issued to a user for the agent's token for that user (RFC 8693). The agent
+  authenticates as in the on-behalf-of exchange. The call needs an agent with a stored key or a
+  client secret, and it throws `LumoAuthConfigError` for an agent with an API key. A refusal throws
+  `LumoAuthApiError`: `code` is the OAuth error, the message is the `error_description`, and
+  `body.error_uri` is kept. The organization must register the identity provider under **Users
+  from your identity provider** first, and allow the agent there.
+- **The claim `subject_origin` (`@lumoauth/agent`).** `AccessTokenClaims` has the typed member
+  `subject_origin: { iss, sub }`, and the principal of `createBearerAuthenticator()` has
+  `subjectOrigin`. They name the identity provider and the subject of a user that LumoAuth
+  received through `tokenForUser()`. A claim of another form is left out.
+- **`agentTokenForUser()` (`@lumoauth/nextjs/server`).** It takes a function that returns the
+  user's JWT from your own sign-in library, and returns the agent's token for that user, or
+  `null` when nobody is signed in. The package imports no package of an identity provider. Tokens
+  are kept in the memory of the server until shortly before they expire, and `forgetAgentTokens()`
+  empties that store.
+- **`createRouteHandler().callback` (`@lumoauth/nextjs`).** A `GET` handler for the sign-in
+  callback at a path of your choice, for an application whose redirect URI is not
+  `/api/auth/callback`. The Starter App of an organization allows `/auth/callback`:
+  `export const GET = createRouteHandler().callback;` in `app/auth/callback/route.ts`.
+- **The Guard reports each decision of a tool call: `onDecision` (`@lumoauth/agent/guard/ai-sdk`).**
+  `guardTools(tools, { guard, labels, onDecision })` calls the function with a `ToolDecision`:
+  the tool, the status (`allowed`, `blocked`, `waiting`, `approved`, `refused`, `expired`), the
+  reason code, the sentence, the capability, the risk, and for a waiting call the address where
+  the person answers. `Guard#check()` accepts `onApprovalRequested` for the same moment, and the
+  new type `ApprovalRequested` describes it. A page can so show a waiting call before the answer.
+- **Support levels of the Guard adapters (`@lumoauth/agent`).** The adapter for the Vercel AI SDK
+  is the supported one. Its reference application is the project of `npx create-lumo-agent`, and
+  the chat route of that project runs against the real `ai` package in the adapter's test suite.
+  The adapters for the Claude Agent SDK, LangChain, Mastra and the OpenAI Agents SDK are marked
+  experimental in their module comments and in the README. Their code did not change.
+- **`create-lumo-agent`: a new project, and one setup command.** The template is now a Next.js
+  application with the Vercel AI SDK and three tools behind LumoAuth Guard: one call is allowed,
+  one is blocked, and one asks the owner of the agent and continues after the answer. It runs
+  without a model key. The CLI asks for the project name only. It writes no `.env.local`, and the
+  project has no `npm run enroll`: run `npx lumoauth init` in the project, which registers the
+  agent and writes the settings. The project needs Node 22 or newer, and it depends on
+  `@lumoauth/agent` and `@lumoauth/nextjs` only. The template is a copy of the starter
+  `starters/nextjs-agent` of the examples repository (`npm run sync-template`), and a test fails
+  when the two differ. Projects that an earlier version created keep working as they are.
 
 ## Breaking changes
 

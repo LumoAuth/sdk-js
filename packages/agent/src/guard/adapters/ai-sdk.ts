@@ -37,13 +37,20 @@
  * - The tool calls of a sub-agent, unless the tools of that sub-agent are
  *   wrapped too.
  *
+ * **Support level: supported.** This is the adapter that LumoAuth maintains
+ * first. Its reference application is the Next.js agent starter
+ * (`npx create-lumo-agent`), and its test suite runs against the real `ai`
+ * package in CI before every release (`guard-tests/ai-sdk`).
+ *
  * This module imports nothing from `ai`. It was written for and tested with
  * `ai` 7.
  *
  * @packageDocumentation
  */
 
+import type { ApprovalRequested } from '../approvals';
 import type { ToolInfo, ToolLabel } from '../core/classify';
+import { REASONS } from '../core/decide';
 import { ApprovalPending, GuardError, errorFor } from '../errors';
 import { MARK } from '../plain';
 import { Guard, approve, deny, type ApprovalInterrupt, type CheckOptions, type Ticket } from '../runtime';
@@ -67,9 +74,47 @@ export interface ApprovalStore {
     take(toolCallId: string): unknown | Promise<unknown>;
 }
 
+/**
+ * What the Guard decided about one tool call, for your own interface.
+ *
+ * - `allowed`: the call ran without a question.
+ * - `waiting`: a person is asked, and the call waits for the answer.
+ * - `approved`, `refused`, `expired`: the answer of the person.
+ * - `blocked`: a rule stopped the call. It did not run.
+ */
+export interface ToolDecision {
+    /** The name of the tool. */
+    tool: string;
+    /** The AI SDK's id of the tool call, when the SDK gave one. */
+    toolCallId: string | null;
+    status: 'allowed' | 'waiting' | 'approved' | 'refused' | 'expired' | 'blocked';
+    /** The reason code, for example `granted`, `not_granted`, `hard_rule` or `approval_refused`. */
+    reason: string;
+    /** The reason as a sentence. For a call that did not run, it is the message of the `GuardError`. */
+    message: string;
+    /** The capability that the call needs. */
+    capability: string;
+    /** The risk tier of the tool. */
+    risk: string;
+    /** With `waiting`: the page in LumoAuth where the agent's owner answers. Null for every other status, and for a channel without a page. */
+    approvalUrl: string | null;
+    /** With `waiting`: where LumoAuth sent the request (`inbox`, `push`, `slack`, `discord`). */
+    delivery: readonly string[];
+}
+
 export interface GuardToolsOptions {
     /** The `Guard`. Default: the Guard of the stored enrollment. */
     guard?: Guard;
+    /**
+     * Called with each decision of the Guard about a call of these tools, so
+     * that your interface can show it: once for a call that ran or was
+     * blocked, and twice for a call that asked a person (`waiting`, then the
+     * answer). An error of this function changes nothing for the call.
+     *
+     * `waiting` is reported when the Guard asks the person itself. With
+     * `interrupts` the AI SDK's `tool-approval-request` takes its place.
+     */
+    onDecision?: (decision: ToolDecision) => void;
     /** By tool name, what you state about a tool. A label wins over what the Guard reads from the name. */
     labels?: Readonly<Record<string, ToolLabel>>;
     /** The MCP server that these tools come from, when they come from one. */
@@ -284,6 +329,52 @@ export function guardTools<T extends Record<string, unknown>>(tools: T, options:
         return { callId: call.toolCallId, ...(session ? { session } : {}) };
     };
 
+    const onDecision = options.onDecision;
+    if (onDecision !== undefined && typeof onDecision !== 'function') throw new TypeError('onDecision must be a function');
+    /** Tell the application about a decision. Its function never changes what happens to the call. */
+    const report = (decision: ToolDecision): void => {
+        if (onDecision === undefined) return;
+        try {
+            onDecision(decision);
+        } catch {
+            // The application's own function failed.
+        }
+    };
+    const callIdOf = (raw: unknown): string | null => (isRecord(raw) && typeof raw.toolCallId === 'string' ? raw.toolCallId : null);
+    const reportTicket = (ticket: Ticket, raw: unknown): void => {
+        if (onDecision === undefined) return;
+        const approved = ticket.decision === 'approved';
+        report({
+            tool: ticket.tool,
+            toolCallId: callIdOf(raw),
+            status: approved ? 'approved' : 'allowed',
+            reason: approved ? 'approved' : ticket.reason,
+            message: approved
+                ? ticket.approvedOn === 'remembered'
+                    ? 'A person approved this for the session.'
+                    : 'A person approved this call.'
+                : `${REASONS[ticket.reason] ?? ticket.reason}.`,
+            capability: ticket.classification.capability,
+            risk: ticket.classification.risk,
+            approvalUrl: null,
+            delivery: [],
+        });
+    };
+    const reportStop = (error: GuardError, raw: unknown): void => {
+        if (onDecision === undefined) return;
+        report({
+            tool: error.tool,
+            toolCallId: callIdOf(raw),
+            status: error.decision === 'refused' ? 'refused' : error.decision === 'expired' ? 'expired' : 'blocked',
+            reason: error.reason,
+            message: error.message,
+            capability: error.capability,
+            risk: error.risk,
+            approvalUrl: null,
+            delivery: [],
+        });
+    };
+
     /** The stop that the model gets as a failed tool call, or as the result of the tool. */
     const blocked = (error: GuardError): string => {
         const text = error.forModel();
@@ -343,7 +434,27 @@ export function guardTools<T extends Record<string, unknown>>(tools: T, options:
         /** The ticket of one call: the check, or the result of the approval function for the same call. */
         const admit = async (input: unknown, raw: unknown): Promise<Ticket> => {
             const call = isRecord(raw) ? (raw as ToolCallOptions) : {};
-            if (!interrupts) return guard.check(info, input, checkOptions(call));
+            if (!interrupts) {
+                if (onDecision === undefined) return guard.check(info, input, checkOptions(call));
+                return guard.check(info, input, {
+                    ...checkOptions(call),
+                    onApprovalRequested: (requested: ApprovalRequested) => {
+                        // Only a call that asks a person is classified a second time, for the report.
+                        const cls = guard.classify(info, input);
+                        report({
+                            tool: info.name,
+                            toolCallId: callIdOf(raw),
+                            status: 'waiting',
+                            reason: 'approval_requested',
+                            message: 'A person is asked, and the call waits for the answer.',
+                            capability: cls.capability,
+                            risk: cls.risk,
+                            approvalUrl: requested.approvalUrl,
+                            delivery: [...requested.delivery],
+                        });
+                    },
+                });
+            }
             const decided = typeof call.toolCallId === 'string' ? kept.take(call.toolCallId) : undefined;
             if (decided?.stop) throw decided.stop;
             if (decided?.ticket) {
@@ -377,9 +488,11 @@ export function guardTools<T extends Record<string, unknown>>(tools: T, options:
                     ticket = await admit(input, raw);
                 } catch (error) {
                     if (!(error instanceof GuardError)) throw error;
+                    reportStop(error, raw);
                     yield blocked(error);
                     return;
                 }
+                reportTicket(ticket, raw);
                 try {
                     yield* guard.insideStream(ticket, () => original.call(tool, ticket.arguments, raw, ...rest) as AsyncIterable<unknown>);
                 } catch (error) {
@@ -395,8 +508,10 @@ export function guardTools<T extends Record<string, unknown>>(tools: T, options:
                     ticket = await admit(input, raw);
                 } catch (error) {
                     if (!(error instanceof GuardError)) throw error;
+                    reportStop(error, raw);
                     return blocked(error);
                 }
+                reportTicket(ticket, raw);
                 let output: unknown;
                 try {
                     // Only the private copy of the input runs, never the object that the AI SDK holds.

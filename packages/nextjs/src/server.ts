@@ -25,7 +25,9 @@ export {
     type AccessTokenRouteOptions,
     type AccessTokenRouteContext,
 } from './bearer';
-export { AccessTokenError, type AccessTokenClaims, type AccessTokenPrincipal } from '@lumoauth/agent';
+export { AccessTokenError, type AccessTokenClaims, type AccessTokenPrincipal, type SubjectOrigin } from '@lumoauth/agent';
+// Keep your own sign-in: the agent's token for a user of your identity provider.
+export { agentTokenForUser, forgetAgentTokens, type AgentTokenForUserOptions, type UserTokenAgent } from './agent-token';
 // The SDK error classes, for instanceof checks in route handlers. Import them
 // from here on the server: a class imported from the client entry is a client
 // reference there.

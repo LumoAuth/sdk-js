@@ -35,6 +35,7 @@ import {
     type ApprovalAnswer,
     type ApprovalFunction,
     type ApprovalRequest,
+    type ApprovalRequested,
     type Approver,
 } from './approvals';
 import { BackendRefused, BackendUnavailable, LumoAuthBackend, type Backend, type GuardAgent, type GuardReceipt, type Snapshot } from './backend';
@@ -299,6 +300,12 @@ export interface CheckOptions {
     run?: string;
     /** The framework's id of the tool call. */
     callId?: string;
+    /**
+     * Called when `check` asked a person and the call waits for the answer.
+     * With a LumoAuth request it names the page where the agent's owner
+     * answers. An error of this function changes nothing for the call.
+     */
+    onApprovalRequested?: (requested: ApprovalRequested) => void;
 }
 
 /** The options of `new Guard()`. Every setting of the settings file may be given too, by its name. */
@@ -1110,8 +1117,9 @@ export class Guard implements hooks.OutcomeSource {
             const { request, ticket, mayRemember } = decided;
             this.mayAsk(session, ticket);
             let answer: ApprovalAnswer = { status: UNAVAILABLE, detail: 'no approval channel is configured' };
+            const onRequested = options.onApprovalRequested;
             for (const approver of this.channels.order()) {
-                answer = await approver.ask(request, { mayRemember });
+                answer = await approver.ask(request, onRequested ? { mayRemember, onRequested } : { mayRemember });
                 if (!isRecord(answer) || answer.status !== UNAVAILABLE) break;
             }
             return this.admit(await this.answered(ticket, answer, mayRemember, { request, again }));

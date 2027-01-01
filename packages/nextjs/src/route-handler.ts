@@ -375,7 +375,22 @@ export function createRouteHandler(overrides: Partial<LumoAuthNextConfig> = {}) 
         return redirectTo(logout.toString(), [...names].map((name) => clearCookie(name, secure)));
     }
 
-    return { GET, POST };
+    /**
+     * The sign-in callback alone, for a redirect URI on another path than
+     * `/api/auth/callback`. Pin that address with
+     * `NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI`, and mount this function there:
+     *
+     * ```ts
+     * // app/auth/callback/route.ts
+     * import { createRouteHandler } from '@lumoauth/nextjs/server';
+     * export const GET = createRouteHandler().callback;
+     * ```
+     *
+     * The login, session and logout routes stay at `/api/auth/…`.
+     */
+    const callback = (request: Request): Promise<Response> => GET(request, { params: Promise.resolve({ lumoauth: ['callback'] }) });
+
+    return { GET, POST, callback };
 }
 
 // ── Small cookie/response helpers ────────────────────────────────────

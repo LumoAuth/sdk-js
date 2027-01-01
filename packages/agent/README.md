@@ -716,6 +716,38 @@ consent steps. A session belongs to one person at a time: this call, and a new
 consent, end the delegated token that the session had before. The token types and the `resource` option are explained in the
 [workspace guide](../../README.md#act-on-a-users-behalf-delegation).
 
+### Act for a user of your own identity provider
+
+Your application can keep its own sign-in, for example with Clerk, Auth0 or Auth.js. The
+agent gives LumoAuth the JWT that your identity provider issued for the signed-in user, and
+gets a token with which it acts for that user:
+
+```ts
+const token = await agent.tokenForUser({
+  subjectToken: sessionJwt,                // the user's JWT of your identity provider
+  scope: 'invoices:read',                  // optional
+  resource: 'https://api.example.com',     // optional: the one API that the token is for
+});
+```
+
+The organization registers the identity provider first, in the portal under **Users from
+your identity provider**, and allows this agent there. The agent must also be allowed to act
+on behalf of users. LumoAuth refuses the token of an identity provider that is not registered
+there. The error is a `LumoAuthApiError`: `code` is the OAuth error, the message is the
+sentence of `error_description`, and `body.error_uri` names the page that explains the refusal.
+An agent with an API key cannot make this exchange, and the call throws `LumoAuthConfigError`.
+
+The request is an RFC 8693 token exchange, made as `delegation.exchange()` makes it. The
+agent's own access token is the actor token, and the request carries a DPoP proof when the
+agent's tokens are DPoP-bound. In the answer, `sub` is LumoAuth's id of the user, `act` is
+the agent, and `subject_origin` holds the issuer and the subject of your identity provider.
+An API that verifies the token reads them as `claims.subject_origin`, or as
+`principal.subjectOrigin` with `createBearerAuthenticator()`.
+
+Each call makes one request, and the agent keeps neither the user's token nor the answer.
+In a Next.js application, `agentTokenForUser()` of `@lumoauth/nextjs/server` keeps the answer
+in memory until it expires.
+
 ### Call an outside API with the token vault
 
 The token vault keeps third-party tokens (Google, GitHub, Slack, …) for the agent: one machine
@@ -776,14 +808,31 @@ const tools = guardTools({ getWeather, sendEmail, deleteCustomer });
 const result = await generateText({ model, tools, prompt });
 ```
 
-| Framework | Import | Tested from |
-|---|---|---|
-| Vercel AI SDK | `@lumoauth/agent/guard/ai-sdk` | `ai` 7.1 |
-| LangChain.js and LangGraph.js | `@lumoauth/agent/guard/langchain` | `@langchain/core` 1.1.48, `@langchain/langgraph` 1.1 |
-| OpenAI Agents SDK | `@lumoauth/agent/guard/openai-agents` | `@openai/agents` 0.24.0 |
-| Mastra | `@lumoauth/agent/guard/mastra` | `@mastra/core` 1.91 |
-| Claude Agent SDK | `@lumoauth/agent/guard/claude-agent-sdk` | `@anthropic-ai/claude-agent-sdk` 0.3.317 |
-| Plain tools | `@lumoauth/agent/guard` | |
+| Framework | Import | Support | Tested from |
+|---|---|---|---|
+| Vercel AI SDK | `@lumoauth/agent/guard/ai-sdk` | Supported | `ai` 7.1 |
+| LangChain.js and LangGraph.js | `@lumoauth/agent/guard/langchain` | Experimental | `@langchain/core` 1.1.48, `@langchain/langgraph` 1.1 |
+| OpenAI Agents SDK | `@lumoauth/agent/guard/openai-agents` | Experimental | `@openai/agents` 0.24.0 |
+| Mastra | `@lumoauth/agent/guard/mastra` | Experimental | `@mastra/core` 1.91 |
+| Claude Agent SDK | `@lumoauth/agent/guard/claude-agent-sdk` | Experimental | `@anthropic-ai/claude-agent-sdk` 0.3.317 |
+| Plain tools | `@lumoauth/agent/guard` | Supported | |
+
+The adapter for the Vercel AI SDK is the supported one. Its reference application is the
+Next.js agent starter (`npx create-lumo-agent my-agent`), and its tests run against the real
+`ai` package before every release. The experimental adapters work and have tests against
+their frameworks. Their interface can change in a minor version, and they have no reference
+application.
+
+To show each decision in your own interface, give the AI SDK adapter a function:
+
+```ts
+const tools = guardTools(myTools, {
+    onDecision: (decision) => console.log(decision.tool, decision.status, decision.message, decision.approvalUrl),
+});
+```
+
+`status` is `allowed`, `blocked`, `waiting`, `approved`, `refused` or `expired`. With
+`waiting`, `approvalUrl` is the page in LumoAuth where the agent's owner answers.
 
 What you get:
 
@@ -867,6 +916,7 @@ https://docs.lumoauth.dev/agents/guard
 | `toJSON()` | `object` | What `console.log(agent)` and `JSON.stringify(agent)` show: the address, the client ID and the method, never a secret or a token |
 | `listConnections()` | `Promise<VaultConnection[]>` | The token vault connections that the agent may use. See [Call an outside API with the token vault](#call-an-outside-api-with-the-token-vault) |
 | `getConnectionToken(connectionId, { userId? })` | `Promise<{ accessToken, tokenType, expiresAt, scopes }>` | A live third-party token of a connection |
+| `tokenForUser({ subjectToken, scope?, resource? })` | `Promise<string>` | An access token with which the agent acts for a user of your own identity provider. See [Act for a user of your own identity provider](#act-for-a-user-of-your-own-identity-provider) |
 | `requestWorkloadGrant(audience, { scopes? })` | `Promise<WorkloadGrant>`: `{ grant, expiresIn, scope, audience }` | A grant that names this agent at another authorization server. `audience` is that server's issuer identifier. See [Workload Authorization Grant](../../README.md#workload-authorization-grant-tokens-at-another-authorization-server) |
 | `redeemWorkloadGrant(grant, resource, { scopes?, tokenEndpoint? })` | `Promise<TokenResponse>` | Presents a grant for an access token for one `resource`. `tokenEndpoint` is the token endpoint of the other authorization server; without it, your own organization's |
 | `baseUrl`, `orgId`, `clientId` | `string` | The resolved configuration |
@@ -1019,7 +1069,9 @@ another one: build `url` from your configured public address, or set
 
 The result is the typed claims: `sub` (`agent_agt_…` or a user id),
 `scope` (`accessTokenScopes(claims)` splits it), `is_agent`,
-`capabilities`, `act` (the actor chain), `cnf`, and `authorization_details`
+`capabilities`, `act` (the actor chain), `cnf`, `subject_origin` for a user
+of an outside identity provider (`{ iss, sub }` of that provider), and
+`authorization_details`
 when the person approved RFC 9396 authorization details at sign-in (a list
 of objects with a `type`, as LumoAuth wrote them). A failed check throws
 `AccessTokenError` with `statusCode` 401 and `code` `invalid_token`,

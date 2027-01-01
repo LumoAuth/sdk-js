@@ -115,6 +115,11 @@
  *   makes LangGraph run the other calls of that task again at resume. The
  *   Guard checks each of them again, and each run counts as a step.
  *
+ * **Support level: experimental.** This adapter works and has a test suite
+ * against the real framework (`guard-tests/`). Its interface can change in
+ * a minor version, and it has no reference application. The supported
+ * adapter is the one for the Vercel AI SDK (`@lumoauth/agent/guard/ai-sdk`).
+ *
  * This module imports LangChain only when a call is stopped or paused. It
  * was written for and tested with `@langchain/core` 1.5.7,
  * `@langchain/langgraph` 1.8.2, `langchain` 1.6.14 and

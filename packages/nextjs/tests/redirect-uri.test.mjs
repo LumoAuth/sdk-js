@@ -196,6 +196,36 @@ test('NEXT_PUBLIC_REDIRECT_URI still overrides the derived URL', async () => {
     assert.equal(location.searchParams.get('redirect_uri'), 'https://app.example.com/api/auth/callback');
 });
 
+test('a pinned callback on another path: callback() of the handler serves it, on http://localhost with plain cookie names', async () => {
+    // The address that the Starter App of an organization allows.
+    process.env.NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI = 'http://localhost:3000/auth/callback';
+    const { GET, callback } = createRouteHandler();
+    const login = await GET(req('http://localhost:3000/api/auth/login?return_to=/chat', { host: 'localhost:3000' }), ctx('login'));
+    const authorize = new URL(login.headers.get('location'));
+    assert.equal(authorize.searchParams.get('redirect_uri'), 'http://localhost:3000/auth/callback');
+    const state = authorize.searchParams.get('state');
+    const pkce = setCookieValue(login, 'lumo_pkce');
+    assert.ok(pkce, 'the cookie has no __Host- prefix on http');
+
+    const realFetch = globalThis.fetch;
+    let tokenRequest;
+    globalThis.fetch = async (url, init) => {
+        tokenRequest = new URLSearchParams(String(init.body));
+        return Response.json({ access_token: 'header.eyJzdWIiOiJ1c2VyLTEifQ.sig', token_type: 'Bearer', expires_in: 3600, refresh_token: 'refresh', id_token: 'id' });
+    };
+    try {
+        // No route context: the function is mounted at app/auth/callback/route.ts, which has no parameters.
+        const res = await callback(req(`http://localhost:3000/auth/callback?code=abc&state=${state}`, { host: 'localhost:3000', cookie: `lumo_pkce=${pkce}` }));
+        assert.equal(tokenRequest.get('redirect_uri'), 'http://localhost:3000/auth/callback');
+        assert.equal(tokenRequest.get('code'), 'abc');
+        assert.equal(res.status, 302);
+        assert.equal(res.headers.get('location'), 'http://localhost:3000/chat');
+        assert.ok(setCookieValue(res, 'lumo_session'));
+    } finally {
+        globalThis.fetch = realFetch;
+    }
+});
+
 // ── The name of the variable ─────────────────────────────────────────
 
 test('NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI is read first, and NEXT_PUBLIC_REDIRECT_URI is the earlier name', () => {

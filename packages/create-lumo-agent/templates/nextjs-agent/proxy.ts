@@ -1,7 +1,8 @@
 import { lumoAuthMiddleware } from '@lumoauth/nextjs/server';
 
-// Replaces an access token that is about to expire, before a page or a route
-// runs. It protects nothing: each route checks the person itself (lib/session.ts).
+// Replaces an access token of the person that is about to expire, before a page
+// or a route runs. It protects nothing: the chat route checks the person itself
+// (lib/session.ts).
 export default lumoAuthMiddleware();
 
 export const config = {

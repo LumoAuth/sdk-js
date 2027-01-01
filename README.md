@@ -97,7 +97,7 @@ together. `create-lumo-agent` has its own version line.
   └──────────┬──────────┘  └─────────────────────┘
              ▼
   ┌─────────────────────┐       create-lumo-agent creates an app that
-  │   @lumoauth/nextjs  │       uses @lumoauth/react + @lumoauth/client
+  │   @lumoauth/nextjs  │       uses @lumoauth/agent + @lumoauth/nextjs
   └─────────────────────┘
 ```
 
@@ -1750,7 +1750,9 @@ The adapters of the LumoAuth Guard have one more suite for each framework, in
 `npm run test:guard` installs each framework from its own lock file, then runs the suite and the
 type check. `npm run test:guard -- langchain mastra` runs only the suites that you name. The
 `langchain` and `mastra` suites need Node 22.15 or newer.
-`create-lumo-agent` has a `node --test` suite that runs its CLI and the API routes of its template.
+`create-lumo-agent` has a `node --test` suite that runs its CLI and compares its template with the
+starter of the examples repository. The chat route of the template runs in the `ai-sdk` suite of
+`npm run test:guard`.
 The browser test suite also covers `react`. Two suites in `packages/shared/tests` compare the
 SDK with its sources of truth. Each one skips with a message when its source
 is missing:

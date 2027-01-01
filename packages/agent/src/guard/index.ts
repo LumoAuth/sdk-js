@@ -54,7 +54,17 @@ export type { Classification, ToolInfo, ToolLabel } from './core/classify';
 export type { Risk } from './core/contract';
 export type { TaintPolicy } from './core/decide';
 export { CallbackApprover, TerminalApprover, LumoAuthApprover, WINDOWS_TERMINAL, openTerminal } from './approvals';
-export type { ApprovalAnswer, ApprovalRequest, ApprovalStatus, Approver, ApprovalFunction, ApprovalFunctionResult, Terminal } from './approvals';
+export type {
+    ApprovalAnswer,
+    ApprovalRequest,
+    ApprovalRequested,
+    ApprovalStatus,
+    Approver,
+    AskOptions,
+    ApprovalFunction,
+    ApprovalFunctionResult,
+    Terminal,
+} from './approvals';
 export { BackendRefused, BackendUnavailable, LumoAuthBackend } from './backend';
 export type { ApprovalCreated, Backend, GuardAgent, GuardReceipt, Snapshot } from './backend';
 export {

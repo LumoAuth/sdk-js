@@ -7,6 +7,7 @@ import {
     ApprovalsModule,
     AuthModule,
     DelegationModule,
+    TOKEN_TYPES,
     JitModule,
     McpModule,
     LumoAuthApiError,
@@ -178,6 +179,19 @@ interface TokenState {
 
 /** Carries the enrollment that `LumoAgent.enroll()` has just loaded or stored to the constructor. */
 const ENROLLMENT = Symbol('lumoauth.enrollment');
+
+/** A JWT in compact form: three base64url parts, joined by dots. */
+const COMPACT_JWT = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+/** The options of {@link LumoAgent.tokenForUser}. */
+export interface TokenForUserOptions {
+    /** The JWT that your identity provider issued for the signed-in user. */
+    subjectToken: string;
+    /** The scopes for the token: one space-separated string, or a list. Without it LumoAuth decides. */
+    scope?: string | readonly string[];
+    /** The one API that the token is for (RFC 8707), for example the address of an MCP server. */
+    resource?: string;
+}
 
 /** The options of {@link LumoAgent.enroll}. */
 export interface EnrollOptions
@@ -1356,6 +1370,83 @@ export class LumoAgent {
     async getConnectionToken(connectionId: string, options: ConnectionTokenOptions = {}): Promise<ConnectionToken> {
         this.requireOrgId();
         return this.vault.getConnectionToken(connectionId, options);
+    }
+
+    // ── Users from your identity provider ─────────────────────────────
+
+    /**
+     * Get a token with which this agent acts for a user who signed in with
+     * your own identity provider.
+     *
+     * Give the JWT that your identity provider issued for the user (the
+     * session token or the ID token of your sign-in library). LumoAuth
+     * checks it against the identity providers that the organization
+     * registered under "Users from your identity provider", and answers with
+     * an access token whose `sub` is the user, whose `act` is this agent and
+     * whose `subject_origin` names the identity provider and its subject:
+     *
+     * ```ts
+     * const token = await agent.tokenForUser({ subjectToken: sessionJwt, scope: 'invoices:read' });
+     * ```
+     *
+     * This is an RFC 8693 token exchange, made in the same way as
+     * `delegation.exchange()`: the agent's own access token is the actor
+     * token, and the request carries a DPoP proof when the agent's tokens
+     * are DPoP-bound. The agent signs in first when it holds no token. Each
+     * call makes one request; the agent does not keep the user's token or
+     * the answer.
+     *
+     * @param options `subjectToken`: the user's JWT of your identity
+     *   provider. `scope`: the scopes for the token, as one space-separated
+     *   string or as a list. `resource`: the one API that the token is for
+     *   (RFC 8707).
+     * @returns The access token for the user. Send it as the agent sends its
+     *   own token: with a DPoP proof when the agent's tokens are DPoP-bound.
+     * @throws {LumoAuthValidationError} before any request for a
+     *   `subjectToken` that is not a JWT, and for more than one `resource`.
+     * @throws {LumoAuthApiError} when LumoAuth refuses. `code` is the OAuth
+     *   error, and `body.error_description` and `body.error_uri` say why,
+     *   for example that the identity provider is not registered.
+     */
+    async tokenForUser(options: TokenForUserOptions): Promise<string> {
+        const subjectToken = options?.subjectToken;
+        if (typeof subjectToken !== 'string' || !COMPACT_JWT.test(subjectToken)) {
+            throw new LumoAuthValidationError(
+                'subjectToken is required: the JWT that your identity provider issued for the user (three parts, joined by dots).',
+                [{ field: 'subjectToken' }],
+            );
+        }
+        const scope = options.scope;
+        if (scope !== undefined && typeof scope !== 'string' && !(Array.isArray(scope) && scope.every((value) => typeof value === 'string'))) {
+            throw new LumoAuthValidationError('scope must be one space-separated string or a list of strings.', [{ field: 'scope' }]);
+        }
+        const scopes = (typeof scope === 'string' ? scope.split(' ') : (scope ?? [])).filter((value) => value !== '');
+        const resource = options.resource;
+        if (resource !== undefined && (typeof resource !== 'string' || resource.trim() === '')) {
+            throw new LumoAuthValidationError('resource must be one address: the API that the token is for.', [{ field: 'resource' }]);
+        }
+        this.requireOrgId();
+        // One private session for this call only, so that two calls at the same time never share a token.
+        const session = `token-for-user:${globalThis.crypto.randomUUID()}`;
+        this.delegation.setUserToken(session, subjectToken);
+        try {
+            const token: unknown = await this.delegation.exchange(session, scopes.length > 0 ? scopes : undefined, {
+                subjectTokenType: TOKEN_TYPES.JWT,
+                ...(resource !== undefined ? { resource } : {}),
+            });
+            if (typeof token !== 'string' || token === '') {
+                throw new LumoAuthValidationError('LumoAuth answered the token exchange without an access token.', [{ field: 'access_token' }]);
+            }
+            return token;
+        } catch (error) {
+            // The text of a refusal is the one that LumoAuth sent. `body` keeps `error_uri`.
+            const description = error instanceof LumoAuthApiError ? (error.body as { error_description?: unknown } | undefined)?.error_description : undefined;
+            if (error instanceof LumoAuthApiError && typeof description === 'string' && description !== '') error.message = description;
+            throw error;
+        } finally {
+            // Local only: without an application refresh token this sends nothing.
+            await this.delegation.revoke(session);
+        }
     }
 
     // ── Workload Authorization Grant ──────────────────────────────────

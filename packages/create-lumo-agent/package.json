@@ -25,6 +25,7 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsx src/index.ts",
+    "sync-template": "node scripts/sync-template.mjs",
     "test": "npm run build && node --test tests/*.test.mjs"
   },
   "dependencies": {

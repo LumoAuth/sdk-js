@@ -621,6 +621,80 @@ test('interrupts without toolApproval: a call that needs a person is stopped, no
 
 // ── the example of the documentation ────────────────────────────────────────
 
+// ── onDecision: what the starter shows on its page ──────────────────────────
+
+test('onDecision: an allowed call and a blocked call are reported once each, with the reason', async () => {
+    const decisions = [];
+    const { tools, ran } = setup({ wrap: { onDecision: (decision) => decisions.push(decision) } });
+    await run(tools, [calls(['c1', 'get_weather', { city: 'Oslo' }], ['c2', 'delete_customer', { id: 'c_1' }]), says('Done.')]);
+    assert.deepEqual(ran, [['get_weather', { city: 'Oslo' }]]);
+    assert.deepEqual(decisions, [
+        { tool: 'get_weather', toolCallId: 'c1', status: 'allowed', reason: 'granted', message: 'Granted.', capability: 'tool:get_weather', risk: 'read', approvalUrl: null, delivery: [] },
+        {
+            tool: 'delete_customer',
+            toolCallId: 'c2',
+            status: 'blocked',
+            reason: 'not_granted',
+            message: 'Not granted to this agent: grant tool:delete_customer or tier:destructive to the agent in LumoAuth to allow it.',
+            capability: 'tool:delete_customer',
+            risk: 'destructive',
+            approvalUrl: null,
+            delivery: [],
+        },
+    ]);
+});
+
+test('onDecision: a LumoAuth request is reported as waiting with the page of the owner, then with the answer', async () => {
+    for (const [approval, status, reason] of [['approved', 'approved', 'approved'], ['denied', 'refused', 'approval_refused'], ['expired', 'expired', 'approval_expired']]) {
+        const decisions = [];
+        const { tools, ran, backend } = setup({
+            guardOptions: { approvals: 'lumoauth', approver: undefined },
+            wrap: { onDecision: (decision) => decisions.push(decision) },
+        });
+        backend.approval = approval;
+        await run(tools, [calls(['c1', 'send_email', { to: 'ada@example.com' }]), says('Done.')]);
+        assert.equal(ran.length, approval === 'approved' ? 1 : 0, approval);
+        assert.deepEqual(decisions.map((decision) => decision.status), ['waiting', status], approval);
+        const [waiting, answer] = decisions;
+        assert.deepEqual(waiting, {
+            tool: 'send_email',
+            toolCallId: 'c1',
+            status: 'waiting',
+            reason: 'approval_requested',
+            message: 'A person is asked, and the call waits for the answer.',
+            capability: waiting.capability,
+            risk: 'external',
+            approvalUrl: 'https://lumoauth.example/account/agent-actions/apr_1',
+            delivery: ['inbox'],
+        });
+        assert.equal(answer.reason, reason, approval);
+        assert.equal(answer.tool, 'send_email');
+        assert.equal(answer.toolCallId, 'c1');
+        assert.equal(answer.approvalUrl, null);
+        // The request of the waiting call is the one that LumoAuth got: no target, so it goes to the agent's owner.
+        assert.equal(backend.approvalBodies.length, 1);
+        assert.equal('on_behalf_of' in backend.approvalBodies[0], false);
+    }
+});
+
+test('onDecision: an approver of the application reports only the answer, and an error of the function changes nothing', async () => {
+    const decisions = [];
+    const { tools, ran } = setup({
+        approver: recordingApprover(true),
+        wrap: {
+            onDecision: (decision) => {
+                decisions.push(decision.status);
+                throw new Error('the page is gone');
+            },
+        },
+    });
+    const { model } = await run(tools, [calls(['c1', 'get_weather', { city: 'Oslo' }], ['c2', 'send_email', { to: 'ada@example.com' }]), says('Done.')]);
+    assert.deepEqual(ran, [['get_weather', { city: 'Oslo' }], ['send_email', { to: 'ada@example.com' }]]);
+    assert.deepEqual(decisions, ['allowed', 'approved']);
+    assert.deepEqual(modelGot(model, 'c2'), { type: 'text', value: 'sent to ada@example.com' });
+    assert.throws(() => guardTools({}, { guard: setup().guard, onDecision: 'log' }), TypeError);
+});
+
 test('the documentation example runs as written; without set-up every call is stopped', () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const home = mkdtempSync(join(tmpdir(), 'lumo-guard-example-'));

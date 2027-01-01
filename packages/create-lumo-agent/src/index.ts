@@ -2,7 +2,6 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import prompts from 'prompts';
 import kleur from 'kleur';
 
@@ -43,8 +42,8 @@ function parseArgs(argv: string[]): Args {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  // The name becomes the package name and the name of the agent's stored
-  // enrollment, so a name from the command line follows the same rule.
+  // The name becomes the package name, and `npx lumoauth init` proposes it as
+  // the name of the agent, so a name from the command line follows the same rule.
   if (args.projectName !== undefined && !PROJECT_NAME.test(args.projectName)) {
     console.error(kleur.red('error: the project name may have lowercase letters, digits and dashes only (at most 64)'));
     process.exit(1);
@@ -74,34 +73,12 @@ async function main() {
         choices: availableTemplates.map((t) => ({ title: t, value: t })),
         initial: 0,
       },
-      {
-        type: 'text',
-        name: 'domain',
-        message: 'LumoAuth domain (root host, not the /orgs/… path; EU region: https://eu.app.lumoauth.dev)',
-        initial: 'https://app.lumoauth.dev',
-        validate: (v: string) => (/^https?:\/\//.test(v) ? true : 'must be a URL'),
-      },
-      {
-        type: 'text',
-        name: 'orgId',
-        message: 'Organization id (e.g. acme-corp)',
-        initial: 'your-org',
-      },
-      {
-        type: 'text',
-        name: 'clientId',
-        message: 'Client ID of the Starter App (portal → Applications), or leave blank to fill later',
-        initial: '',
-      },
     ],
     { onCancel: () => process.exit(1) },
   );
 
   const projectName = args.projectName ?? responses.projectName;
   const template = args.template ?? responses.template ?? availableTemplates[0];
-  const domain = responses.domain ?? 'https://app.lumoauth.dev';
-  const orgId = responses.orgId ?? 'your-org';
-  const clientId = responses.clientId ?? '';
 
   const projectDir = resolve(process.cwd(), projectName);
   if (existsSync(projectDir) && readdirSync(projectDir).length > 0) {
@@ -117,8 +94,7 @@ async function main() {
 
   console.log();
   console.log(kleur.gray(`scaffolding ${projectName}/ from ${template}…`));
-  copyDir(templateDir, projectDir, { projectName, domain, orgId, clientId, sdkVersion: sdkVersionRange() });
-  writeLocalEnv(projectDir);
+  copyDir(templateDir, projectDir, { projectName, sdkVersion: sdkVersionRange() });
   console.log(kleur.green('✓') + ' files written');
 
   if (args.install) {
@@ -135,36 +111,21 @@ async function main() {
   console.log(kleur.bold('Next steps:'));
   console.log();
   console.log(`  ${kleur.cyan('cd')} ${projectName}`);
-  if (!clientId) console.log(`  ${kleur.gray('# in .env.local, set NEXT_PUBLIC_LUMOAUTH_CLIENT_ID (see README.md)')}`);
   if (!args.install) console.log(`  ${kleur.cyan('npm install')}`);
+  console.log(`  ${kleur.cyan('npx lumoauth init')}`);
   console.log(`  ${kleur.cyan('npm run dev')}`);
   console.log();
-  console.log(kleur.gray('The first run prints a link, a code and a key fingerprint. Open the link, compare the'));
-  console.log(kleur.gray('fingerprint and approve the agent. No token and no secret of the agent goes into a file.'));
-  console.log(kleur.gray('Then visit ') + kleur.cyan('http://localhost:3000') + kleur.gray(' to see your agent in action.'));
+  console.log(kleur.gray('`npx lumoauth init` registers the agent of this project in your LumoAuth organization. It prints'));
+  console.log(kleur.gray('a code and a key fingerprint: compare them with the page in your browser, and approve the agent.'));
+  console.log(kleur.gray('It writes .env.local and keeps the private key of the agent in .lumoauth/, outside version control.'));
+  console.log(kleur.gray('Then visit ') + kleur.cyan('http://localhost:3000') + kleur.gray(' and run the three tool calls.'));
   console.log();
   console.log(kleur.gray('Docs: ') + kleur.cyan('https://docs.lumoauth.dev/quickstarts/create-lumo-agent'));
   console.log();
 }
 
-/**
- * `.env.local` is `.env.example` with a new secret for the session cookie. The
- * secret is never in `.env.example`, which people commit. `.gitignore` of the
- * template excludes `.env.local`.
- */
-function writeLocalEnv(projectDir: string) {
-  const example = join(projectDir, '.env.example');
-  if (!existsSync(example)) return;
-  const secret = randomBytes(32).toString('base64url');
-  const body = readFileSync(example, 'utf8').replace(/^LUMOAUTH_SECRET=$/m, `LUMOAUTH_SECRET=${secret}`);
-  writeFileSync(join(projectDir, '.env.local'), body, { mode: 0o600 });
-}
-
 interface Vars {
   projectName: string;
-  domain: string;
-  orgId: string;
-  clientId: string;
   /** The range of the @lumoauth packages: a caret range of this package's version. */
   sdkVersion: string;
 }
@@ -182,9 +143,6 @@ function copyDir(src: string, dst: string, vars: Vars) {
       if (/\.(json|ts|tsx|js|jsx|mjs|md|mdx|env|html)$/.test(entry) || entry === 'package.json' || entry === '.env.example') {
         body = body
           .replace(/\{\{projectName\}\}/g, vars.projectName)
-          .replace(/\{\{domain\}\}/g, vars.domain)
-          .replace(/\{\{orgId\}\}/g, vars.orgId)
-          .replace(/\{\{clientId\}\}/g, vars.clientId)
           .replace(/\{\{sdkVersion\}\}/g, vars.sdkVersion);
       }
       writeFileSync(dp, body);

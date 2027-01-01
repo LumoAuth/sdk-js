@@ -29,6 +29,8 @@ import {
     verifyAccessToken,
     type AccessTokenClaims,
     type ActorClaim,
+    type SubjectOrigin,
+    subjectOriginOf,
     type DpopReplayCache,
     type JwksCache,
 } from './access-token';
@@ -99,6 +101,12 @@ export interface AccessTokenPrincipal {
     agentId: string | null;
     /** The actor chain of a delegated token, else `null`. */
     act: ActorClaim | null;
+    /**
+     * For a user of an outside identity provider: the provider (`iss`) and
+     * the user's subject there (`sub`). Else `null`. `sub` of the principal
+     * is LumoAuth's id of that user.
+     */
+    subjectOrigin: SubjectOrigin | null;
     /** The roles of the token, when it carries them. */
     roles: string[];
     /** The capabilities of the token, when it carries them. */
@@ -209,6 +217,7 @@ function principalOf(claims: AccessTokenClaims, token: string): AccessTokenPrinc
         isAgent,
         agentId,
         act: typeof claims.act === 'object' && claims.act !== null ? claims.act : null,
+        subjectOrigin: subjectOriginOf(claims.subject_origin),
         roles: strings(claims.roles),
         capabilities: strings(claims.capabilities),
         authorizationDetails: Array.isArray(claims.authorization_details) ? claims.authorization_details : [],

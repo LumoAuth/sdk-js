@@ -49,6 +49,26 @@ export interface ActorClaim {
     [claim: string]: unknown;
 }
 
+/**
+ * Where a user of an outside identity provider comes from (`subject_origin`
+ * claim). LumoAuth writes it into a token that an agent got for such a user
+ * (`LumoAgent#tokenForUser`): `sub` of the token is then LumoAuth's id of
+ * the user, and this claim names the user at the identity provider.
+ */
+export interface SubjectOrigin {
+    /** The issuer of the identity provider, as the organization registered it. */
+    iss: string;
+    /** The subject of the user at that identity provider. */
+    sub: string;
+}
+
+/** The `subject_origin` claim when it is an object with both members as non-empty text, else null. */
+export function subjectOriginOf(claim: unknown): SubjectOrigin | null {
+    if (typeof claim !== 'object' || claim === null || Array.isArray(claim)) return null;
+    const { iss, sub } = claim as Record<string, unknown>;
+    return typeof iss === 'string' && iss !== '' && typeof sub === 'string' && sub !== '' ? { iss, sub } : null;
+}
+
 export interface AccessTokenClaims {
     iss: string;
     /** `agent_agt_…` for an agent, the user id for a delegated token. */
@@ -63,6 +83,8 @@ export interface AccessTokenClaims {
     is_agent?: boolean;
     capabilities?: string[];
     act?: ActorClaim;
+    /** Present when the user signed in with an outside identity provider: the provider and its subject. */
+    subject_origin?: SubjectOrigin;
     cnf?: { jkt?: string; [member: string]: unknown };
     token_use?: string;
     client_id?: string;
@@ -500,6 +522,12 @@ export async function verifyAccessToken(
         throw new AccessTokenError('Access token is not DPoP-bound but was presented with the DPoP scheme', 'invalid_token');
     }
 
+    // A `subject_origin` of another shape is never read as an outside user: the typed claim is then absent.
+    if ('subject_origin' in claims) {
+        const origin = subjectOriginOf(claims.subject_origin);
+        if (origin === null) delete claims.subject_origin;
+        else claims.subject_origin = origin;
+    }
     return claims as unknown as AccessTokenClaims;
 }
 

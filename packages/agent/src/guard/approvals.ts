@@ -70,13 +70,38 @@ export interface ApprovalAnswer {
     taskId?: string;
 }
 
+/**
+ * A person was asked about one call, and the call waits for the answer.
+ *
+ * `LumoAuthApprover` reports it after LumoAuth took the request. Show
+ * `approvalUrl` to the person who runs the agent: the owner answers there
+ * after signing in. The address carries no credential.
+ */
+export interface ApprovalRequested {
+    /** The channel that asked, for example `lumoauth`. */
+    channel: string;
+    /** The page in LumoAuth where the agent's owner answers, or null when the channel has no page. */
+    approvalUrl: string | null;
+    /** Where LumoAuth sent the request: `inbox`, `push`, `slack`, `discord`. */
+    delivery: readonly string[];
+    /** How long the person may answer, in seconds. */
+    timeoutSeconds: number;
+}
+
+/** What the Guard gives to an approver with a request. */
+export interface AskOptions {
+    mayRemember: boolean;
+    /** Call it once when a person can answer the request. An approver that has no page for the person may leave it out. */
+    onRequested?: (requested: ApprovalRequested) => void;
+}
+
 /** The interface of an approval channel. */
 export interface Approver {
     /** The name that is shown on screen and stored in the receipt. */
     readonly channel: string;
     /** Whether a person can be asked here at all, without asking. */
     available(): boolean;
-    ask(request: ApprovalRequest, options: { mayRemember: boolean }): Promise<ApprovalAnswer> | ApprovalAnswer;
+    ask(request: ApprovalRequest, options: AskOptions): Promise<ApprovalAnswer> | ApprovalAnswer;
     /** One line for the screen: where approvals are asked. */
     describe(): string;
 }
@@ -472,7 +497,7 @@ export class LumoAuthApprover implements Approver {
         return body;
     }
 
-    async ask(request: ApprovalRequest, _options: { mayRemember: boolean }): Promise<ApprovalAnswer> {
+    async ask(request: ApprovalRequest, options: AskOptions): Promise<ApprovalAnswer> {
         let created: ApprovalCreated;
         const body = this.body(request);
         const trace = request.traceparent ?? null;
@@ -491,6 +516,16 @@ export class LumoAuthApprover implements Approver {
         let message = `LumoAuth Guard: waiting for approval of ${request.tool} (${where}).`;
         if (created.approvalUrl) message += ` The owner answers at ${created.approvalUrl}`;
         this.notify(message);
+        try {
+            options?.onRequested?.({
+                channel: this.channel,
+                approvalUrl: created.approvalUrl ?? null,
+                delivery: [...(created.delivery ?? [])],
+                timeoutSeconds: request.timeoutSeconds,
+            });
+        } catch {
+            // The application's own function failed. The request waits as before.
+        }
         const deadline = this.clock() + request.timeoutSeconds;
         for (;;) {
             let status: Readonly<Record<string, unknown>> = {};

@@ -37,6 +37,7 @@ It is part of the [LumoAuth JavaScript SDK](../../README.md).
   - [Ask for authorization details](#ask-for-authorization-details)
   - [How sign-out is protected](#how-sign-out-is-protected)
   - [The callback URL](#the-callback-url)
+  - [Keep your own sign-in](#keep-your-own-sign-in)
   - [Use a custom domain](#use-a-custom-domain)
   - [Verify requests from personal agents](#verify-requests-from-personal-agents)
   - [Protect an API route with a bearer token](#protect-an-api-route-with-a-bearer-token)
@@ -575,6 +576,56 @@ example `https://app.example.com/api/auth/callback`. Its origin then also become
 the redirects after sign-in and sign-out. Pin it when a proxy in front of the app sends neither
 `X-Forwarded-Host` nor the public `Host` header.
 
+A pinned callback can be on another path. The Starter App of an organization allows
+`http://localhost:3000/auth/callback`, so an application that signs in with it sets
+`NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI=http://localhost:3000/auth/callback` and mounts the callback there:
+
+```ts
+// app/auth/callback/route.ts
+import { createRouteHandler } from '@lumoauth/nextjs/server';
+
+export const GET = createRouteHandler().callback;
+```
+
+The login, session and logout routes stay at `/api/auth/…`.
+
+### Keep your own sign-in
+
+An application that signs people in with its own identity provider, for example Clerk, Auth0
+or Auth.js, does not need the provider and the route handler of this package. Its agent still
+acts for the signed-in user. `agentTokenForUser()` takes a function that returns the user's JWT
+from your sign-in library, and returns the agent's token for that user:
+
+```ts
+// app/api/chat/route.ts
+import { agentTokenForUser } from '@lumoauth/nextjs/server';
+
+export async function POST(request: Request) {
+    const token = await agentTokenForUser(() => userJwtOfYourSignInLibrary(request), { scope: 'invoices:read' });
+    if (!token) return new Response('Sign in first', { status: 401 });
+    // The agent calls your API or your MCP server with this token.
+}
+```
+
+`userJwtOfYourSignInLibrary` stands for the call of your own library that returns the session
+token or the ID token of the user as a JWT, or `null` when nobody is signed in. This package
+imports no package of an identity provider.
+
+The organization registers the identity provider first, in the portal under **Users from your
+identity provider**. LumoAuth refuses the token of an identity provider that is not
+registered there, with a `LumoAuthApiError` whose `body.error_description` and `body.error_uri`
+say why.
+
+The agent is `new LumoAgent()` of `@lumoauth/agent`: it reads `LUMOAUTH_URL`, `LUMOAUTH_ORG_ID`
+and the enrollment that `npx lumoauth init` stored. Pass `agent` in the options to use
+another one. In the token, `sub` is LumoAuth's id of the user, `act` is the agent, and
+`subject_origin` holds the issuer and the subject of your identity provider.
+
+The answer is kept in the memory of the process for the same user token, scope and resource.
+It is kept until 30 seconds before the token expires, or before the user's token expires
+when that is earlier. `cache: false` asks LumoAuth on every call. The helper runs in the
+Node.js runtime, not in the edge runtime.
+
 ### Use a custom domain
 
 An organization can serve LumoAuth on its own domain, for example `https://auth.acme.com`. Set
@@ -892,7 +943,9 @@ the build)
 | `auth(config?)` | Returns `{ userId, isSignedIn, getToken, tokenType, fetch, expiresAt, isStale }` from the cookie |
 | `currentUser(config?)` | Returns the UserInfo profile, or `null` |
 | `protectPage({ returnTo? })` | Redirects to sign-in without a session; otherwise returns `auth()` |
-| `createRouteHandler(config?)` | Returns `{ GET, POST }` for `app/api/auth/[...lumoauth]/route.ts` |
+| `createRouteHandler(config?)` | Returns `{ GET, POST }` for `app/api/auth/[...lumoauth]/route.ts`, and `callback` for a pinned callback on another path (see [The callback URL](#the-callback-url)) |
+| `agentTokenForUser(getUserToken, { agent?, scope?, resource?, cache? })` | The agent's token for the user of your own sign-in library, or `null` when the function returns no token. See [Keep your own sign-in](#keep-your-own-sign-in) |
+| `forgetAgentTokens(agent?)` | Forgets the tokens that `agentTokenForUser()` keeps for an agent. Without an agent: those of the default agent, and the default agent itself |
 | `lumoAuthMiddleware(options?)` | Refresh and route protection. Options: `protect` (patterns such as `/dashboard/:path*`, regular expressions, or a function of the request) and `refresh` (default `true`), plus any config value. |
 | `resolveConfig(overrides?)` | Merges overrides with the environment and checks the required values |
 | `SESSION_COOKIE` | `'lumo_session'`, the session cookie on `http://` |
@@ -907,7 +960,7 @@ the build)
 | `withAccessToken(options, handler)` | Bearer tokens in API route handlers, verified locally with the audience. See [Protect an API route with a bearer token](#protect-an-api-route-with-a-bearer-token) |
 | `withBearerToken(options, handler)`, `verifyBearerRequest(request, options)` | The earlier form of the same check, with the audience as `resource` |
 | Error classes | `LumoAuthError`, `LumoAuthApiError`, `LumoAuthAuthenticationError`, `LumoAuthPermissionDeniedError`, `LumoAuthNotFoundError`, `LumoAuthRateLimitError`, `LumoAuthBudgetExceededError`, `LumoAuthValidationError`, `LumoAuthConfigError`, `LumoAuthNetworkError`, the approval errors, and `AccessTokenError` (also on the client entry, except `AccessTokenError`) |
-| Types | `AuthObject`, `MiddlewareOptions`, `LumoAuthNextConfig`, `SignInParams`, `LoginLinkParam`, `SignInErrorCode`, `ServerSession`, `PoppyRequestOptions`, `PoppyVerifier`, `PoppyVerification`, `PoppyVerified`, `PoppyRefused`, `PoppySession`, `PoppyAccount`, `PoppySessionStatus`, `PoppyEndSessionResult`, `PoppyModuleConfig` |
+| Types | `AgentTokenForUserOptions`, `UserTokenAgent`, `SubjectOrigin`, `AuthObject`, `MiddlewareOptions`, `LumoAuthNextConfig`, `SignInParams`, `LoginLinkParam`, `SignInErrorCode`, `ServerSession`, `PoppyRequestOptions`, `PoppyVerifier`, `PoppyVerification`, `PoppyVerified`, `PoppyRefused`, `PoppySession`, `PoppyAccount`, `PoppySessionStatus`, `PoppyEndSessionResult`, `PoppyModuleConfig` |
 
 **Routes from `createRouteHandler()`** (shown with the default mount point)
 

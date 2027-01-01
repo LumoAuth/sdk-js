@@ -1,6 +1,6 @@
 // Type check only: the adapter's types against the types of the real `ai` package.
 import { generateText, jsonSchema, streamText, tool, type LanguageModel } from 'ai';
-import { guardTools, toolApproval, type ApprovalStore } from '@lumoauth/agent/guard/ai-sdk';
+import { guardTools, toolApproval, type ApprovalStore, type ToolDecision } from '@lumoauth/agent/guard/ai-sdk';
 import { Guard } from '@lumoauth/agent/guard';
 
 declare const model: LanguageModel;
@@ -16,7 +16,10 @@ const own = {
 };
 
 export async function plain(): Promise<string> {
-    const tools = guardTools(own, { guard, labels: { get_weather: { risk: 'read' } }, onBlock: 'throw' });
+    const shown: ToolDecision[] = [];
+    const tools = guardTools(own, { guard, labels: { get_weather: { risk: 'read' } }, onBlock: 'throw', onDecision: (decision) => shown.push(decision) });
+    const link: string | null | undefined = shown[0]?.approvalUrl;
+    void link;
     // The wrapped tools keep their types: the input and the output of each tool.
     const kept: typeof own = tools;
     void kept;

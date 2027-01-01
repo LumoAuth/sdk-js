@@ -85,6 +85,11 @@
  *   `input_changed_after_check`, after the call. A tool of your own process
  *   that is wrapped with `guardTools` is checked again before it runs.
  *
+ * **Support level: experimental.** This adapter works and has a test suite
+ * against the real framework (`guard-tests/`). Its interface can change in
+ * a minor version, and it has no reference application. The supported
+ * adapter is the one for the Vercel AI SDK (`@lumoauth/agent/guard/ai-sdk`).
+ *
  * This module imports nothing from `@anthropic-ai/claude-agent-sdk`. It was
  * written for and tested with `@anthropic-ai/claude-agent-sdk` 0.3.358.
  *

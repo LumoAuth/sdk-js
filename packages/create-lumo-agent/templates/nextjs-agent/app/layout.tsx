@@ -1,24 +1,15 @@
 import type { ReactNode } from 'react';
+import './globals.css';
 
 export const metadata = {
-  title: '{{projectName}} · LumoAuth agent',
-  description: 'A LumoAuth-secured AI agent demo.',
+  title: 'Agent starter · LumoAuth',
+  description: 'An agent whose tool calls LumoAuth allows, blocks, or sends to a person.',
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
-      <body
-        style={{
-          margin: 0,
-          fontFamily: 'Inter, system-ui, sans-serif',
-          background: '#0a0b1e',
-          color: '#f3f4f6',
-          minHeight: '100vh',
-        }}
-      >
-        {children}
-      </body>
+      <body>{children}</body>
     </html>
   );
 }
