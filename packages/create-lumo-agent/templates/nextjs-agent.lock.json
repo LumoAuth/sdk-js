@@ -2,7 +2,7 @@
   "source": "examples/starters/nextjs-agent",
   "files": {
     ".env.example": "e0ed7b83936c9f666afdf5f20d8da6af1aae90ad3ee92f89c9209a500ea680ab",
-    "README.md": "d7b7253f7c67942c6454070707ad05c153aa46d05b1877a8d13b72c6b94fc52b",
+    "README.md": "a8e8a40a46542753b57664fad796a56d3c13821bdcdc70c57ab238283df94622",
     "app/api/auth/[...lumoauth]/route.ts": "3e6f4e3dac3b8472c0b1681f2eb9831f909afa9eb0f8dca9cf41c34fa242c590",
     "app/api/chat/route.ts": "251a0f0851d4f2ca49f606fd4129dd8fc6b054d788212d7f9d21e395b73d62a1",
     "app/auth/callback/route.ts": "f819c132afa3f80273f6487c53c2c2d8fc19eab1ccf8638290551480c5cb3ca8",
